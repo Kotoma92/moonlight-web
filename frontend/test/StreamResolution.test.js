@@ -82,21 +82,27 @@ describe('devicePixelSize', () => {
 
 describe('windowPixelSize', () => {
     it('is the window viewport in physical pixels, even in both dimensions', () => {
-        expect(windowPixelSize({ innerWidth: 1280, innerHeight: 720, devicePixelRatio: 1 })).toEqual({
+        expect(
+            windowPixelSize({ innerWidth: 1280, innerHeight: 720, devicePixelRatio: 1 }),
+        ).toEqual({
             width: 1280,
             height: 720,
         });
-        expect(windowPixelSize({ innerWidth: 1000, innerHeight: 600, devicePixelRatio: 1.5 })).toEqual({
+        expect(
+            windowPixelSize({ innerWidth: 1000, innerHeight: 600, devicePixelRatio: 1.5 }),
+        ).toEqual({
             width: 1500,
             height: 900,
         });
     });
 
     it('rounds odd viewport pixels down to even', () => {
-        expect(windowPixelSize({ innerWidth: 999, innerHeight: 555, devicePixelRatio: 1 })).toEqual({
-            width: 998,
-            height: 554,
-        });
+        expect(windowPixelSize({ innerWidth: 999, innerHeight: 555, devicePixelRatio: 1 })).toEqual(
+            {
+                width: 998,
+                height: 554,
+            },
+        );
     });
 
     it('is null when there is no window size to read', () => {
@@ -740,9 +746,9 @@ describe('a raised pixel budget', () => {
             { height: 1728, aspect: '4096:1728' },
         );
         // Without a raised ceiling, nothing moves.
-        expect(resolveStreamSize({ mode: 'auto' }, { nativeHost: true, device: wide })).toMatchObject(
-            { height: 1440, aspect: '3412:1440' },
-        );
+        expect(
+            resolveStreamSize({ mode: 'auto' }, { nativeHost: true, device: wide }),
+        ).toMatchObject({ height: 1440, aspect: '3412:1440' });
     });
 
     it('raises every computer path together, and neither a phone nor a TV', () => {
@@ -767,13 +773,20 @@ describe('a raised pixel budget', () => {
         expect(
             resolveStreamSize(
                 { mode: 'auto' },
-                { ...ctx, touch: true, virtualDisplay: true, device: { width: 2732, height: 2048 } },
+                {
+                    ...ctx,
+                    touch: true,
+                    virtualDisplay: true,
+                    device: { width: 2732, height: 2048 },
+                },
             ).height,
         ).toBe(1440);
         expect(resolveStreamSize({ mode: 'auto' }, { ...ctx, tv: true }).height).toBe(720);
         expect(bitrateReference({ mode: 'auto' }, uhd, false, true, 2160).height).toBe(720);
         // A host that cannot say its size stays at 1080.
-        expect(resolveStreamSize({ mode: 'auto' }, { ...ctx, nativeHost: false }).height).toBe(1080);
+        expect(resolveStreamSize({ mode: 'auto' }, { ...ctx, nativeHost: false }).height).toBe(
+            1080,
+        );
     });
 });
 

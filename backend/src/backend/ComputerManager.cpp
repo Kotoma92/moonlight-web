@@ -470,6 +470,7 @@ QJsonObject ComputerManager::nativeDisplayJson()
         obj["others_off"] = QJsonObject{
             {QStringLiteral("allowed"), offered && settings.virtualDisplayExclusive()},
             {QStringLiteral("inherited"), settings.virtualDisplayExclusiveInherited()},
+            {QStringLiteral("enforced"), settings.virtualDisplayExclusiveEnforced()},
             {QStringLiteral("active"), active},
         };
     }

@@ -1361,6 +1361,19 @@ bool AppSettings::virtualDisplayExclusiveInherited() const
     return virtualDisplayExclusive();
 }
 
+bool AppSettings::virtualDisplayExclusiveEnforced() const
+{
+    QJsonObject obj = readAll();
+    return obj.value("virtual_display_exclusive_enforced").toBool(true);
+}
+
+void AppSettings::setVirtualDisplayExclusiveEnforced(bool enabled)
+{
+    QJsonObject obj = readAll();
+    obj["virtual_display_exclusive_enforced"] = enabled;
+    writeAll(obj);
+}
+
 QString AppSettings::virtualDisplayGpu() const
 {
     const QString gpu = readAll().value("virtual_display_gpu").toString();
