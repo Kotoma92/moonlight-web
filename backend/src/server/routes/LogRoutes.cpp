@@ -18,8 +18,10 @@
 #include "server/routes/LogRoutes.h"
 #include "common/Edition.h"
 #include "common/Logger.h"
+#include "common/PrivilegedPlace.h"
 #include "common/RunFlags.h"
 #include "server/AppSettings.h"
+#include "server/ClientLogLines.h"
 #include "server/HttpServer.h"
 #include "server/LogArchive.h"
 #include "server/RestRouter.h"
@@ -30,7 +32,6 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QSysInfo>
 
@@ -41,21 +42,6 @@ namespace {
 // The file's own rotation bounds the rest.
 constexpr qsizetype kMaxBody = 512 * 1024;
 constexpr qsizetype kMaxLines = 2000;
-constexpr qsizetype kMaxLineChars = 8 * 1024;
-
-QString logDir()
-{
-    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
-           QStringLiteral("/logs");
-}
-
-Logger::Level levelOf(const QString& l)
-{
-    if (l == QLatin1String("error")) return Logger::Error;
-    if (l == QLatin1String("warn")) return Logger::Warning;
-    if (l == QLatin1String("debug")) return Logger::Debug;
-    return Logger::Info;
-}
 
 QString onOff(bool on, bool fromCli)
 {
@@ -81,7 +67,9 @@ QByteArray aboutText()
     if (!AppSettings::fileOverride().isEmpty())
         s += QStringLiteral("Settings file: %1 (--config)\n")
                  .arg(QDir::toNativeSeparators(AppSettings::fileOverride()));
-    s += QStringLiteral("\nEach log is the latest non-empty one of its kind.\n\n");
+    s += QStringLiteral("\nEach log is the latest non-empty one of its kind; a log that rotates "
+                        "comes with its previous files, %1 in all.\n\n")
+             .arg(LogArchive::kGenerationsKept);
     s += LogScrubber::notice();
     return s.toUtf8();
 }
@@ -108,53 +96,39 @@ QJsonObject statusJson(const LogArchive::Status& s)
 
 } // namespace
 
-HttpResponse writeClientLog(const HttpRequest& req, const QString& who)
+HttpResponse writeClientLog(const HttpRequest& req, const QString& who, const QString& sender,
+                            bool outOfDebug)
 {
-    if (!mw::run::debug()) return HttpResponse::error(404, "Debug mode is off");
+    const bool debug = mw::run::debug();
+    if (!clientLogHeard(debug, outOfDebug)) return HttpResponse::error(404, "Debug mode is off");
     if (req.body.size() > kMaxBody) return HttpResponse::error(413, "Batch too large");
     const QJsonObject body = QJsonDocument::fromJson(req.body).object();
     const QJsonArray lines = body.value(QStringLiteral("lines")).toArray();
     if (lines.size() > kMaxLines) return HttpResponse::error(413, "Too many lines");
 
     Logger* log = Logger::client();
-    if (!log->hasLogFile()) {
-        QDir().mkpath(logDir());
-        // Every level the page sent: the page already chose what to print.
-        log->setMinLevel(Logger::Debug);
-        log->setLogFile(logDir() + QStringLiteral("/moonlightweb-client.log"));
+    // Set once: a file that breaks later is reopened by the logger itself.
+    if (log->logFilePath().isEmpty()) {
+        // This process's log directory (common/PrivilegedPlace.h); none means
+        // the lines are not kept.
+        if (const QString dir = mw::place::logDir(); !dir.isEmpty())
+            log->setLogFile(dir + QStringLiteral("/moonlightweb-client.log"));
     }
+    // In debug mode, every level the page sent; out of it, warnings and errors
+    // only, whatever the page sent. Set on every batch, so debug mode switched
+    // during the run takes effect at the next one.
+    const Logger::Level floor = debug ? Logger::Debug : Logger::Warning;
+    log->setMinLevel(floor);
 
-    // Who, in every line: the page's own id (two tabs are two pages), the kind
-    // of user, and where from.
-    QString id = body.value(QStringLiteral("id")).toString().left(16);
-    id.remove(QRegularExpression(QStringLiteral("[^A-Za-z0-9]")));
-    const QString tag = QStringLiteral("[%1 %2@%3]").arg(id, who, req.clientAddress);
-
-    if (body.value(QStringLiteral("seq")).toInt() == 0) {
-        log->log(Logger::Info,
-                 tag + QStringLiteral(" page %1 — %2")
-                           .arg(body.value(QStringLiteral("page")).toString().left(200),
-                                body.value(QStringLiteral("ua")).toString().left(300)));
-    }
-    const int dropped = body.value(QStringLiteral("dropped")).toInt();
-    if (dropped > 0)
-        log->log(Logger::Warning,
-                 tag + QStringLiteral(" %1 earlier lines dropped (the page's buffer was full)")
-                           .arg(dropped));
-
-    for (const QJsonValue& v : lines) {
-        const QJsonObject line = v.toObject();
-        // The page's own clock: the server's stamp says when the batch came in,
-        // this one when the line was written.
-        const QString when =
-            QDateTime::fromMSecsSinceEpoch(qint64(line.value(QStringLiteral("t")).toDouble()))
-                .toString(QStringLiteral("hh:mm:ss.zzz"));
-        QString text = line.value(QStringLiteral("m")).toString();
-        if (text.size() > kMaxLineChars) text = text.left(kMaxLineChars) + QStringLiteral(" […]");
-        text.replace(QLatin1Char('\n'), QStringLiteral("\n    "));
-        log->log(levelOf(line.value(QStringLiteral("l")).toString()),
-                 tag + QLatin1Char(' ') + when + QLatin1Char(' ') + text);
-    }
+    // Share links and secrets in them are hidden (ClientLogLines.h).
+    QList<ClientLogLine> kept;
+    for (const ClientLogLine& line : clientLogLines(body, who, req.clientAddress))
+        if (line.level >= floor) kept.append(line);
+    static ClientLogBudget budget;
+    for (const ClientLogLine& line :
+         budget.admit(sender, kept, debug ? ClientLogBudget::kDebug : ClientLogBudget::kQuiet,
+                      QDateTime::currentMSecsSinceEpoch()))
+        log->log(line.level, line.text);
 
     QJsonObject obj;
     obj[QStringLiteral("status")] = QStringLiteral("ok");
@@ -166,11 +140,14 @@ void registerLogRoutes(HttpServer& server, LogArchive& archive,
 {
     RestRouter* router = server.router();
 
-    // Any session: the owner's pages, here or remote. A guest's go through
-    // /api/share/player/log, which checks their own cookie instead.
+    // Any session: the owner's pages, here or remote. One without a session
+    // never gets here (HttpServer's check before any route answers 401). A
+    // guest's go through /api/share/player/log, which checks their own cookie
+    // instead. Out of debug mode too, for their warnings and errors.
     router->post(QStringLiteral("/api/logs/client"), [](const HttpRequest& req) {
-        return writeClientLog(req,
-                              req.isHostMachine ? QStringLiteral("host") : QStringLiteral("owner"));
+        return writeClientLog(
+            req, req.isHostMachine ? QStringLiteral("host") : QStringLiteral("owner"),
+            clientLogSender(HttpServer::sessionTokenFromRequest(req), req.clientAddress), true);
     });
 
     router->get(QStringLiteral("/api/logs/archive"), [&archive](const HttpRequest& req) {
@@ -180,7 +157,8 @@ void registerLogRoutes(HttpServer& server, LogArchive& archive,
 
     router->post(QStringLiteral("/api/logs/archive"), [&archive, names](const HttpRequest& req) {
         if (!req.isLocal) return HttpResponse::error(403, "Admin only");
-        if (!archive.start(logDir(), Logger::instance()->logFilePath(), aboutText(), archiveName(),
+        if (!archive.start(mw::place::readableLogDirs(), Logger::instance()->logFilePath(),
+                           aboutText(), archiveName(),
                            LogScrubber(names ? names() : LogScrubber::Names())))
             return HttpResponse::error(409, "An archive is already being built");
         Logger::info(QStringLiteral("[Logs] Archive requested from %1").arg(req.clientAddress));

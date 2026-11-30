@@ -86,6 +86,31 @@ export const KEY_REFUSED = 'key_refused';
  */
 export const HOST_KEY_MISSING = 'host_key_missing';
 
+/**
+ * Why there is no key on this page: it is the first-run wizard, served over
+ * plain HTTP on this machine's loopback (server/FirstRunLink.h). That origin is
+ * whoever's holds the port at the time, so it keeps nothing: no key is made,
+ * read or kept there, and a request that would carry one is not sent at all,
+ * never sent without it. The key is made on HTTPS, after the wizard.
+ */
+export const PLAIN_LOOPBACK = 'plain_loopback_no_key';
+
+/**
+ * Whether this page is plain HTTP on this machine's loopback (localhost,
+ * 127.x, [::1]): the first-run wizard's origin. A TV on plain HTTP (issue #42)
+ * is on a LAN address, not this, and is left as it is.
+ */
+export function onPlainLoopback(loc = globalThis.location) {
+    if (!loc || loc.protocol !== 'http:') return false;
+    const h = String(loc.hostname || '').toLowerCase();
+    return (
+        h === 'localhost' ||
+        h === '[::1]' ||
+        h === '::1' ||
+        /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)
+    );
+}
+
 /** What /api/auth/status last said of this browser: local privilege here. */
 let localPrivilegeSaid = false;
 
@@ -249,12 +274,17 @@ function dbPut(db, key, value) {
  * browsers). Callers must treat null as "cannot bind", never as "binding
  * succeeded trivially".
  *
+ * Throws PLAIN_LOOPBACK on the first-run wizard's plain-HTTP origin (see
+ * onPlainLoopback): nothing is opened or made there, and every caller that
+ * awaits it stops before its request leaves, instead of sending it unsigned.
+ *
  * @param {{ forHost?: string }} [options]  another machine's record rather
  *   than the current host's: what a page uses when it speaks to a second
  *   machine over a connection of its own, and must present the key that
  *   machine will later be shown.
  */
 export async function loadOrCreateIdentity({ forHost } = {}) {
+    if (onPlainLoopback()) throw new Error(PLAIN_LOOPBACK);
     if (!globalThis.crypto?.subtle || !globalThis.indexedDB) {
         console.warn('[MW-BIND] WebCrypto or IndexedDB unavailable — cannot bind this browser');
         return null;
@@ -304,6 +334,7 @@ export async function loadOrCreateIdentity({ forHost } = {}) {
  * @param {{ forHost?: string }} [options]  see loadOrCreateIdentity.
  */
 export async function rememberHostIdentity(hostPublicKeyBase64, hostId, { forHost } = {}) {
+    if (onPlainLoopback()) return false;
     if (!hostPublicKeyBase64 || !globalThis.indexedDB) return false;
 
     try {
@@ -331,7 +362,7 @@ export async function rememberHostIdentity(hostPublicKeyBase64, hostId, { forHos
 
 /** Forget everything, so the next visit pairs from scratch. */
 export async function clearIdentity() {
-    if (!globalThis.indexedDB) return;
+    if (onPlainLoopback() || !globalThis.indexedDB) return;
     try {
         const db = await openDb();
         await dbPut(db, recordId(), undefined);
@@ -465,6 +496,112 @@ export async function signShareOwnerProof(hostId, nonceBase64, action, slot) {
     }
 }
 
+/**
+ * The exact bytes a booth's stream PIN request is signed over (issue #68): the
+ * backend's OwnerProof::boothMessage builds the same, field for field (both
+ * pinned to one vector in the TNR). A label of its own, and the stream's host in
+ * place of a row: a board's signature never stands for one of these.
+ */
+export function boothDigestInput(hostId, nonce, action, hostUuid) {
+    return buildSignedMessage([`${PROTOCOL}|booth`, hostId, nonce, action, hostUuid]);
+}
+
+/**
+ * Prove a booth's stream PIN request comes from this browser: sign the host's
+ * single-use challenge for @p action on @p hostUuid's stream with this browser's
+ * pairing key. Returns the base64 signature, or null when there is no key to
+ * sign with — the booth then refuses the request.
+ *
+ * @param {string} hostId       the host's identity, as the challenge named it
+ * @param {string} nonceBase64  the challenge (POST /api/share/owner-proof)
+ * @param {string} action       'booth_join' | 'booth_takeover' | 'booth_pin_read' | 'booth_pin_new'
+ * @param {string} hostUuid     the host whose stream it is about
+ */
+export async function signBoothProof(hostId, nonceBase64, action, hostUuid) {
+    const identity = await loadOrCreateIdentity();
+    if (!identity) return null;
+    try {
+        const signed = boothDigestInput(
+            hostId || '',
+            base64ToBytes(nonceBase64),
+            action,
+            hostUuid || '',
+        );
+        const sig = await crypto.subtle.sign(SIGN_PARAMS, identity.privateKey, signed);
+        return bytesToBase64(new Uint8Array(sig));
+    } catch (e) {
+        console.error('[MW-BIND] Could not sign the booth request:', e.message);
+        return null;
+    }
+}
+
+/** The labels a launch's, a Stop's and a quit ticket's signatures are made under. */
+export const LAUNCH_LABEL = `${PROTOCOL}|launch`;
+export const QUIT_TICKET_LABEL = `${PROTOCOL}|quit`;
+
+/** A slot as the host reads it from a request's body: -1 when it names none. */
+function namedSlot(body) {
+    const slot = body?.session_slot;
+    return Number.isInteger(slot) ? slot : -1;
+}
+
+/**
+ * What a request that starts or ends a stream signs after the label, the host's
+ * identity and the nonce: the backend's LaunchGate::startFields, quitFields and
+ * stopFields build the same, field for field (both pinned to one vector in the
+ * TNR). Read from the very body the request sends.
+ */
+export function startProofFields(hostUuid, body) {
+    const appId = Number.isInteger(body?.appId) ? body.appId : 0;
+    return [
+        'start',
+        hostUuid,
+        String(appId),
+        body?.standby === true ? '1' : '0',
+        String(namedSlot(body)),
+    ];
+}
+export function quitProofFields(hostUuid, body) {
+    return ['quit', hostUuid, String(namedSlot(body))];
+}
+export function stopProofFields(hostUuid) {
+    return ['stop', hostUuid];
+}
+/** And what a quit ticket signs: LaunchGate::ticketFields. */
+export function quitTicketFields(hostUuid, slot, streamId) {
+    return [hostUuid, String(slot), streamId];
+}
+
+/** The exact bytes signed under @p label, for @p hostId, over @p nonce and @p fields. */
+export function launchDigestInput(label, hostId, nonce, fields) {
+    return buildSignedMessage([label, hostId, nonce, ...fields]);
+}
+
+/**
+ * Prove a request that starts or ends a stream comes from this browser: sign
+ * the host's single-use challenge, under @p label, over @p fields. Returns the
+ * base64 signature, or null when there is no key to sign with — the host then
+ * refuses the request, as it refuses this browser's streams.
+ *
+ * @param {string} label        LAUNCH_LABEL or QUIT_TICKET_LABEL
+ * @param {string} hostId       the host's identity, as the challenge named it
+ * @param {string} nonceBase64  the challenge (POST /api/hosts/:id/launch-proof
+ *                              or /quit-ticket)
+ * @param {string[]} fields
+ */
+export async function signLaunchProof(label, hostId, nonceBase64, fields) {
+    const identity = await loadOrCreateIdentity();
+    if (!identity) return null;
+    try {
+        const signed = launchDigestInput(label, hostId || '', base64ToBytes(nonceBase64), fields);
+        const sig = await crypto.subtle.sign(SIGN_PARAMS, identity.privateKey, signed);
+        return bytesToBase64(new Uint8Array(sig));
+    } catch (e) {
+        console.error('[MW-BIND] Could not sign the launch request:', e.message);
+        return null;
+    }
+}
+
 /** Sign our answer's fingerprint. Returns the base64 signature, or null. */
 export async function signAnswer(identity, hostId, nonceHBase64, fingerprintHost, answerSdp) {
     const fingerprintBrowser = extractFingerprint(answerSdp);
@@ -536,6 +673,50 @@ export async function signPairRefusal(identity, hostId, requestId) {
         return bytesToBase64(new Uint8Array(sig));
     } catch (e) {
         console.error('[MW-PAIR] Could not sign the refusal:', e.message);
+        return null;
+    }
+}
+
+/**
+ * The bytes this page signs to let a TV on plain HTTP in for a short while
+ * (issue #42, LanHttpPairing::approveMessage in backend/src/server/LanHttpPairing.h):
+ * the code exactly as sent, for that request on that host. Same framing, under
+ * a label of its own, so that no signature of MW-PAIR-v1 stands for it.
+ */
+export function tvApprovalMessage(hostId, requestId, code) {
+    return buildSignedMessage(['MW-LANTV-v1|approve', hostId || '', requestId, code]);
+}
+
+/** The bytes this page signs to turn such a TV away (LanHttpPairing::refuseMessage). */
+export function tvRefusalMessage(hostId, requestId) {
+    return buildSignedMessage(['MW-LANTV-v1|refuse', hostId || '', requestId]);
+}
+
+/**
+ * Sign this page's yes to a TV let in for a short while: see
+ * tvApprovalMessage. The host checks it against the key of this browser's
+ * session, so a cookie copied out of this browser cannot let a TV in. Returns
+ * the base64 signature, or null.
+ */
+export async function signTvApproval(identity, hostId, requestId, code) {
+    try {
+        const signed = tvApprovalMessage(identity.hostId || hostId, requestId, code);
+        const sig = await crypto.subtle.sign(SIGN_PARAMS, identity.privateKey, signed);
+        return bytesToBase64(new Uint8Array(sig));
+    } catch (e) {
+        console.error('[MW-LANTV] Could not sign the approval:', e.message);
+        return null;
+    }
+}
+
+/** Sign this page's no to such a TV, as a yes is signed. Returns base64, or null. */
+export async function signTvRefusal(identity, hostId, requestId) {
+    try {
+        const signed = tvRefusalMessage(identity.hostId || hostId, requestId);
+        const sig = await crypto.subtle.sign(SIGN_PARAMS, identity.privateKey, signed);
+        return bytesToBase64(new Uint8Array(sig));
+    } catch (e) {
+        console.error('[MW-LANTV] Could not sign the refusal:', e.message);
         return null;
     }
 }

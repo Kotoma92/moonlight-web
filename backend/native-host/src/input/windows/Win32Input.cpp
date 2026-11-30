@@ -17,6 +17,7 @@
 
 #include "Win32Input.h"
 
+#include "../../platform/SignInScreen.h"
 #include "../../platform/windows/InputDesktop.h"
 
 #include "../../core/Log.h"
@@ -816,8 +817,8 @@ DevicesListed listMice()
 constexpr const char* kNormalDesktop = "Default";
 
 /// Whether the console session is this process's: a device's input goes to
-/// whoever has the console, SendInput's to the session it was sent from. The
-/// same question holds for our mouse, which does not ask it.
+/// whoever has the console, SendInput's to the session it was sent from. Our
+/// mouse and our keyboard both ask, at every report that could press or move.
 bool consoleIsOurs()
 {
     static const DWORD ours = []() {
@@ -981,7 +982,7 @@ void Win32Input::stop()
     const uint64_t gated = m_Gated.load(std::memory_order_relaxed);
     log::info("[native] input: " + std::to_string(m_Injected.load(std::memory_order_relaxed)) +
               " event(s) injected this session" +
-              (gated ? ", " + std::to_string(gated) + " press(es) dropped at the gate" : ""));
+              (gated ? ", " + std::to_string(gated) + " event(s) dropped at the gate" : ""));
     {
         // What the soft keyboard's text became, in one line: counts and why
         // Unicode was needed, never a character (a PIN goes through here).
@@ -1033,7 +1034,7 @@ void Win32Input::forgetHeld()
                   " key(s) and " + std::to_string(buttons) + " button(s) were down — forgotten");
 }
 
-void Win32Input::releaseAll()
+void Win32Input::releaseAll(const char* when)
 {
     std::set<int> keys;
     std::set<int> buttons;
@@ -1089,7 +1090,21 @@ void Win32Input::releaseAll()
         if (!(mouseButtons & systemmouse::buttonBit(button))) sendMouseButton(button, false);
 
     log::info("[native] input: released " + std::to_string(keys.size()) + " key(s) and " +
-              std::to_string(buttons.size()) + " button(s) at session end");
+              std::to_string(buttons.size()) + " button(s) " + when);
+}
+
+void Win32Input::releaseHeldForGate()
+{
+    if (!m_DesktopGate || !m_GateCloses.releaseDue(m_DesktopGate->generation())) return;
+    // Key-ups for what went down on the user's desktop, where the lock screen
+    // is now (or, on the secure desktop, refused by Windows, which dropped
+    // that state with the switch). Pads centred and left plugged in: the
+    // viewer's next report moves them once the gate opens again. A SYSTEM
+    // worker would have to do this on its follower, standing on the desktop;
+    // a stream with this gate never runs as one (StreamWorkerHost).
+    if (m_Follow) return;
+    releaseAll("as the desktop gate closed");
+    if (m_Gamepad) m_Gamepad->centreAll();
 }
 
 /// Straight to the OS, or through the thread that follows the desktop switch.
@@ -1172,6 +1187,23 @@ void Win32Input::runFollower()
 /// refused", which is the first question every time.
 void Win32Input::injectNow(const InputEvent& event)
 {
+    // A TV on plain HTTP (SessionConfig::defaultDesktopOnly), before anything
+    // else: every event, a pad's included, goes in only while the desktop gate
+    // is open (core/DesktopGate.h): the input desktop the user's own, read
+    // here, and the session unlocked, as its watcher read it. On the secure
+    // desktop of UAC and Ctrl+Alt+Del, and on the lock screen, which Windows 11
+    // draws on the user's own desktop, it is dropped, never queued. What the
+    // viewer held is let go of once per close, here or by the watcher, whoever
+    // comes first. The watcher says each change once in the log.
+    if (m_DesktopGate) {
+        const bool admitted =
+            m_DesktopGate->admit(platform::isUserDesktop(platform::inputDesktopName()));
+        releaseHeldForGate();
+        if (!admitted) {
+            m_Gated.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
     // Sign-in screen mode (platform/SignInScreen.h), before anything else:
     // keyboard and mouse only, each event only while the sign-in screen shows
     // and nobody is signed in on this session. The first time not, nothing is
@@ -1679,6 +1711,18 @@ void Win32Input::injectMouseMove(int deltaX, int deltaY)
     sendOne(input);
 }
 
+void Win32Input::setDesktopGate(std::shared_ptr<DesktopGate> gate)
+{
+    m_DesktopGate = std::move(gate);
+    m_GateCloses = GateCloses{};
+}
+
+void Win32Input::releaseForGate()
+{
+    if (!m_Started) return;
+    releaseHeldForGate();
+}
+
 void Win32Input::setAllowElevated(bool allow)
 {
     m_AllowElevated = allow;
@@ -1813,8 +1857,10 @@ bool minimiseEverything()
 bool Win32Input::releaseBlock()
 {
     // It asks the shell for something; the sign-in screen mode asks Windows for
-    // nothing but pictures and keys.
-    if (platform::signInScreenOnly()) return false;
+    // nothing but pictures and keys. Nor does a stream held to the user's own
+    // desktop (a TV on plain HTTP), whose messages never name it anyway: it
+    // minimises the user's windows, locked screen or not.
+    if (platform::signInScreenOnly() || m_DesktopGate) return false;
     HWND blocker = nullptr;
     {
         std::lock_guard<std::mutex> lock(m_GateMutex);
@@ -2143,14 +2189,23 @@ void Win32Input::startVirtualMouse()
 bool Win32Input::sendThroughMouseLocked(int dx, int dy, int notches, int panNotches)
 {
     if (!m_Mouse) return false;
-    for (const systemmouse::Report& report :
-         systemmouse::reports(m_MouseButtons, dx, dy, notches, panNotches)) {
+    const systemmouse::ConsoleGuard::Step step =
+        m_MouseConsole.step(consoleIsOurs(), m_MouseButtons, dx, dy, notches, panNotches);
+    if (step.changed)
+        log::info(step.aside ? "[native] input: another session has the console — our mouse is "
+                               "quiet, SendInput until it comes back"
+                             : "[native] input: the console is back — our mouse again");
+    for (const systemmouse::Report& report : step.reports) {
         if (!m_Mouse->input(report.data(), report.size())) {
             dropVirtualMouseLocked();
             return false;
         }
     }
-    return true;
+    if (!step.aside) return true;
+    for (int button = 1; button <= 5; ++button)
+        if (step.forgotten & systemmouse::buttonBit(button)) m_HeldButtons.erase(button);
+    m_MouseButtons = 0;
+    return false;
 }
 
 void Win32Input::dropVirtualMouseLocked()

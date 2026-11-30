@@ -97,7 +97,7 @@ public:
     ~DataChannelRelay() override;
 
     // PeerConnection access (not part of RelayBase interface)
-    std::shared_ptr<rtc::PeerConnection> peerConnection() const { return m_Pc; }
+    std::shared_ptr<rtc::PeerConnection> peerConnection() const override { return m_Pc; }
 
     // ── RelayBase interface ─────────────────────────────────────────────────
 
@@ -122,7 +122,7 @@ public:
         RelayBase::setInputPolicy(policy);
     }
 
-    void notifyClientTakenOver() override;
+    void notifyClientTakenOver(const QJsonObject& detail = QJsonObject()) override;
 
     void notifyClientRevoked() override;
     void notifyClientSessionEnded() override;
@@ -223,8 +223,9 @@ private:
     void handleVideoFrame(const QByteArray& data, bool isKeyframe, int frameNumber,
                           qint64 presentationTimeUs, const mwsrzoneblock::Zones* zones = nullptr);
 
-    // Best-effort exit notice ({"type": ...}) on the input DC before stop().
-    void sendExitNotice(const char* type);
+    // Best-effort exit notice ({"type": ...}, with @p detail's fields) on the
+    // input DC before stop().
+    void sendExitNotice(const char* type, const QJsonObject& detail = QJsonObject());
 
     // hidcaps on the input DC, when it is open: whether this host recreates
     // WebHID devices for this player, and why not.
@@ -234,6 +235,7 @@ private:
     // inputcaps on the input DC, when it is open: whether this player's
     // keyboard and mouse reach the host.
     void sendInputCaps();
+    void sendMicOff(const QString& why) override;
     void onKeyboardMousePolicyChanged() override { sendInputCaps(); }
 
     void setupPeerConnection(const rtc::Configuration& config);

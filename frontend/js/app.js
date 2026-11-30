@@ -49,13 +49,30 @@
 // carry leaves the address (net/linkKey.js). Nothing that follows — a request,
 // a socket, a module that writes the address into a log — ever sees it there.
 import { takeLinkKey, forgetLinkKey, putLinkKeyBack } from './net/linkKey.js';
+// And the link straight to one app it may carry (issue #63), off the address
+// before the page goes on: a reload or a Stop must never open the app again.
+import {
+    pendingAppLink,
+    appLinkAddress,
+    isAppLinkAlias,
+    markAppIcon,
+    watchAppLinks,
+} from './net/appLink.js';
+import {
+    appIconMode,
+    appIconAddress,
+    appIconName as heldAsIconName,
+    endAppIcon,
+    forgetCachedAppLink,
+    manifestWithAppLink,
+} from './net/appIcon.js';
 // Then, before any module prints: the page's console for the client log in
 // debug mode (util/ClientLog.js).
-import { refreshClientLog } from './util/ClientLog.js';
+import { keepClientLogOff, refreshClientLog } from './util/ClientLog.js';
 import { HostListView } from './ui/HostListView.js';
 import { StreamView } from './ui/StreamView.js';
 import { lockLandscape } from './ui/StreamViewFullscreen.js';
-import { SettingsView } from './ui/SettingsView.js';
+import { SettingsView, isDebugBuild, launchEnhancerAlgo } from './ui/SettingsView.js';
 import { AdminView } from './ui/AdminView.js';
 import { LoginView } from './ui/LoginView.js';
 import { SetupView } from './ui/SetupView.js';
@@ -65,9 +82,16 @@ import {
     rememberGuestTouchPadMode,
 } from './ui/PlayerJoinView.js';
 import { openPairApprove, pairRequestFromPath } from './ui/PairApproveDialog.js';
+import { openTvPairApprove, tvPairRequestFromPath } from './ui/TvPairApproveDialog.js';
+import { TvSignInView } from './ui/TvSignInView.js';
+import { qrDrawer } from './ui/qrSvg.js';
+import { lanHttpStatus } from './api/LanHttpApi.js';
 import { touchPadSettings } from './stream/TouchPadState.js';
-import { BackendClient } from './api/BackendClient.js';
+import { BackendClient, isLaunchKeyRefusal } from './api/BackendClient.js';
 import { Toast } from './ui/Toast.js';
+import { showAppLinkShortcut, closeAppLinkShortcut } from './ui/AppLinkShortcut.js';
+import { appIconName } from './ui/AppShortcutSheet.js';
+import { showAppLinkLoader, hideAppLinkLoader } from './ui/AppLinkLoader.js';
 import { DiscordLink } from './ui/DiscordLink.js';
 import * as RemoteNav from './ui/RemoteNav.js';
 import * as ViewHeaderScroll from './ui/ViewHeaderScroll.js';
@@ -86,6 +110,9 @@ import {
     IS_HANDHELD,
     IS_LOW_MEMORY,
     IS_TV,
+    IS_TOUCH_DEVICE,
+    IS_IOS,
+    IS_ANDROID,
     resolveTearing,
     hdrClientCapability,
     hdrLaunchCodec,
@@ -93,6 +120,7 @@ import {
     SCM_AV1_MAIN10,
     chroma444ClientCapability,
     chroma444Codec,
+    chroma444DeclineReason,
     IS_GECKO,
 } from './util/BrowserDetect.js';
 import {
@@ -101,6 +129,7 @@ import {
     av1HardwareHere,
     hevcFailedHere,
     migrateStoredCodecToAuto,
+    plainHttpLaunchCodec,
 } from './util/CodecAuto.js';
 import {
     startRefreshRateMonitor,
@@ -144,15 +173,29 @@ import {
     settledStreamState,
     shouldRelaunchAfterCrash,
 } from './stream/CrashRelaunch.js';
+import { GuestLadder } from './stream/GuestLadder.js';
 import * as iosAudioUnlock from './audio/iosAudioUnlock.js';
 import { init as i18nInit, applyDOM, t } from './i18n/i18n.js';
 import { escapeHtml } from './util/escapeHtml.js';
+import { showBoothPinDialog } from './ui/BoothPinDialog.js';
+import { boothErrorText } from './ui/BoothText.js';
+
+/** What a host answers a start whose take-over PIN it would not take: asked again. */
+const BOOTH_PIN_REFUSALS = new Set([
+    'booth_pin_invalid',
+    'rate_limited',
+    'owner_proof_required',
+    'owner_proof_refused',
+    'pairing_key_required',
+    'booth_session_required',
+]);
 import { micRequested, micSupported } from './audio/MicUplink.js';
 import {
     HOST_KEY_MISSING,
     KEY_REFUSED,
     isBindRefusal,
     noteLocalPrivilege,
+    onPlainLoopback,
 } from './util/pairingCrypto.js';
 import {
     startTunnel,
@@ -170,6 +213,13 @@ import {
 import { SecuringOverlay } from './ui/SecuringOverlay.js';
 import { ourStunHost } from './api/IceServers.js';
 import { probeUdp } from './api/UdpProbe.js';
+import {
+    forgetUdpFailed,
+    iceLostBeforeChannels,
+    pathFailure,
+    rememberUdpFailed,
+    skipUdpFor,
+} from './util/UdpMemory.js';
 import { InstanceMenu } from './ui/InstanceMenu.js';
 import { currentInstanceRef, importInstances, rememberInstance } from './util/instances.js';
 import { bootMark } from './util/bootTiming.js';
@@ -233,6 +283,17 @@ const SIDE_KEYS_STORE = 'mw-hs-side-keys';
 
 /** How long the boot waits for the host's answer on this browser's pairing key. */
 const PAIRING_KEY_WAIT_MS = 1500;
+
+/**
+ * How long a link straight to one app waits, just before it launches the app
+ * with no tap, for the host's answer on this browser's key (issue #63). A web
+ * app made from a page on a phone holds that page's cookie but a key of its
+ * own, made the first time it opens, which takes a while: the host's 409 came
+ * after the boot's short wait, and the link launched an app the stream was
+ * then refused for (benches of 14/11).
+ */
+const APP_LINK_PAIRING_KEY_WAIT_MS = 10000;
+
 /** The person asked for the PIN screen after a refused stream: read by the boot
  *  that follows, and gone with it. */
 const PIN_ASKED_KEY = 'mw_pin_asked';
@@ -303,6 +364,9 @@ export const MoonlightApp = {
     // none is running (see _noteSupportSession).
     _streamStartedAt: 0,
 
+    // A TV on plain HTTP (issue #42): set once at startup, by _initPlainHttpTv.
+    _plainHttpTv: false,
+
     // ── Navigation state (never destroyed by overlays) ──────────────────────
     _nav: {
         /** Always 'hosts' — the single main view */
@@ -322,6 +386,10 @@ export const MoonlightApp = {
         console.log('[MW] Initializing MoonlightWeb...');
         bootMark('init');
 
+        // A Stop the host refused for this browser's key: the app runs on, and
+        // a PIN is what mends it (isLaunchKeyRefusal).
+        BackendClient.onLaunchKeyRefused = () => this._showKeyRefused();
+
         // A stored HEVC becomes « Auto » once, before anything reads it
         // (util/CodecAuto.js).
         migrateStoredCodecToAuto();
@@ -329,7 +397,9 @@ export const MoonlightApp = {
         // Measure this screen's refresh rate now, and again whenever the
         // window may have changed screen, so a launch can tell the native
         // host without waiting for a measurement — see util/RefreshRate.js.
-        startRefreshRateMonitor();
+        // Not on the first-run wizard's plain-HTTP origin: it streams nothing
+        // and keeps nothing, the measurement included.
+        if (!onPlainLoopback()) startRefreshRateMonitor();
 
         // Before anything is on screen: the seal, whenever this page arrived
         // down a tunnel. The wait that follows is the connection being made and
@@ -418,6 +488,13 @@ export const MoonlightApp = {
         // They will be revealed by _initNavButtons() if authenticated.
         this._hideNavButtonsConditionally();
 
+        // ── A TV on plain HTTP (issue #42) ──────────────────────────────────
+        // Listed in lan_http_clients, it reaches a short list of routes and
+        // holds no HTTPS session: its own sign-in screen, then the hosts and
+        // its stream. Any other browser on http:// gets the gate that reopens
+        // the page on HTTPS, as before.
+        if (window.location.protocol === 'http:' && (await this._initPlainHttpTv())) return;
+
         // ── Host key (#k=...) — the host machine's own entry points open the
         // page with one: spend it for a host-machine session BEFORE the auth
         // check.
@@ -434,7 +511,30 @@ export const MoonlightApp = {
         const authOk = await this._checkAuth();
         bootMark('auth-checked', authOk ? 'signed in' : 'login shown');
         if (!authOk) return; // LoginView handles rendering, stop here
-        this._offerHomeScreenHandoff();
+        await this._startSignedIn();
+    },
+
+    /**
+     * The start of a signed-in page, once the auth check has passed: the setup
+     * wizard when it is due, then the app itself.
+     *
+     * Plain HTTP on this machine's loopback is the first-run wizard's origin and
+     * nothing else's (server/FirstRunLink.h). It keeps nothing, so it offers no
+     * shortcut, and it does nothing but the wizard: no router, no control
+     * channel, no housekeeping. Anything else there is the gate's link to HTTPS.
+     */
+    async _startSignedIn() {
+        const plainLoopback = onPlainLoopback();
+        // The page being made into a link's icon loaded the manifest written for
+        // it just before the reload, key and all: left as it is, or a fresh key
+        // would stand behind the one the icon carries. Any other page puts the
+        // machine's own back (net/appIcon.js).
+        if (!plainLoopback && !appIconMode()) this._offerHomeScreenHandoff();
+        // A link that reaches an installed shortcut without a load (Android).
+        // Not on the wizard's plain loopback, which follows no link.
+        if (!plainLoopback && !this._stopWatchingAppLinks) {
+            this._stopWatchingAppLinks = watchAppLinks((alias) => this._followAppLink(alias));
+        }
 
         // ── First-run setup wizard (localhost only) ────────────────────────
         // macOS/Linux have no native installer, so the app hosts the setup
@@ -442,6 +542,12 @@ export const MoonlightApp = {
         // owns provisioning), so the gate is a no-op there.
         const setupShown = await this._maybeShowSetup();
         if (setupShown) return; // SetupView handles rendering; continues on finish
+
+        if (plainLoopback) {
+            const main = document.getElementById('main-content');
+            if (main) this._renderInsecureGate(main);
+            return;
+        }
 
         this._initNavButtons();
         this._initRouter();
@@ -548,6 +654,54 @@ export const MoonlightApp = {
     },
 
     // =========================================================================
+    // A TV on plain HTTP (issue #42)
+    // =========================================================================
+
+    /**
+     * A TV listed for plain HTTP: false for any other browser, which goes on
+     * to the usual checks. Signed out, it shows its QR code and code until
+     * someone lets it in, then starts again. Signed in, it gets the hosts and
+     * nothing of the administration, the settings or the support link.
+     * @returns {Promise<boolean>}
+     */
+    async _initPlainHttpTv() {
+        const status = await lanHttpStatus();
+        if (!status) return false;
+        this._plainHttpTv = true;
+        // Its console stays its own: the client log's routes are not a TV's.
+        keepClientLogOff();
+        this._hasAdminAccess = false;
+        document.body.classList.add('plain-http-tv');
+        for (const id of ['btn-admin', 'btn-settings', 'btn-bmc']) {
+            const btn = document.getElementById(id);
+            if (btn) btn.style.display = 'none';
+        }
+        if (!status.signed_in) {
+            const main = document.getElementById('main-content');
+            if (!main) return true;
+            this.transition('login');
+            // Its QR code once the encoder has come; its address as text otherwise.
+            const qr = await qrDrawer();
+            new TvSignInView(main, { onSignedIn: () => window.location.reload(), qr }).start();
+            return true;
+        }
+        this._initRouter();
+        // The PC's name and version in the header, which the stream's bar
+        // repeats: the one part of _initAsync that is a TV's too.
+        this._readServerIdentity();
+        return true;
+    },
+
+    /** /api/health for the header alone, on a TV. Never holds the page up. */
+    async _readServerIdentity() {
+        try {
+            this._showServerIdentity(await BackendClient.get('/api/health'), { alone: true });
+        } catch (err) {
+            console.warn('[MW] Server health check failed:', err);
+        }
+    },
+
+    // =========================================================================
     // Invited player (/p/<token>)
     // =========================================================================
 
@@ -581,19 +735,25 @@ export const MoonlightApp = {
             /** @type {HTMLElement} */ (el).style.display = 'none';
         });
 
+        // The guest's congestion ladder (issue #67, step 2), across the
+        // relaunches of its leg: see stream/GuestLadder.js.
+        const ladder = new GuestLadder();
+
         const view = new PlayerJoinView(
             container,
             token,
             async (
-                { height, gaming, touchScreen, padKey },
+                { height, screen, tv, gaming, touchScreen, padKey },
                 transportIndex = 0,
                 codec,
                 rejoin = {},
             ) => {
                 // The guest's own Join starts the count of restarts after a
-                // crash again (stream/CrashRelaunch.js), as the owner's launch.
-                if (!rejoin.reconnectOf && transportIndex === 0 && !codec) {
+                // crash again (stream/CrashRelaunch.js), as the owner's launch,
+                // and its ladder from the top.
+                if (!rejoin.reconnectOf && !rejoin.ladder && transportIndex === 0 && !codec) {
                     this._crashRelaunches = [];
+                    ladder.reset();
                 }
                 // Same question as the owner's launch, same one-minute memory:
                 // a guest on a network that blocks UDP skips the UDP rungs.
@@ -606,6 +766,9 @@ export const MoonlightApp = {
                     codec,
                     udpBlocked,
                     rejoin.reconnectOf,
+                    // What Auto is worked out from on the host (issue #67),
+                    // and the ladder's step when this is one.
+                    rejoin.ladder ? { screen, tv, degrade: rejoin.degrade } : { screen, tv },
                 );
                 // Left from the veil while the rejoin was on its way.
                 if (rejoin.aborted) {
@@ -615,10 +778,12 @@ export const MoonlightApp = {
 
                 // StreamView renders (and connects) from its constructor, so the
                 // join screen has to be gone first. The veil of a rejoin after a
-                // crash stays over the new stream until its first frame.
-                const veil = rejoin.reconnectOf
-                    ? document.getElementById('stream-relaunch-loader')
-                    : null;
+                // crash, or of a ladder's step, stays over the new stream until
+                // its first frame.
+                const veil =
+                    rejoin.reconnectOf || rejoin.ladder
+                        ? document.getElementById('stream-relaunch-loader')
+                        : null;
                 container.innerHTML = '';
 
                 // The launch payload is the same shape as the owner's, so the whole
@@ -666,6 +831,76 @@ export const MoonlightApp = {
                         ? result.transport_index
                         : transportIndex;
 
+                // The ladder the host sent, and the step this stream is on. A
+                // native host has none: its governor follows the link itself.
+                ladder.adopt(result.native === true ? null : result.guest_ladder);
+                if (ladder.usable) {
+                    // One step to @p move: the toast first, as the owner's, then
+                    // this leg relaunched behind its last picture, on the same
+                    // rung and with the same cookie.
+                    const stepTo = async (move) => {
+                        const down = move.level > ladder.level;
+                        (down ? Toast.warning : Toast.info)(t(move.toast.key, move.toast.params));
+                        const again = { ladder: true, degrade: move.level, aborted: false };
+                        const frame = await streamView.captureLastFrameAsync();
+                        if (this.streamView !== streamView || streamView._quitting) return;
+                        this._showRelaunchLoader(frame, {
+                            stopLabel: t('player.leave'),
+                            onStop: () => {
+                                again.aborted = true;
+                                this._hideRelaunchLoader();
+                                if (this.streamView) {
+                                    this.streamView.quit();
+                                    return;
+                                }
+                                BackendClient.playerLeave().catch(() => {});
+                                view.refresh();
+                            },
+                        });
+                        streamView.onQuit = null;
+                        streamView.onConnectionFailed = null;
+                        streamView.onLinkLost = null;
+                        this.streamView = null;
+                        // Retired, not left: the next join replaces this worker.
+                        await streamView.quit({ silent: true, retire: true });
+                        try {
+                            await view.onJoin(
+                                { height, screen, tv, gaming, touchScreen, padKey },
+                                at,
+                                codec,
+                                again,
+                            );
+                        } catch (err) {
+                            console.error('[MW] Guest ladder step failed:', err);
+                            this._hideRelaunchLoader();
+                            if (again.aborted) return;
+                            // Its worker is still there: leaving frees the slot.
+                            BackendClient.playerLeave().catch(() => {});
+                            Toast.error(t('stream.streamDisconnected'));
+                            view.refresh();
+                        }
+                    };
+                    streamView.onCongestionSignal = () => ladder.noteSignal(performance.now());
+                    streamView.onCongestion = () => {
+                        const move = ladder.down(performance.now());
+                        if (move) stepTo(move);
+                    };
+                    // Back up once the link has been quiet long enough. Ends
+                    // with the view it was armed for.
+                    const climb = setInterval(() => {
+                        if (this.streamView !== streamView || streamView._quitting) {
+                            clearInterval(climb);
+                            return;
+                        }
+                        if (!streamView._firstFrameRendered) return;
+                        const move = ladder.up(performance.now());
+                        if (move) {
+                            clearInterval(climb);
+                            stepTo(move);
+                        }
+                    }, 5000);
+                }
+
                 streamView.onQuit = () => {
                     this.streamView = null;
                     // This browser could not decode what the backend picked: back
@@ -681,12 +916,14 @@ export const MoonlightApp = {
                         // The guest loses 4:4:4 there as the owner does, and is
                         // told the same way.
                         if (streamView._yuv444) Toast.warning(t('launch.chroma444Fallback'));
-                        view.onJoin({ height, gaming, touchScreen, padKey }, at, 'h264').catch(
-                            (err) => {
-                                console.error('[MW] Guest codec fallback failed:', err);
-                                view.refresh();
-                            },
-                        );
+                        view.onJoin(
+                            { height, screen, tv, gaming, touchScreen, padKey },
+                            at,
+                            'h264',
+                        ).catch((err) => {
+                            console.error('[MW] Guest codec fallback failed:', err);
+                            view.refresh();
+                        });
                         return;
                     }
                     // Back to the join screen: the invitation outlives the stream.
@@ -713,7 +950,11 @@ export const MoonlightApp = {
                     this.streamView = null;
                     await streamView.quit({ silent: true, retire: true });
                     try {
-                        await view.onJoin({ height, gaming, touchScreen, padKey }, next, codec);
+                        await view.onJoin(
+                            { height, screen, tv, gaming, touchScreen, padKey },
+                            next,
+                            codec,
+                        );
                     } catch (err) {
                         console.error('[MW] Guest relaunch failed:', err);
                         view.refresh();
@@ -778,7 +1019,7 @@ export const MoonlightApp = {
                     await streamView.quit({ silent: true, retire: true, takenOver: true });
                     try {
                         await view.onJoin(
-                            { height, gaming, touchScreen, padKey },
+                            { height, screen, tv, gaming, touchScreen, padKey },
                             at,
                             codec,
                             again,
@@ -850,6 +1091,9 @@ export const MoonlightApp = {
         // in (a PIN typed on the way included), then put to the administrator
         // over the hosts view. Anyone else is told it is the administrator's.
         const pairRequest = pairRequestFromPath(path);
+        // A TV's QR code (issue #42): /tv-pair-<request>, over HTTPS, for the
+        // administrator to let a TV on plain HTTP in.
+        const tvPairRequest = tvPairRequestFromPath(path);
 
         if ((path === '/admin' || path === '/sessions') && this._canReachAdmin()) {
             // Admin survives refresh — shown as overlay on hosts. Admins only:
@@ -875,6 +1119,7 @@ export const MoonlightApp = {
             this._openOverlay(initialOverlay, overlayOptions);
         }
         if (pairRequest) openPairApprove(pairRequest);
+        if (tvPairRequest) openTvPairApprove(tvPairRequest);
     },
 
     // =========================================================================
@@ -942,17 +1187,30 @@ export const MoonlightApp = {
         // loopback entry points open over http:// to dodge the cert warning /
         // Firefox blank page, so when we're on http:// show a gate that switches
         // to HTTPS instead of an unusable host list.
-        if (window.location.protocol === 'http:') {
+        if (window.location.protocol === 'http:' && !this._plainHttpTv) {
             this._renderInsecureGate(main);
             return;
         }
 
-        this.hostListView = new HostListView(main);
+        this.hostListView = new HostListView(main, { plainHttp: this._plainHttpTv === true });
         this.hostListView.onLaunchApp = (host, app) => this.launchApp(host, app);
+        this.hostListView.onAppLink = (host, app) => this._shareAppLink(host, app);
         this.hostListView.memoryKey = currentInstanceRef(tunnelHostId()).id;
         this.hostListView.canAdminister = !!this._hasAdminAccess;
         bootMark('host-page');
         this.hostListView.start();
+        // A TV on plain HTTP: none of the banners below are its to read, and
+        // their routes are not open to it.
+        if (this._plainHttpTv) return;
+
+        // The page being made into a link's icon says so, until Done.
+        const icon = appIconMode();
+        if (icon) this._showAppIcon(icon);
+
+        // A link straight to one app (issue #63) this page was opened with:
+        // served once, by pressing that app's card.
+        const appLink = pendingAppLink();
+        if (appLink) this._serveAppLink(appLink);
 
         // Tell the user how OTHER PCs reach this server (host machine), and —
         // on every machine — what is missing or better than the address they
@@ -1358,25 +1616,7 @@ export const MoonlightApp = {
         try {
             const health = await BackendClient.get('/api/health');
             console.log('[MW] Server:', health);
-            // Reflect the real backend version in the header. The HTML ships an
-            // empty, hidden placeholder so we never flash a stale/wrong number:
-            // the tag stays invisible until the real version arrives here.
-            if (health && health.version) {
-                const versionEl = /** @type {HTMLElement} */ (
-                    document.querySelector('.app-header .version')
-                );
-                if (versionEl) {
-                    versionEl.textContent = 'v' + health.version;
-                    versionEl.hidden = false;
-                }
-            }
-            // The name this machine calls itself, from the same answer. Written
-            // to the register first and drawn from it second, so the menu
-            // includes the machine it is being drawn on — and so a machine
-            // renamed in its admin page is renamed in this browser's menu the
-            // next time the browser visits it, which is the only moment the new
-            // name can be learned.
-            if (health && health.name) this._showInstanceName(health.name);
+            this._showServerIdentity(health);
         } catch (err) {
             console.warn('[MW] Server health check failed:', err);
         }
@@ -1390,22 +1630,56 @@ export const MoonlightApp = {
     },
 
     /**
+     * The header's version and machine name, from /api/health's answer: what
+     * the stream's bar repeats while the header is hidden.
+     *
+     * @param {{version?: string, name?: string} | null} health
+     * @param {{alone?: boolean}} [opts] see _showInstanceName
+     */
+    _showServerIdentity(health, { alone = false } = {}) {
+        // Reflect the real backend version in the header. The HTML ships an
+        // empty, hidden placeholder so we never flash a stale/wrong number:
+        // the tag stays invisible until the real version arrives here.
+        if (health && health.version) {
+            const versionEl = /** @type {HTMLElement} */ (
+                document.querySelector('.app-header .version')
+            );
+            if (versionEl) {
+                versionEl.textContent = 'v' + health.version;
+                versionEl.hidden = false;
+            }
+        }
+        // The name this machine calls itself, from the same answer. Written
+        // to the register first and drawn from it second, so the menu
+        // includes the machine it is being drawn on — and so a machine
+        // renamed in its admin page is renamed in this browser's menu the
+        // next time the browser visits it, which is the only moment the new
+        // name can be learned.
+        if (health && health.name) this._showInstanceName(health.name, { alone });
+    },
+
+    /**
      * Put this machine's name in the header, and make it a menu if there is
      * anywhere to go.
      *
      * Both steps in one place because the order matters: the register is
      * written before the menu is drawn, so the machine on screen appears in its
      * own list — ticked — rather than being the one entry missing from it.
+     *
+     * @param {string} name
+     * @param {{alone?: boolean}} [opts] alone: the name and nothing else, for a
+     *        TV on plain HTTP — no menu of machines it could not open from there,
+     *        and nothing written to its register.
      */
-    _showInstanceName(name) {
+    _showInstanceName(name, { alone = false } = {}) {
         const mount = document.getElementById('instance-menu');
         if (!mount) return;
 
         const ref = currentInstanceRef(tunnelHostId());
-        rememberInstance({ ...ref, name });
+        if (!alone) rememberInstance({ ...ref, name });
 
         if (!this.instanceMenu) this.instanceMenu = new InstanceMenu(mount);
-        this.instanceMenu.render(ref.id, name);
+        this.instanceMenu.render(ref.id, name, alone ? [] : undefined);
     },
 
     // =========================================================================
@@ -1451,6 +1725,13 @@ export const MoonlightApp = {
     async _redeemHostKey() {
         const link = takeLinkKey();
         if (!link) return;
+        // The first-run wizard's plain-HTTP origin keeps nothing and binds
+        // nothing: a key that reached it anyway (no link of ours carries one
+        // there) is off the address already, and is dropped unspent.
+        if (onPlainLoopback()) {
+            forgetLinkKey();
+            return;
+        }
         const { key: raw, direct } = link;
 
         let answered = false;
@@ -1550,7 +1831,7 @@ export const MoonlightApp = {
      * where there is nothing to prepare: no tunnel, or a shortcut. The console
      * says which of the first two it was.
      */
-    async _offerHomeScreenHandoff() {
+    async _offerHomeScreenHandoff(appLink = null, appName = '') {
         try {
             localStorage.removeItem(SIDE_KEYS_STORE);
         } catch {
@@ -1558,6 +1839,13 @@ export const MoonlightApp = {
         }
         const ownId = tunnelHostId();
         if (!ownId || this._runsAsShortcut()) return null;
+        // A shortcut to one app (issue #63): the same manifest, opening the link
+        // (net/appIcon.js). The alias is written into it here and never asked
+        // for: it is in no address that leaves the page. And only on a page the
+        // bootstrap's worker answers for (sw.js askThePage): one that has lost
+        // its worker would have nothing to put the manifest in.
+        if (appLink && !pageCameThroughTunnel()) return 'failed';
+        const go = isAppLinkAlias(appLink) ? appLink : null;
         try {
             const fresh = await fetch(`/api/app/web-manifest?t=${Date.now()}`, {
                 cache: 'no-store',
@@ -1566,12 +1854,15 @@ export const MoonlightApp = {
                 console.warn(`[MW] Home-screen shortcut not prepared: HTTP ${fresh.status}`);
                 return 'failed';
             }
-            const manifest = await fresh.json();
+            let manifest = await fresh.json();
             // The shell this page was drawn from may come from before the PIN,
             // without the machine's name: the host gives it to a signed-in
-            // session only. The shortcut takes its name from this answer.
+            // session only. The shortcut takes its name from this answer — but a
+            // link's icon is named after its app and its host, here as by the
+            // page (_showAppIcon).
             const title = document.querySelector('meta[name="apple-mobile-web-app-title"]');
-            if (title && typeof manifest.name === 'string' && manifest.name)
+            if (go) manifest = manifestWithAppLink(manifest, go, appName);
+            else if (title && typeof manifest.name === 'string' && manifest.name)
                 title.setAttribute('content', manifest.name);
             // The bootstrap's cache, under the file's own name: what the worker
             // matches a request for /manifest.webmanifest against (sw.js).
@@ -1628,6 +1919,236 @@ export const MoonlightApp = {
         console.log('[MW] Reloading once so a home-screen shortcut takes the signed-in page');
         this._reloadPage();
         return true;
+    },
+
+    /**
+     * The link straight to one app of a host (issue #63), from its card's
+     * button: copied on a computer; on a phone or a tablet, this page made into
+     * that link until Done, so that "Add to Home Screen" makes an icon that
+     * opens the app in one tap.
+     */
+    async _shareAppLink(host, app) {
+        let alias = '';
+        try {
+            const made = await BackendClient.createAppLink(host.uuid, app.id);
+            alias = made && made.alias;
+        } catch (err) {
+            console.warn('[MW] Link straight to an app not made:', err);
+            const full = err && err.responseBody && err.responseBody.error === 'app_links_full';
+            Toast.error(t(full ? 'appLink.full' : 'appLink.makeFailed'));
+            return;
+        }
+        const url = appLinkAddress(alias, {
+            origin: window.location.origin,
+            tunnelId: tunnelHostId(),
+        });
+        if (!url) {
+            Toast.error(t('appLink.makeFailed'));
+            return;
+        }
+        const title = appIconName(host, app);
+
+        if (!IS_TOUCH_DEVICE) {
+            try {
+                await navigator.clipboard.writeText(url);
+                Toast.success(t('appLink.copied', { name: app.displayName }));
+            } catch (err) {
+                console.warn('[MW] Link straight to an app not copied:', err);
+                Toast.error(t('appLink.copyFailed'));
+            }
+            return;
+        }
+
+        // An installed shortcut has no browser around it to add to the home
+        // screen from: the system's share sheet is all there is.
+        if (this._runsAsShortcut()) {
+            if (typeof navigator.share === 'function') {
+                navigator.share({ title, url }).catch(() => {});
+            } else {
+                try {
+                    await navigator.clipboard.writeText(url);
+                    Toast.success(t('appLink.copied', { name: app.displayName }));
+                } catch {
+                    Toast.error(t('appLink.copyFailed'));
+                }
+            }
+            return;
+        }
+        await this._makeAppIcon(alias, title);
+    },
+
+    /**
+     * Makes this page into the icon of a link straight to one app
+     * (net/appIcon.js). A phone makes its icon from the manifest the page
+     * loaded with, so the page reloads already being that link, noted in this
+     * tab first: straight to the host on "/?icon=<alias>", whose shell names the
+     * link's manifest; through the introduction server on its own address, once
+     * the worker's cache holds that manifest — only the fragment changes, and
+     * the alias is in no request. @p title names the icon, and is the name a
+     * phone proposes for it as well (I63FULL).
+     */
+    async _makeAppIcon(alias, title) {
+        closeAppLinkShortcut({ reload: false });
+        if (tunnelHostId()) {
+            if (
+                (await this._offerHomeScreenHandoff(alias, title)) !== 'ready' ||
+                !markAppIcon(alias, title)
+            ) {
+                Toast.error(t('appLink.makeFailed'));
+                // Whatever was written goes back to the machine's own.
+                if (!(await forgetCachedAppLink())) this._offerHomeScreenHandoff();
+                return;
+            }
+            try {
+                history.replaceState(
+                    history.state,
+                    '',
+                    window.location.pathname +
+                        window.location.search +
+                        appIconAddress(alias).slice(1),
+                );
+            } catch {
+                /* the mark alone is enough: the reload finds it */
+            }
+            this._reloadPage();
+            return;
+        }
+        // Straight to the host only: a page the worker answers for, without a
+        // tunnel of its own, has no shell of the host's to ask for.
+        if (pageCameThroughTunnel() || !markAppIcon(alias, title)) {
+            Toast.error(t('appLink.makeFailed'));
+            return;
+        }
+        // The icon's names go with the request, for the host to give back in
+        // the manifest: it looks nothing up (server/HomeScreenShell.h). Only
+        // when it holds as one. The name alone: the host gives it back as the
+        // short name too (I63FULL).
+        const name = heldAsIconName(title);
+        this._openAddress(`/?icon=${alias}` + (name ? `&n=${encodeURIComponent(name)}` : ''));
+    },
+
+    /**
+     * The page as the icon of a link straight to one app, until Done, a tap
+     * outside the banner or a launch: the link in the address, the app and the
+     * host as the title — which names the icon, the manifest naming nothing —
+     * and the banner saying where the browser's own button is.
+     */
+    _showAppIcon({ alias, title }) {
+        const appleTitle = document.querySelector('meta[name="apple-mobile-web-app-title"]');
+        const before = {
+            title: document.title,
+            appleTitle: appleTitle ? appleTitle.getAttribute('content') : null,
+        };
+        const address = appIconAddress(alias);
+        try {
+            history.replaceState(history.state, '', address);
+        } catch {
+            /* the manifest carries the link all the same */
+        }
+        const name = title || document.title;
+        document.title = name;
+        if (appleTitle) appleTitle.setAttribute('content', name);
+        const hint = IS_IOS
+            ? 'appLink.homeScreenHintIos'
+            : IS_ANDROID
+              ? 'appLink.homeScreenHintAndroid'
+              : 'appLink.homeScreenHint';
+        showAppLinkShortcut({
+            title: name,
+            hint: t(hint),
+            onClose: ({ reload }) => this._endAppIcon(before, address, reload),
+        });
+    },
+
+    /**
+     * Puts the page back as it was before it became a link's icon: this tab's
+     * mark, the title, the address, the manifest link and, through the tunnel,
+     * the manifest the worker's cache holds. Done reloads too, so that what the
+     * page loaded is the machine's own again; a tap elsewhere or a launch does
+     * not, or what was tapped would be lost.
+     */
+    async _endAppIcon(before, address, reload) {
+        endAppIcon();
+        document.title = before.title;
+        const appleTitle = document.querySelector('meta[name="apple-mobile-web-app-title"]');
+        if (appleTitle && before.appleTitle !== null)
+            appleTitle.setAttribute('content', before.appleTitle);
+        // A browser that reads the manifest again when it installs (Chrome on
+        // Android) then makes the machine's own icon.
+        const manifestLink = document.querySelector('link[rel="manifest"]');
+        if (manifestLink) manifestLink.setAttribute('href', '/manifest.webmanifest');
+        if (window.location.pathname + window.location.search + window.location.hash === address) {
+            try {
+                history.replaceState(history.state, '', '/');
+            } catch {
+                /* left as it is */
+            }
+        }
+        if (tunnelHostId()) {
+            const back = await this._offerHomeScreenHandoffWithin(HOME_SCREEN_HANDOFF_WAIT_MS);
+            if (back !== 'ready') await forgetCachedAppLink();
+        }
+        if (!reload) return;
+        if (tunnelHostId()) this._reloadPage();
+        else this._openAddress('/');
+    },
+
+    /** A link that reached this installed shortcut without a load (watchAppLinks). */
+    _followAppLink(alias) {
+        // A TV on plain HTTP follows none: their routes are not open to it.
+        if (this._plainHttpTv) return;
+        // Waiting in this tab, it is served by the next host list otherwise.
+        if (this.state === 'host_list' && this.hostListView) this._serveAppLink(alias);
+    },
+
+    /**
+     * Serves a link straight to one app (issue #63): the app's launch shows at
+     * once rather than the list of hosts it goes through, and nothing is
+     * launched with no tap from a session that is another browser's.
+     *
+     * That is what an iOS web app made from a page is: it holds the page's
+     * cookie but a key of its own, and the host refuses its stream — after the
+     * app was launched. So the host's answer on this browser's key is waited
+     * for here, just before the launch, wherever the link came from (a load, or
+     * a shortcut already open that only changed its fragment). Refused: the
+     * PIN, once; the link waits through it and is served after.
+     */
+    async _serveAppLink(alias) {
+        if (!this.hostListView) return;
+        showAppLinkLoader();
+        if (await this._appLinkKeyRefused()) {
+            hideAppLinkLoader();
+            this._askPinAgain();
+            return;
+        }
+        const launches = this._launchCalls;
+        try {
+            await this.hostListView.openAppLink(alias, (name) => showAppLinkLoader(name));
+        } finally {
+            // Nothing launched (gone, missing, a question answered no): the page.
+            // Launched: the loader stays until the stream, or the list again.
+            if (this._launchCalls === launches) hideAppLinkLoader();
+        }
+    },
+
+    /** Whether the host refuses this browser's key (see _serveAppLink). */
+    async _appLinkKeyRefused() {
+        // The host machine has no PIN to ask for, and a booth refuses one.
+        if (this._isHostMachine() || BackendClient.adminLocked) return false;
+        let timer;
+        const answer = await Promise.race([
+            BackendClient.ensurePairingKey().catch(() => null),
+            new Promise((resolve) => {
+                timer = setTimeout(resolve, APP_LINK_PAIRING_KEY_WAIT_MS, null);
+            }),
+        ]);
+        clearTimeout(timer);
+        return !!answer?.sessionKeyRefused;
+    },
+
+    /** Leaves this page for @p address on this origin, without a history entry. */
+    _openAddress(address) {
+        window.location.replace(address);
     },
 
     /** Whether this page IS an installed shortcut rather than a browser tab. */
@@ -1878,6 +2399,9 @@ export const MoonlightApp = {
      * refused later still says why.
      */
     async _sessionHasAnotherKey(status) {
+        // No key is made on the first-run wizard's plain-HTTP origin: it has no
+        // session to compare with either (local privilege, no login).
+        if (onPlainLoopback()) return false;
         let timer;
         const answer = await Promise.race([
             BackendClient.ensurePairingKey().catch(() => null),
@@ -2142,6 +2666,9 @@ export const MoonlightApp = {
     // =========================================================================
 
     async launchApp(host, app, codecOverride, hdrOverride, opts) {
+        // Counted for a link straight to one app, which tells from it whether its
+        // card's press reached a launch (_serveAppLink).
+        this._launchCalls = (this._launchCalls || 0) + 1;
         // A launch is already in flight or a stream is active — ignore. A second
         // launch here would trigger a backend take-over of the session the user
         // just started. (HostListView blocks card clicks too; this covers every
@@ -2150,6 +2677,9 @@ export const MoonlightApp = {
             console.warn(`[MW] Launch of "${app.name}" ignored: state=${this.state}`);
             return;
         }
+        // A stream is no time to be making a link's icon: the banner goes, and
+        // the page is put back as it was, without a reload.
+        closeAppLinkShortcut({ reload: false });
 
         // Why 4:4:4 was not asked of the host this time, if it was not. Set by
         // the two places below that drop it, read by _createStreamView.
@@ -2280,6 +2810,11 @@ export const MoonlightApp = {
             // rest of the launch is prepared, read just before /start: a
             // relaunch in this session keeps the same answer.
             this._udpProbe = this._probeUdpCached();
+            // Whether UDP failed toward this host before (util/UdpMemory.js):
+            // decided once per launch, just before /start, when the host has
+            // said whether this browser is on its network.
+            this._udpSkipped = undefined;
+            this._udpFailedHere = false;
         }
 
         // Store host/app for HEVC fallback re-launch
@@ -2362,7 +2897,17 @@ export const MoonlightApp = {
         // the launch it follows: the overlay still says Auto.
         if (!codecOverride) {
             this._codecAuto = streamingSettings.video_codec === CODEC_AUTO;
-            if (this._codecAuto) {
+            // A TV on plain HTTP asks H.264 for Auto, and for no codec stored
+            // at all (plainHttpLaunchCodec). The launch is still an Auto one:
+            // the host is told so, and HDR is not asked (below).
+            const tvCodec = this._plainHttpTv
+                ? plainHttpLaunchCodec(streamingSettings.video_codec)
+                : streamingSettings.video_codec;
+            if (tvCodec !== streamingSettings.video_codec) {
+                this._codecAuto = true;
+                streamingSettings.video_codec = tvCodec;
+                console.log('[MW] Auto: a TV on plain HTTP — asking H.264');
+            } else if (this._codecAuto) {
                 // The browser is asked about its AV1 only where the answer counts.
                 const av1 = hevcFailedHere()
                     ? { hardware: await av1HardwareHere({ gecko: IS_GECKO }), gecko: IS_GECKO }
@@ -2487,9 +3032,11 @@ export const MoonlightApp = {
         }
 
         // 4:4:4 is asked of the host only in a codec this browser decodes it in
-        // (HEVC RExt, H.264 High 4:4:4). Chrome on Windows decodes neither:
-        // asked anyway, the stream came up, failed three decodes and fell back
-        // to 4:2:0 H.264 three seconds later (B7, 03/09/2026). A browser that
+        // (HEVC RExt, H.264 High 4:4:4). Chrome on Windows once decoded
+        // neither: asked anyway, the stream came up, failed three decodes and
+        // fell back to 4:2:0 H.264 three seconds later (B7, 03/09/2026).
+        // Chrome 157 on Windows with an RTX decodes HEVC 4:4:4 (13/11/2026):
+        // the answer depends on the browser and the GPU. A browser that
         // decodes only H.264 4:4:4 is asked H.264 4:4:4 rather than an HEVC one
         // it would drop in the same way (25/09/2026, Chrome on an AMD iGPU).
         // The settings page greys the box out when neither can; this catches a
@@ -2534,8 +3081,21 @@ export const MoonlightApp = {
         }
 
         // No STUN answer: the backend skips the UDP rungs for an internet
-        // browser instead of letting each one run to its ICE deadline.
-        if ((await this._udpProbe) === false) streamingSettings.udp_blocked = true;
+        // browser instead of letting each one run to its ICE deadline. So it
+        // does where UDP failed toward this host on this kind of network and
+        // another rung carried the stream (issue #48), until UDP is tried
+        // again (util/UdpMemory.js). Never on the host's own network.
+        if (this._udpSkipped === undefined) {
+            this._udpSkipped = this._viewerOnLan === true ? null : skipUdpFor(host && host.uuid);
+            if (this._udpSkipped)
+                console.log(
+                    `[MW] UDP failed toward this host on this network before — UDP rungs` +
+                        ` skipped (${this._udpSkipped.skip}/${this._udpSkipped.of}, tried` +
+                        ' again after that or a day)',
+                );
+        }
+        if ((await this._udpProbe) === false || this._udpSkipped)
+            streamingSettings.udp_blocked = true;
 
         // Aspect ratio → the backend derives the even width from this "W:H"
         // string. The goal is a frame the HOST fills edge to edge, since anything
@@ -2669,7 +3229,21 @@ export const MoonlightApp = {
         );
 
         try {
-            const result = await BackendClient.launchApp(host.uuid, app.id, streamingSettings);
+            // A booth whose streams have PINs (issue #68): this start takes
+            // another device's stream over with its PIN. For this start only:
+            // the settings kept for a relaunch carry neither the PIN nor its
+            // proof, and need neither once the stream is this browser's.
+            const boothFields =
+                opts && opts.boothPin
+                    ? await BackendClient.boothTakeoverFields(host.uuid, opts.boothPin)
+                    : null;
+            // Asked once more if the line to the machine drops under it
+            // (launchAppKeepingLine): the second press the person would make.
+            const result = await BackendClient.launchAppKeepingLine(
+                host.uuid,
+                app.id,
+                boothFields ? { ...streamingSettings, ...boothFields } : streamingSettings,
+            );
             // Log only safe fields — never log the full response as it may contain
             // internal IP info (e.g. sessionUrl exposes Sunshine's LAN address).
             console.log('[MW] Launch result:', {
@@ -2764,6 +3338,30 @@ export const MoonlightApp = {
                 this.hostListView.clearLaunching({ failed: true });
                 this.hostListView.start();
             }
+            // The host refused the launch for this browser's key: nothing was
+            // started, and a PIN mends it. Never retried with another key.
+            if (isLaunchKeyRefusal(err)) {
+                this._showKeyRefused();
+                this.transition('app_list');
+                return;
+            }
+            // A booth whose streams have PINs (issue #68): another device
+            // streams this host. Its PIN joins their stream or starts this app
+            // in its place; a PIN this start brought and the host refused is
+            // asked again, with why.
+            const boothCode = err && err.responseBody && err.responseBody.error;
+            const boothAsks = err && err.statusCode === 409 && boothCode === 'booth_pin_required';
+            if (boothAsks || (opts && opts.boothPin && BOOTH_PIN_REFUSALS.has(boothCode))) {
+                if (this.hostListView) this.hostListView.clearLaunching();
+                this.transition('app_list');
+                this._showBoothPinPrompt(
+                    host,
+                    app,
+                    boothAsks ? err.responseBody : opts.boothInfo,
+                    boothAsks ? undefined : boothErrorText(err),
+                );
+                return;
+            }
             // Sunshine couldn't start video capture (503) — usually no awake
             // display on the host, sometimes a macOS permission it can't be
             // granted programmatically. Show an explicit dialog whose wording and
@@ -2810,7 +3408,11 @@ export const MoonlightApp = {
             const msg =
                 err && (err.aborted || err.message === 'server_timeout')
                     ? t('launch.timeout')
-                    : err.message || t('launch.failed');
+                    : err && err.statusCode === 409 && err.message === 'somebody_signed_in'
+                      ? t('hosts.somebodySignedIn')
+                      : err && err.message === 'booth_owner_only'
+                        ? t('booth.ownerOnly')
+                        : err.message || t('launch.failed');
             Toast.error(msg);
             this.transition('app_list');
         }
@@ -2833,7 +3435,56 @@ export const MoonlightApp = {
      * instead, or back out. The choices re-invoke launchApp from their own
      * click, so the iOS audio unlock keeps a gesture to hang on to.
      */
+    /**
+     * A booth whose streams have PINs (issue #68): @p info's device streams
+     * this host. Its PIN, read at the top of their screen, joins their stream
+     * as a guest, or starts @p app in its place, which ends theirs.
+     * @param {object} host
+     * @param {object} app
+     * @param {{owner?: string, app_id?: number}} info what the host said of their stream
+     * @param {{text: string, lockoutSeconds: number}} [refusal] why a PIN was just refused
+     */
+    _showBoothPinPrompt(host, app, info, refusal) {
+        if (document.querySelector('.booth-prompt-overlay')) return;
+        const theirAppId = Number(info && info.app_id) || 0;
+        const entry =
+            this.hostListView && this.hostListView.appsByHost
+                ? this.hostListView.appsByHost[host.uuid]
+                : null;
+        const theirs = ((entry && entry.apps) || []).find((a) => a.id === theirAppId);
+        showBoothPinDialog({
+            hostName: host.displayName || host.name || '',
+            ownerName: (info && typeof info.owner === 'string' && info.owner) || t('booth.someone'),
+            theirApp: theirs ? theirs.name : t('appRunning.unknownApp'),
+            myApp: app.name,
+            initial: refusal,
+            onJoin: async (pin) => {
+                const joined = await BackendClient.boothJoin(host.uuid, theirAppId, pin);
+                // The guest page of their stream; the seat's cookie is set.
+                if (joined && typeof joined.url === 'string' && joined.url.startsWith('/p/'))
+                    window.location.assign(joined.url);
+            },
+            onStartInstead: (pin) => {
+                if (this.hostListView) this.hostListView.clearLaunching();
+                this.launchApp(host, app, undefined, undefined, {
+                    skipSelfStreamWarn: true,
+                    runningChecked: true,
+                    boothPin: pin,
+                    boothInfo: info,
+                });
+            },
+            onCancel: () => {
+                if (this.hostListView) {
+                    this.hostListView.clearLaunching();
+                    this.hostListView.start();
+                }
+            },
+        });
+    },
+
     _showAppRunningDialog(host, app, runningId) {
+        // A question about the launch: the page it is asked over, not a loader.
+        hideAppLinkLoader();
         if (document.querySelector('.app-running-overlay')) return;
         const entry =
             this.hostListView && this.hostListView.appsByHost
@@ -2908,6 +3559,15 @@ export const MoonlightApp = {
             try {
                 await BackendClient.stopHostSession(host.uuid);
             } catch (e) {
+                // A booth whose streams have PINs: another device streams it,
+                // and only their PIN ends it (issue #68).
+                if (e && e.statusCode === 409 && e.responseBody?.error === 'booth_pin_required') {
+                    busy = false;
+                    cleanup();
+                    iosAudioUnlock.release();
+                    this._showBoothPinPrompt(host, app, e.responseBody);
+                    return;
+                }
                 console.error('[MW] Quitting the running app failed:', e);
                 busy = false;
                 iosAudioUnlock.release();
@@ -2944,6 +3604,7 @@ export const MoonlightApp = {
     },
 
     async _showSelfStreamWarning(host, app) {
+        hideAppLinkLoader();
         // Guard against a double-open (e.g. a replayed click).
         if (document.querySelector('.self-stream-overlay')) return;
 
@@ -3170,17 +3831,12 @@ export const MoonlightApp = {
             );
         }
 
-        // The viewer picked a microphone and the host could not take it: said
-        // once per user-initiated launch, like the transport above, with the
-        // host's own reason (a remote host, no virtual cable…). Not for the
-        // default: nobody asked for it, and it would be said at every launch.
-        if (
-            streamingSettings.mic_chosen === true &&
-            streamingSettings.mic_enabled === true &&
-            result.mic === false &&
-            !suppressShortcuts
-        ) {
-            Toast.warning(t('stream.micUnavailable', { why: result.mic_why || '' }));
+        // The microphone was on and the host could not take it (a remote host,
+        // no virtual cable…): a line of the log with the host's own reason, not
+        // a banner. The 🎤 button is not drawn, which is what the viewer sees;
+        // the host logs the same refusal on its side (Session.cpp).
+        if (streamingSettings.mic_enabled === true && result.mic === false) {
+            console.info('[Mic] Not sent:', result.mic_why || '(no reason given)');
         }
 
         this.streamView = this._createStreamView(result, host, streamingSettings, {
@@ -3542,12 +4198,15 @@ export const MoonlightApp = {
      * in the background after that. Never more than a second and a half.
      * The same answer says whether the host sees this browser on its own
      * network (`viewer_lan`), which the automatic bitrate follows; unread or
-     * from a server that does not say, the Internet rule.
+     * from a server that does not say, the Internet rule. It also says whether
+     * this is a debug build (isDebugBuild, as the settings page reads it);
+     * unread, a release build's launch.
      */
     async _readStreamLimits() {
         const read = BackendClient.getStreamingSettings()
             .then((data) => {
                 setStreamLimits(data);
+                this._debugBuild = isDebugBuild(data);
                 this._streamLimitsRead = true;
                 const lan = data && data.viewer_lan === true;
                 if (lan !== (this._viewerOnLan === true))
@@ -3899,6 +4558,8 @@ export const MoonlightApp = {
         };
         sv.onHostDisplayFormat = (msg) => this._onHostDisplayFormat(msg);
         sv.onClientScreenChanged = (device) => this._onClientScreenChanged(device);
+        // onLive: the first picture on screen — the rung it came by works.
+        sv.onLive = () => this._noteRungCarried();
         sv.autoCeilingIdle = () => !!(this._standbyView || this._relaunching);
         const ceiling = this._autoCeiling;
         sv.autoCeilingMeter = ceiling ? ceiling.meter(performance.now()) : null;
@@ -3939,7 +4600,12 @@ export const MoonlightApp = {
         // attempt always streams without enhancement.
         let videoEnhancement = streamingSettings.video_enhancement === 'on' ? 'on' : 'off';
         if (internalTransport === 'webrtc-media') videoEnhancement = 'off';
-        const videoEnhancementAlgo = streamingSettings.video_enhancement_algo || 'auto';
+        // The algorithm, named by hand in a debug build only: outside one, or
+        // saved by one and read by a release build, 'auto' (MWRELALGO).
+        const videoEnhancementAlgo = launchEnhancerAlgo(
+            streamingSettings.video_enhancement_algo,
+            this._debugBuild === true,
+        );
         // HDR: requires a WebGPU-capable browser and Sunshine negotiating HEVC
         // Main10 / AV1 10-bit. The decoder colorSpace is set accordingly.
         // A native session reports what it granted: it is asked for HDR whenever
@@ -3963,12 +4629,15 @@ export const MoonlightApp = {
         const gamepadProfile = streamingSettings.gamepad_profile || 'auto';
         const opts = {
             ...viewOpts,
+            plainHttp: this._plainHttpTv === true,
             intraRefresh: result.intra_refresh === true,
             gamepadProfile,
             // Multiplier on relative mouse motion (pointer lock). The host never
             // learns the viewer's mouse resolution, so a low-DPI mouse makes a
             // game slow to aim with, and this is the one place to answer it.
             mouseSensitivity: streamingSettings.mouse_sensitivity,
+            // Turns the notched wheel around, not the trackpad, on this device.
+            invertWheel: streamingSettings.invert_wheel === true,
             // A guest has no settings page: only what they chose in their dialog.
             touchPad: viewOpts.touchPad || touchPadSettings(streamingSettings),
             // Click-to-photon probe: the host says whether it raises its flag
@@ -4014,6 +4683,8 @@ export const MoonlightApp = {
             // "Start streams in fullscreen": the launch click already asked
             // for it; the view completes it where that was not possible.
             fullscreenOnStart: streamingSettings.fullscreen_on_start === true,
+            // "Hide the full-screen handle": a phone's or tablet's own choice.
+            hideFsHandle: streamingSettings.hide_fs_handle === true,
             // Its encoder heals a lost frame with a delta (reference
             // invalidation): the view then decodes through a gap.
             refInvalidation: result.ref_invalidation === true,
@@ -4059,11 +4730,13 @@ export const MoonlightApp = {
             // the moment of the drop; what is left is the host's answer.
             // The codec was Auto's to choose: the overlay says so beside it.
             codecAuto: viewOpts.playerMode !== true && this._codecAuto === true,
-            chroma444Declined:
-                this._chroma444Declined ||
-                (streamingSettings.chroma_444_enabled === true && result.yuv444 !== true
-                    ? 'no 4:4:4 on host'
-                    : null),
+            // A native host that grants HDR drops 4:4:4 to keep it: said as such.
+            chroma444Declined: chroma444DeclineReason(
+                this._chroma444Declined,
+                streamingSettings.chroma_444_enabled === true,
+                result.yuv444 === true,
+                result.native === true && result.hdr === true,
+            ),
             // What the host knows this stream by: asked how it ended once its
             // link goes (_onLiveLinkLost).
             streamId: typeof result.stream_id === 'string' ? result.stream_id : '',
@@ -4139,6 +4812,28 @@ export const MoonlightApp = {
                 console.log('[MW] UDP probe: no STUN answer in 1.5 s — UDP looks blocked here');
             return verdict;
         });
+    },
+
+    /**
+     * The stream is on screen: the rung it came by works (util/UdpMemory.js).
+     * A UDP rung clears what was held against UDP toward this host; another
+     * rung, after a UDP rung of this launch failed on its path, is what the
+     * next launches start on. Not on the host's own network.
+     */
+    _noteRungCarried() {
+        const host = this._lastStreamHost;
+        if (!host || !host.uuid || this._viewerOnLan === true) return;
+        const rung = (this._transportChain || [])[this._transportIndex || 0] || '';
+        if (rung.endsWith('-udp')) {
+            forgetUdpFailed(host.uuid);
+        } else if (rung && this._udpFailedHere) {
+            this._udpFailedHere = false;
+            rememberUdpFailed(host.uuid);
+            console.log(
+                `[MW] UDP failed toward this host, ${rung} carried the stream — the next` +
+                    ' launches start past UDP',
+            );
+        }
     },
 
     /** Human-readable label for a transport mode (warning toasts / logs). */
@@ -4388,7 +5083,14 @@ export const MoonlightApp = {
         // a UDP-blocked network wait twice as long for the rung that works.
         // The flag still records that a transport failed: the launch_failed
         // branch above walks on rather than giving up once it is set.
-        const iceTimedOut = /ice timeout/i.test(String(reason));
+        //
+        // Nor when ICE connected and went before a channel opened: a path
+        // that answers the checks and carries nothing does so again (issue
+        // #48, a car on LTE, seven seconds lost each time).
+        const iceTimedOut = /ice timeout/i.test(String(reason)) || iceLostBeforeChannels(reason);
+        // A UDP rung that its path failed: remembered for this host once a
+        // later rung shows the stream (_noteRungCarried).
+        if (/-udp$/.test(chain[cur] || '') && pathFailure(reason)) this._udpFailedHere = true;
         if (cur === 0 && iceTimedOut) this._firstTransportRetried = true;
         if (cur === 0 && !this._firstTransportRetried && !decoderFail && !iceTimedOut) {
             this._firstTransportRetried = true;
@@ -4772,6 +5474,9 @@ export const MoonlightApp = {
             if (reconnectOf && err && err.statusCode === 409 && err.message === 'reconnect_refused')
                 return 'reconnect_refused';
             if (isCertificateChanged(err)) return CERTIFICATE_CHANGED;
+            // Refused for this browser's key: the launch ends, as a refused
+            // binding does, and a PIN mends it.
+            if (isLaunchKeyRefusal(err)) return KEY_REFUSED;
             // The host never gave us a session — a timeout, a 502, a Sunshine
             // refusal. That is a verdict on the HOST, not on this transport, so
             // it must not be charged to the chain (see _onTransportFailed).
@@ -4842,7 +5547,10 @@ export const MoonlightApp = {
             console.log('[MW] Quality transition skipped: a share is active');
             return;
         }
+        // A TV on plain HTTP has one stream, never a standby beside it (the
+        // host refuses one): it changes quality by starting again.
         const canSeamless =
+            !this._plainHttpTv &&
             this._dualSupported !== false &&
             this.streamView &&
             this.streamView._firstFrameRendered &&
@@ -4878,6 +5586,7 @@ export const MoonlightApp = {
         } catch (err) {
             this._standbyLaunching = false;
             if (isCertificateChanged(err)) return this._onTransportFailed(CERTIFICATE_CHANGED);
+            if (isLaunchKeyRefusal(err)) return this._onTransportFailed(KEY_REFUSED);
             console.warn('[MW] Standby launch failed — legacy relaunch:', err);
             return this._relaunchTransport(relaunchIndex);
         }
@@ -5609,6 +6318,8 @@ export const MoonlightApp = {
     transition(newState) {
         console.log(`[MW] State: ${this.state} -> ${newState}`);
         this.state = newState;
+        // A link's loader goes when the stream is there, or the launch ended.
+        if (newState === 'streaming' || newState === 'host_list') hideAppLinkLoader();
         // Fullscreen entered by the launch click: the stream takes it over
         // (and leaves it on Stop); a launch that ends anywhere else gives it
         // back, so a failed launch never strands the user in a fullscreen

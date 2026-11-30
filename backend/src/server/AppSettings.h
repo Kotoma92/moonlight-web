@@ -17,12 +17,15 @@
 
 #pragma once
 
-#include <cstdint>
 #include <QList>
+#include <QPair>
 #include <QString>
 #include <QStringList>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QJsonValue>
+
+#include <optional>
 
 #include "../streaming/StreamConfig.h"
 
@@ -119,6 +122,57 @@ public:
     // default once a test from an office network streamed over it (26/10/2026);
     // false keeps every TCP port closed. Read when each connection is built.
     bool iceTcpPassive() const;
+    // ── The UDP ports every stream shares ────────────────────────────────────
+    // JSON bool "ice_udp_mux", DEFAULT true since 0.5.0 on Windows, Linux and
+    // macOS, where a real stream on the shared ports has been seen; false
+    // elsewhere (docs/design/ice-mux.md). Not seeded: absent, it follows the
+    // code's default, which an update can still change. The admin page's box
+    // "One shared port for streams" writes it (setRouterSwitches). With it the
+    // server binds the streams' UDP ports itself and keeps them, and every
+    // stream worker's ICE agent shares them; false: each stream binds a port
+    // of its own, as in 0.4.3. Read once, when the server starts, holes
+    // included: a write of the box is applied by a restart of the server
+    // (server/SharedPortsRestart.h).
+    bool iceUdpMux() const;
+    /// Whether "ice_udp_mux" and "ice_tcp_443" are on when the file does not
+    /// name them, on this system.
+    static bool sharedPortsByDefault();
+    /// The two switches of the router the pages write: each one that is set
+    /// is written, the other is left as it is. "ice_tcp_443" is not one of
+    /// them: no route writes it.
+    struct RouterSwitches
+    {
+        std::optional<bool> upnp;
+        /// The box "One shared port for streams" ticked or not
+        std::optional<bool> sharedPorts;
+    };
+    /// One read and one write of the file for all of them. A ticked box of
+    /// the shared ports takes its key out of the file when this system's
+    /// default is on, so that the key stays unseeded; an unticked one writes
+    /// false.
+    void setRouterSwitches(const RouterSwitches& switches);
+    /// The rule of setRouterSwitches, on @p obj, free of the file.
+    static void applyRouterSwitches(QJsonObject& obj, const RouterSwitches& switches,
+                                    bool onByDefault);
+    /// The rule of "ice_udp_mux" and "ice_tcp_443", free of the file and of
+    /// the system: what the key holds (undefined when it is absent) and the
+    /// default of this system. A value that is not a boolean asks for
+    /// nothing: off.
+    static bool iceUdpMuxChoice(const QJsonValue& stored, bool onByDefault);
+    // ── TCP 443 on the router ────────────────────────────────────────────────
+    // JSON bool "ice_tcp_443", DEFAULT as "ice_udp_mux", and not seeded
+    // either; typed into settings.json by hand (no route and no box writes it),
+    // read at every look of the router's 443 (no restart). With it, and with
+    // ice_udp_mux and ice_tcp_passive, the host may ask its router to forward
+    // TCP 443 to the port its streams share, for a browser on a network that
+    // lets out nothing else: only while such a browser needs it
+    // (network/Tcp443Demand), and only when it can show, alone, that nobody
+    // has 443 and that it then leads here (network/Tcp443Guard). Never with a
+    // list of the ports the router may forward (router_ports_allowed). false:
+    // 443 is never asked for, and an entry this installation holds there is
+    // taken off. A host whose 443 is forwarded by hand has nothing to gain
+    // from it.
+    bool iceTcp443() const;
     // A DEBUG switch for a bench, never for a user: JSON bool "debug_ice_drop_udp",
     // DEFAULT false, typed into the file by hand. Nothing writes it, not even its
     // default, and no API reads or sets it. With it, no UDP candidate crosses in
@@ -127,6 +181,14 @@ public:
     // network that lets UDP out (mw::ice::stripUdpCandidates). Read when each
     // connection is built.
     bool debugIceDropUdp() const;
+    // A DEBUG switch for a bench, never for a user: JSON bool "debug_ice_mux_refuse",
+    // DEFAULT false, typed into the file by hand like the one above: nothing
+    // writes it, no API reads or sets it. With it, every worker the server
+    // hands the shared ports to refuses them, as one would that found them
+    // wrong, and the stream goes on a socket of its own: the bench of the way
+    // such a stream gets its own router hole (streaming/MuxRefuse.h). It changes
+    // nothing else. The server says it once, at WARNING, when it starts.
+    bool debugIceMuxRefuse() const;
     // A DEBUG switch for a bench, never for a user: JSON string
     // "debug_tunnel_public_address", "a.b.c.d:port", DEFAULT absent, typed into
     // the file by hand like the one above, and read by no API. With it, the entry
@@ -137,6 +199,19 @@ public:
     // browser at a time. Malformed is off (TunnelPeerPolicy::parsePublicAddress).
     // Read when each connection is built.
     QString debugTunnelPublicAddress() const;
+    // A DEBUG switch for a bench, never for a user: JSON bool
+    // "debug_dev_standard_ports", DEFAULT false, typed into the file by hand
+    // like the two above, and read by no API. A DEV identity (the DEV build,
+    // or --dev) keeps to ports of its own; with this key, and only where
+    // nothing on the machine holds one of the eight conferencing ports, it
+    // walks the installed host's ports for the run: the tunnel's, the ports
+    // the streams share, and the stream block from its foot
+    // (network/PortIdentity.h). Refused, it says so in the log and keeps its
+    // own. The record of router entries follows the ports: what a run under
+    // the key left on the router is taken back by the next run under the
+    // key, and what a run without it left by the next one without it; each
+    // keeps the other's lines as they are. Read once, when the server starts.
+    bool debugDevStandardPorts() const;
 
     // ── The guests' shared feed ───────────────────────────────────────────────
     //
@@ -183,6 +258,81 @@ public:
     // at startup. Explained to owners in the wiki, Security §6.2.2.
 
     bool shareInBoothMode() const;
+
+    // ── A booth's stream PIN (issue #68) ─────────────────────────────────────
+    //
+    // Under --noadmin, each stream gets a PIN of its own, shown to whoever is
+    // watching it. A device this booth already knows enters it to join that
+    // stream as a guest, or to start another one in its place. Replaces the
+    // share links while it is on (share_in_booth_mode or not).
+    //
+    // File-only settings (no UI, no write route), seeded so they can be found,
+    // read once at startup:
+    //   "booth_stream_pin"             bool, DEFAULT false — only a real true;
+    //   "booth_join_level"             "viewer" | "gamer" | "desktop" | "full",
+    //                                  DEFAULT "viewer" — anything else reads as
+    //                                  "viewer";
+    //   "booth_takeover_idle_minutes"  0..240, DEFAULT 15 — how long a stream may
+    //                                  go without any input before another device
+    //                                  may start in its place without its PIN; 0
+    //                                  never. Anything else reads as 15.
+
+    bool boothStreamPin() const;
+    QString boothJoinLevel() const;
+    int boothTakeoverIdleMinutes() const;
+    static constexpr int kBoothTakeoverIdleMinutes = 15;
+    static constexpr int kBoothTakeoverIdleMaxMinutes = 240;
+
+    // ── How long a remembered device stays signed in (issue #60) ─────────────
+    //
+    // Days of inactivity after which a session opened with "Remember me" ends
+    // (sliding: every visit starts the count again). Sessions opened without it
+    // keep their 8 hours whatever this says (AuthManager).
+    //
+    // File-only setting (no UI, no write route): stored as JSON integer
+    // "remember_me_days", DEFAULT 90, not seeded, so the default stays the
+    // code's. Anything but a whole number from 1 to kRememberMeDaysMax reads as
+    // the default, with a log line. Read once, at startup, by AuthManager.
+    //
+    // Above the default the admin page warns the owner until they acknowledge
+    // that very value: "remember_me_days_acknowledged", written by the page
+    // (POST /api/admin/settings), an integer, 0 when never acknowledged.
+
+    static constexpr int kRememberMeDaysDefault = 90;
+    static constexpr int kRememberMeDaysMax = 3650;
+    int rememberMeDays() const;
+    int rememberMeDaysAcknowledged() const;
+    void setRememberMeDaysAcknowledged(int days);
+
+    // ── Plain HTTP for the listed TVs (issue #42) ─────────────────────────────
+    //
+    // The addresses of the devices that may use this server over plain HTTP on
+    // the local network: a TV browser that refuses a self-signed certificate.
+    // Every other device on the HTTP port is redirected to HTTPS, as always.
+    //
+    // File-only setting (no UI, no write route): stored as a JSON array of
+    // strings "lan_http_clients", DEFAULT empty (off), not seeded. Returned as
+    // written; which entries are honoured (private IPv4 only, never this
+    // machine's own address) is LanHttp::usableClients' to say. Anything that
+    // is not an array of strings reads as empty. Read at each request on the
+    // HTTP port, so a change applies without a restart.
+    QStringList lanHttpClients() const;
+
+    // ── A TV let in for a short while by a paired device (issue #42) ──────────
+    //
+    // Whether a paired device of the house that is not the administrator may
+    // let one of those TVs in, and for how long (AuthManager::mayLetInShortly).
+    // JSON bool "lan_http_short_approval", default true (Bruno, TVNA-D2 A); JSON
+    // number "lan_http_short_hours", one of 2, 4, 8 or 12, anything else reads
+    // as the default 8 (TVNA-D1 C). Turning the first off sends away the TVs
+    // let in this way. Written by POST /api/admin/settings (the administrator).
+    static constexpr int kLanHttpShortHoursDefault = 8;
+    static constexpr int kLanHttpShortHoursChoices[] = {2, 4, 8, 12};
+    bool lanHttpShortApproval() const;
+    void setLanHttpShortApproval(bool enabled);
+    int lanHttpShortHours() const;
+    /// False, and nothing written, for a value outside the choices.
+    bool setLanHttpShortHours(int hours);
 
     // ── Keyboard layout fidelity ──────────────────────────────────────────────
     //
@@ -454,14 +604,17 @@ public:
 
     // ── Diagnostic modes (admin page → Advanced) ────────────────────────────
     //
-    // "debug_mode" and "verbose_logs", JSON bools, default false. What they do
-    // is described in common/RunFlags.h; --debug and --verbose switch the same
-    // modes on for one run without writing here.
+    // "debug_mode", JSON bool, default false — true in the DEV edition
+    // (mw::edition::isDevBuild()), whose testers send us logs. What it does is
+    // described in common/RunFlags.h; --debug switches it on for one run
+    // without writing here.
+    //
+    // "verbose_logs" was the second box until the two became one. Still read,
+    // so a file where only it is true keeps the logs it asked for: it turns
+    // debug mode on. Removed by the first setDebugMode().
 
     bool debugMode() const;
     void setDebugMode(bool enabled);
-    bool verboseLogs() const;
-    void setVerboseLogs(bool enabled);
 
     // ── Chroma 4:4:4 ───────────────────────────────────────────────────────────
     //
@@ -505,6 +658,14 @@ public:
     // Ignored on Linux, which makes its own virtual source.
     QString micDevice() const;
 
+    // Whether this host takes a viewer's microphone at all (issue #69): JSON
+    // bool "viewer_mic_allowed", default true. Off, every launch that asks for
+    // one is refused with that reason (MicUplink::refusal), whatever the
+    // browser's Settings say. Set from the admin page or the command line
+    // (--allow-viewer-microphone), read as each stream starts.
+    bool viewerMicAllowed() const;
+    void setViewerMicAllowed(bool allowed);
+
     /// Host each streaming session in a --stream-worker subprocess (enables two
     /// concurrent sessions). File-only kill switch, default true.
     bool streamWorkerEnabled() const;
@@ -544,20 +705,30 @@ public:
 
     // Stored as JSON bool "virtual_display_exclusive", DEFAULT false, set from
     // the admin page (Windows, the virtual display installed): the admin
-    // ALLOWS streams to turn every other display off while they run on ours;
-    // each viewer then chooses it in the browser's streaming settings (issue
-    // #39, VirtualDisplay::ownerWantsOthersOff). Read as each activation
-    // starts.
+    // ALLOWS an owner's stream of one of this PC's displays (ours or a real
+    // one) to turn every other display off while it runs; each viewer may
+    // turn it off in the browser's streaming settings (issue #39,
+    // VirtualDisplay::ownerWantsOthersOff). Read as each stream starts.
     bool virtualDisplayExclusive() const;
-    // Also writes "virtual_display_exclusive_inherited" false: once the admin
-    // has changed the box, a browser that never chose starts unticked.
+    // Also drops "virtual_display_exclusive_inherited", left by an older
+    // server.
     void setVirtualDisplayExclusive(bool enabled);
 
-    // What a browser that never chose gets. Stored as JSON bool
-    // "virtual_display_exclusive_inherited"; absent, it is the admin's box
-    // itself: a PC updated with the box ticked (when the box alone decided)
-    // keeps its other displays going off until each viewer chooses.
+    // What a browser that never chose gets: the admin's box itself, allowed
+    // meaning on (VDEXDEF, 16/11/2026). A browser's own choice rides its
+    // launch and is never stored here. The old
+    // "virtual_display_exclusive_inherited" key, written false by an older
+    // server on every change of the box and never chosen by anyone, is
+    // ignored.
     bool virtualDisplayExclusiveInherited() const;
+
+    // Enforced on the host regardless of each browser's Settings choice.
+    // Stored as JSON bool "virtual_display_exclusive_enforced", DEFAULT true:
+    // when virtualDisplayExclusive() is true, every owner stream on the
+    // virtual display turns off the host's other screens unless the admin
+    // unchecks this to let each browser choose.
+    bool virtualDisplayExclusiveEnforced() const;
+    void setVirtualDisplayExclusiveEnforced(bool enabled);
 
     // Stored as JSON string "virtual_display_gpu", DEFAULT "" (the driver's
     // own choice), set from the virtual display's card on a PC with several
@@ -640,8 +811,21 @@ public:
     // and never a browser; no address is stored; and nothing whatever is
     // written to a viewer's device. What is owed for that is the disclosure and
     // a way to say no, both of which live on the Settings page — not a consent.
-    // Adding a field that changes this means putting this back in the path, and
-    // bumping kMetricsConsentVersion so an old answer does not cover it.
+    //
+    // The error reports (ErrorReports.h, 0.5.0) are the exception, and are
+    // sent without a consent all the same, by the owner's decision: their lines
+    // are free text. What stands in its place: only error lines, never a whole
+    // log; each through the "Download logs" scrubber (addresses, machine and
+    // user names, keys, links and app titles taken out) and through a second
+    // filter on the receiving end; no address kept there either; the same
+    // switch as the statistics, whose wording says so; and a guest's own page
+    // sends only with the box on that page left ticked. The scrubber is a best
+    // effort over free text, not a guarantee — which is why the wording says
+    // "removed first", never "never sent".
+    //
+    // Adding another field that identifies anyone means putting this back in
+    // the path, and bumping kMetricsConsentVersion so an old answer does not
+    // cover it.
     //
     // Stored as JSON object "metrics_consent", mirroring "internet_consent":
     // the exact wording that was displayed, when it was answered, through which
@@ -674,6 +858,8 @@ public:
     /// putting a consent back in the path later is an edit to two functions.
     bool updateRelayAllowed() const;
     bool sessionMetricsAllowed() const;
+    /// The error reports go with the statistics: one switch, one disclosure.
+    bool errorReportsAllowed() const;
 
     /// Turn both censuses on or off from the UI, together — the disclosure the
     /// user reads covers them as one thing. Writes the same two file-only keys
@@ -699,16 +885,18 @@ public:
     bool setupCompleted() const;
     void setSetupCompleted(bool completed);
 
+    /// The installer's provisioning file this server last applied, as
+    /// Provisioning names it (its digest and its date): the same file is not
+    /// applied twice. Empty when none was.
+    QString provisioningApplied() const;
+    void setProvisioningApplied(const QString& fingerprint);
+
     // ── UPnP NAT traversal ────────────────────────────────────────────────────
 
     /// Whether UPnP port mapping is enabled for WebRTC NAT traversal.
     /// Default: true (recommended — enables direct P2P connections from outside LAN).
     bool upnpEnabled() const;
     void setUpnpEnabled(bool enabled);
-
-    /// Base UDP port for WebRTC media streams (default: 48550).
-    /// Each stream slot binds mediaBasePort + slot.
-    uint16_t mediaBasePort() const;
 
     // ── Router ports (sticky UPnP allocation) ──────────────────────────────────
     //
@@ -719,7 +907,8 @@ public:
     //
     // Stored as JSON object "router_ports", file-only and NOT seeded — it is
     // state the allocator writes, not a preference:
-    //   {"lan_ip": "192.168.1.20", "tunnel": [3478, 3479], "media": {"0": 48550}}
+    //   {"lan_ip": "192.168.1.20", "tunnel": [3478, 3479], "media": {"0": 48550},
+    //    "mux": {"standard": 3480, "block": 48550}}
     // A remembered port is retried first and forgotten the moment the router
     // says it belongs to another machine. The numbers survive a shutdown — the
     // mappings are removed, the memory is what makes the next start land on
@@ -732,8 +921,17 @@ public:
 
     /// Router-side (external) media port remembered for a stream slot, 0 if none.
     quint16 rememberedMediaPort(int slot) const;
+    /// Every slot that has one, with it: (stream slot, router-side port).
+    QList<QPair<int, quint16>> rememberedMediaPorts() const;
     void rememberMediaPort(int slot, quint16 port);
     void forgetMediaPort(int slot);
+
+    /// Router port remembered for one of the streams' shared ports
+    /// (ice_udp_mux): `which` is RouterPortCore::kMuxStandard or kMuxBlock.
+    /// 0 if none.
+    quint16 rememberedMuxPort(int which) const;
+    void rememberMuxPort(int which, quint16 port);
+    void forgetMuxPort(int which);
 
     /// The LAN address this host had when it obtained those ports. An entry
     /// the router still points at it after a DHCP renumbering is ours to take

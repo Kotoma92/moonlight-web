@@ -15,6 +15,8 @@
  * this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "DisplayAway.h"
+#include "DisplayTurn.h"
 #include "FrameFit.h"
 #include "MacDisplays.h"
 
@@ -51,6 +53,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // The macOS capture → encode → deliver pipeline.
@@ -425,7 +428,16 @@ public:
             m_Config.height = frame.height;
         }
 
-        if (!openCapture(m_Config.width, m_Config.height, error)) return false;
+        if (!openCapture(m_Config.width, m_Config.height, error)) {
+            // A dark panel or a screen saver, said so (DisplayAway.h): what the
+            // viewer reads instead of ScreenCaptureKit's timeout alone.
+            const platform::away::AwayState away = readAwayState();
+            if (platform::away::known(away))
+                log::info("[native] the display is away at the start: " +
+                          platform::away::logReason(away));
+            error = platform::away::startError(away, error);
+            return false;
+        }
         if (m_Audio && !m_Capture->audioActive()) {
             // The stream took no audio tap (macOS 12). Nothing will ever push,
             // so the sink would tick out pure silence for the whole session.
@@ -572,6 +584,20 @@ public:
         const bool currentHiDpi =
             CGDisplayModeGetPixelWidth(current) > CGDisplayModeGetWidth(current);
         const double wantAspect = static_cast<double>(wantW) / wantH;
+        // A display turned against its panel lists its modes the panel's way
+        // or the desktop's: the current one against the desktop's rectangle
+        // says which (DisplayTurn.h), and every mode is read the same way —
+        // the client's size is the desktop's.
+        const CGRect bounds = CGDisplayBounds(id);
+        const bool modesPanelWay = platform::modeReadsPanelWay(
+            static_cast<int>(CGDisplayModeGetPixelWidth(current)),
+            static_cast<int>(CGDisplayModeGetPixelHeight(current)), bounds.size.width,
+            bounds.size.height, CGDisplayRotation(id));
+        const auto pixelsOf = [modesPanelWay](CGDisplayModeRef mode, int& w, int& h) {
+            w = static_cast<int>(CGDisplayModeGetPixelWidth(mode));
+            h = static_cast<int>(CGDisplayModeGetPixelHeight(mode));
+            if (modesPanelWay) std::swap(w, h);
+        };
 
         NSDictionary* options =
             @{(__bridge NSString*)kCGDisplayShowDuplicateLowResolutionModes : @YES};
@@ -593,8 +619,8 @@ public:
         for (CFIndex i = 0; i < count; ++i) {
             auto mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
             if (!CGDisplayModeIsUsableForDesktopGUI(mode)) continue;
-            const int w = static_cast<int>(CGDisplayModeGetPixelWidth(mode));
-            const int h = static_cast<int>(CGDisplayModeGetPixelHeight(mode));
+            int w = 0, h = 0;
+            pixelsOf(mode, w, h);
             if (w <= 0 || h <= 0) continue;
             if (w == wantW && h == wantH) {
                 if (!exact || better(mode, best)) best = mode;
@@ -620,8 +646,8 @@ public:
             return false;
         }
 
-        const int newW = static_cast<int>(CGDisplayModeGetPixelWidth(best));
-        const int newH = static_cast<int>(CGDisplayModeGetPixelHeight(best));
+        int newW = 0, newH = 0;
+        pixelsOf(best, newW, newH);
         const double newHz = CGDisplayModeGetRefreshRate(best);
         CGDisplayConfigRef config = nullptr;
         CGError err = CGBeginDisplayConfiguration(&config);
@@ -794,7 +820,21 @@ public:
         m_ClientRefreshDirty.store(true);
     }
 
+    void setSendBacklogProbe(SendBacklogProbe probe) override
+    {
+        std::lock_guard<std::mutex> lk(m_BacklogProbeMutex);
+        m_SendBacklogProbe = std::move(probe);
+    }
+
 private:
+    /// The relay's send buffer, for the governor (see setSendBacklogProbe):
+    /// how long it has stayed backed up, 0 when drained or unknown.
+    int64_t sendBacklogMs()
+    {
+        std::lock_guard<std::mutex> lk(m_BacklogProbeMutex);
+        return m_SendBacklogProbe ? m_SendBacklogProbe() : 0;
+    }
+
     bool takeLinkFeedback(LinkFeedback& out)
     {
         std::lock_guard<std::mutex> lock(m_LinkMutex);
@@ -840,6 +880,37 @@ private:
         m_Wake = kIOPMNullAssertionID;
         IOPMAssertionDeclareUserActivity(CFSTR("MoonlightWeb is streaming this display"),
                                          kIOPMUserActiveLocal, &m_Wake);
+    }
+
+    /// Why the display is away, as far as macOS says (DisplayAway.h). Read
+    /// only, on whichever thread asks, and cheap enough for a failure path:
+    /// nothing here changes the lock, the screen saver, the password or the
+    /// privacy settings, and nothing types or clicks — wakeDisplay() stays
+    /// the one thing a session does to the panel. A value read a moment late
+    /// changes only the words of a message.
+    platform::away::AwayState readAwayState() const
+    {
+        platform::away::AwayState s;
+        s.asleep = CGDisplayIsAsleep(m_Display.displayId);
+        @autoreleasepool {
+            // By bundle id only: the engine of the classic screen savers, and
+            // the host of the legacy ones (macOS 14 and later). No other
+            // process is looked into.
+            for (NSString* bundle in
+                 @[ @"com.apple.ScreenSaver.Engine", @"com.apple.ScreenSaver.legacyScreenSaver" ])
+                if ([NSRunningApplication runningApplicationsWithBundleIdentifier:bundle].count > 0)
+                    s.screenSaver = true;
+        }
+        // Not a documented key, read the way MacProbe reads the console one;
+        // absent means not locked.
+        if (CFDictionaryRef session = CGSessionCopyCurrentDictionary()) {
+            const CFTypeRef locked =
+                CFDictionaryGetValue(session, CFSTR("CGSSessionScreenIsLocked"));
+            if (locked && CFGetTypeID(locked) == CFBooleanGetTypeID())
+                s.locked = CFBooleanGetValue(static_cast<CFBooleanRef>(locked));
+            CFRelease(session);
+        }
+        return s;
     }
 
     /// The engine, not the compositor, draws the pointer: composite mode with
@@ -938,9 +1009,13 @@ private:
                           "x" + std::to_string(frame.height));
             if (openCapture(frame.width, frame.height, error)) break;
             failures++;
-            if (failures == 1)
-                log::info("[native] display is away (reconfiguring, or off), waiting for it: " +
-                          error);
+            if (failures == 1) {
+                const platform::away::AwayState away = readAwayState();
+                log::info("[native] display is away (" +
+                          (platform::away::known(away) ? platform::away::logReason(away)
+                                                       : std::string("reconfiguring, or off")) +
+                          "), waiting for it: " + error);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(restartRetryDelayMs(failures)));
         }
         if (failures > 0)
@@ -973,9 +1048,15 @@ private:
     {
         CGDisplayModeRef mode = CGDisplayCopyDisplayMode(m_Display.displayId);
         if (!mode) return false; // away: the capture reports that itself
-        const int width = static_cast<int>(CGDisplayModeGetPixelWidth(mode));
-        const int height = static_cast<int>(CGDisplayModeGetPixelHeight(mode));
+        int width = static_cast<int>(CGDisplayModeGetPixelWidth(mode));
+        int height = static_cast<int>(CGDisplayModeGetPixelHeight(mode));
         CGDisplayModeRelease(mode);
+        // Stood the desktop's way, as the probe stands m_Display's
+        // (DisplayTurn.h): a display turned during the session keeps its mode
+        // and turns its desktop, which this sees as a size of the other shape.
+        const CGRect bounds = CGDisplayBounds(m_Display.displayId);
+        platform::uprightModeSize(width, height, bounds.size.width, bounds.size.height,
+                                  CGDisplayRotation(m_Display.displayId));
         return width > 0 && height > 0 &&
                (width != m_ModePixelWidth || height != m_ModePixelHeight);
     }
@@ -1066,6 +1147,30 @@ private:
             log::info("[native] rate governor: also cuts at " +
                       std::to_string(governor.retransCut()) +
                       " SCTP chunks retransmitted in a thousand (bench retrcut=)");
+        // The relay's shed frames, the climb near the rate that overflowed and
+        // the host's own backlog: the Windows host's rule since 21/10/2026,
+        // here too since DebitRemonte3 (14/11/2026) — a 5G link overflows
+        // without retransmitting, and only the shed frames say so. ovfgood=0
+        // the bench's "before".
+        governor.setOverflowLowersGood(overflowLowersGoodByDefault(m_Config.tuning.overflowGood));
+        if (governor.overflowLowersGood())
+            log::info("[native] rate governor: a frame shed off the send buffer lowers the "
+                      "link's last good rate, the climb near the rate that overflowed goes one "
+                      "step every few seconds, and a send buffer backed up past a second cuts "
+                      "without a report (ovfgood=0 takes all three out)");
+        else
+            log::info("[native] rate governor: shed frames move nothing (bench ovfgood=0)");
+        // The session's account of the link, however the loop ends.
+        struct GovernorSummary
+        {
+            const encode::RateGovernor& g;
+            ~GovernorSummary()
+            {
+                if (g.changes() == 0) return;
+                log::info("[native] rate governor this session: " +
+                          g.summaryLine(steadyNowUs() / 1000));
+            }
+        } governorSummary{governor};
         int baseKbps = governor.targetKbps();
         m_LinkKbps = baseKbps;
         bool boosted = false;
@@ -1078,15 +1183,19 @@ private:
         };
         int cadenceLogged = 0;
         int governorLogged = 0;
+        // Every cut is written, the raises thinned out: the first ten, then
+        // one move in ten (DebitRemonte2, as on Windows).
         auto applyGovernor = [&](const char* why) {
+            const bool cut = governor.targetKbps() < baseKbps;
             baseKbps = governor.targetKbps();
             m_LinkKbps = baseKbps;
             applyBitrate(boosted ? encode::stillBitrateKbps(baseKbps) : baseKbps);
-            if (governorLogged < 10 || governor.changes() % 10 == 0) {
-                governorLogged++;
+            if (cut || governorLogged < 10 || governor.changes() % 10 == 0) {
+                if (!cut) governorLogged++;
                 log::info("[native] link: " + std::string(why) + " — encoding at " +
                           std::to_string(baseKbps) + " kbps of the " +
-                          std::to_string(governor.settingKbps()) + " set");
+                          std::to_string(governor.settingKbps()) + " set" +
+                          (cut ? governor.overflowNote() : std::string()));
             }
         };
         auto closeBurst = [&](const char* how) {
@@ -1174,7 +1283,9 @@ private:
                     if (governor.report(fb, nowMs))
                         applyGovernor(
                             fb.resumed ? "the receiver is back from the background"
-                            : fb.gaps > 0 || fb.evictions > 0                  ? "frames lost"
+                            : fb.gaps > 0 || fb.evictions > 0 ? "frames lost"
+                            : fb.overflows > 0 && governor.overflowLowersGood()
+                                ? "send buffer overflowed"
                             : fb.owdRiseMs >= encode::RateGovernor::kOveruseMs ? "delay rising"
                             : governor.retransCut() > 0 &&
                                     fb.retransPermille >= governor.retransCut()
@@ -1184,6 +1295,12 @@ private:
                 } else if (governor.tick(nowMs)) {
                     applyGovernor("no report from the receiver");
                 }
+                // The host's own look at its send buffer (RateGovernor::backlog).
+                if (governor.backlog(sendBacklogMs(), nowMs))
+                    applyGovernor("send buffer backed up for over a second");
+                encode::RateGovernor::BacklogEpisode ep;
+                if (governor.takeEndedBacklog(ep))
+                    log::info("[native] link: " + governor.drainedLine(ep));
             }
 
             const int64_t sinceRealUs = steadyNowUs() - lastRealUs;
@@ -1833,6 +1950,9 @@ private:
     std::mutex m_LinkMutex;
     LinkFeedback m_LinkFeedback;
     bool m_LinkPending = false;
+    /// The relay's send buffer for the governor — see setSendBacklogProbe.
+    std::mutex m_BacklogProbeMutex;
+    SendBacklogProbe m_SendBacklogProbe;
     encode::LinkOccupancy m_Link;
     int m_LinkKbps = 0;
 

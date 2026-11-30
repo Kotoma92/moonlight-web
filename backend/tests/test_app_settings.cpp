@@ -3,6 +3,7 @@
  */
 #include "test_framework.h"
 #include "server/AppSettings.h"
+#include "common/Edition.h"
 #include "common/Logger.h"
 
 #include "mw/native/VideoPipeline.h"
@@ -88,6 +89,27 @@ void run_app_settings_tests()
     CHECK_EQ(s.httpPort(8080), quint16(8080));
     CHECK_EQ(s.httpsPort(8443), quint16(8443));
 
+    // VDEXDEF (16/11/2026): a browser that never chose follows the admin's
+    // box itself; the key an older server wrote false is ignored, then
+    // dropped by the next change of the box.
+    {
+        CHECK(!s.virtualDisplayExclusive());
+        CHECK(!s.virtualDisplayExclusiveInherited());
+        QJsonObject obj = s.readAll();
+        obj["virtual_display_exclusive"] = true;
+        obj["virtual_display_exclusive_inherited"] = false;
+        s.writeAll(obj);
+        CHECK(s.virtualDisplayExclusiveInherited());
+        s.setVirtualDisplayExclusive(true);
+        CHECK(!s.readAll().contains("virtual_display_exclusive_inherited"));
+        CHECK(s.virtualDisplayExclusiveInherited());
+        s.setVirtualDisplayExclusive(false);
+        CHECK(!s.virtualDisplayExclusiveInherited());
+        obj = s.readAll();
+        obj.remove("virtual_display_exclusive");
+        s.writeAll(obj);
+    }
+
     // Round-trips: numbers and ports.
     s.setHttpPort(80);
     CHECK_EQ(s.httpPort(1), quint16(80));
@@ -118,8 +140,55 @@ void run_app_settings_tests()
     CHECK_EQ(s.packetMarking(), true); // marked unless the admin unticks it
     s.setPacketMarking(false);
     CHECK_EQ(s.packetMarking(), false);
-    CHECK_EQ(s.iceTcpPassive(), true);    // listens while the checks run, since 0.4.1
-    CHECK_EQ(s.debugIceDropUdp(), false); // a bench switch, never on by itself
+    CHECK_EQ(s.iceTcpPassive(), true);          // listens while the checks run, since 0.4.1
+    CHECK_EQ(s.debugIceDropUdp(), false);       // a bench switch, never on by itself
+    CHECK_EQ(s.debugDevStandardPorts(), false); // and so is this one
+    CHECK_EQ(s.debugIceMuxRefuse(), false);     // and this one
+    // The streams' shared ports and the router's TCP 443, on by default since
+    // 0.5.0 on the systems where a real stream on them has been seen. What the
+    // file says wins, and what is not a boolean asks for nothing.
+    for (const bool onByDefault : {false, true}) {
+        CHECK_EQ(AppSettings::iceUdpMuxChoice(QJsonValue(QJsonValue::Undefined), onByDefault),
+                 onByDefault);
+        CHECK_EQ(AppSettings::iceUdpMuxChoice(QJsonValue(true), onByDefault), true);
+        CHECK_EQ(AppSettings::iceUdpMuxChoice(QJsonValue(false), onByDefault), false);
+        for (const QJsonValue& odd :
+             {QJsonValue(QJsonValue::Null), QJsonValue(QStringLiteral("true")), QJsonValue(1)}) {
+            CHECK_EQ(AppSettings::iceUdpMuxChoice(odd, onByDefault), false);
+        }
+    }
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX) || defined(Q_OS_MACOS)
+    const bool sharedByDefault = true;
+#else
+    const bool sharedByDefault = false;
+#endif
+    // Nothing in the file yet (the seed has not run): the system's default,
+    // and reading never writes the keys.
+    CHECK_EQ(s.iceUdpMux(), sharedByDefault);
+    CHECK_EQ(s.iceTcp443(), sharedByDefault);
+    {
+        QFile f(s.m_FilePath);
+        CHECK(f.open(QIODevice::ReadOnly));
+        QJsonObject edited = QJsonDocument::fromJson(f.readAll()).object();
+        f.close();
+        CHECK(!edited.contains("ice_udp_mux"));
+        CHECK(!edited.contains("ice_tcp_443"));
+        CHECK(!edited.contains("debug_ice_mux_refuse"));
+        const QByteArray asFound = QJsonDocument(edited).toJson();
+        for (const bool asked : {true, false}) {
+            edited["ice_udp_mux"] = asked;
+            edited["ice_tcp_443"] = asked;
+            CHECK(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(QJsonDocument(edited).toJson());
+            f.close();
+            CHECK_EQ(s.iceUdpMux(), asked);
+            CHECK_EQ(s.iceTcp443(), asked);
+        }
+        CHECK(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(asFound);
+        f.close();
+        CHECK_EQ(s.iceUdpMux(), sharedByDefault);
+    }
     s.setHdrEnabled(true);
     CHECK_EQ(s.hdrEnabled(), true);
     s.setChroma444Enabled(true);
@@ -551,6 +620,71 @@ void run_app_settings_tests()
     s.audioTimeStretch(); // exercised (value documented as true by default)
     CHECK(s.readAll().contains("native_host_enabled"));
 
+    // The shared ports and TCP 443 are never seeded: absent after the seed,
+    // they follow the code's default, and the owner's word wins over it.
+    {
+        CHECK(!s.readAll().contains("ice_udp_mux"));
+        CHECK(!s.readAll().contains("ice_tcp_443"));
+        CHECK_EQ(s.iceUdpMux(), sharedByDefault);
+        CHECK_EQ(s.iceTcp443(), sharedByDefault);
+        QJsonObject obj = s.readAll();
+        for (const bool asked : {false, true}) {
+            obj["ice_udp_mux"] = asked;
+            obj["ice_tcp_443"] = asked;
+            s.writeAll(obj);
+            s.seedDocumentedDefaults();
+            CHECK_EQ(s.iceUdpMux(), asked);
+            CHECK_EQ(s.iceTcp443(), asked);
+        }
+        obj["ice_tcp_443"] = "yes";
+        s.writeAll(obj);
+        s.seedDocumentedDefaults();
+        CHECK(!s.iceTcp443()); // not a wish, and not taken back by a seed
+        CHECK(s.readAll().value("ice_tcp_443").isString());
+        obj.remove("ice_udp_mux");
+        obj.remove("ice_tcp_443");
+        s.writeAll(obj);
+        s.seedDocumentedDefaults();
+        CHECK(!s.readAll().contains("ice_udp_mux"));
+        CHECK(!s.readAll().contains("ice_tcp_443"));
+    }
+
+    // The admin page's box of the router's ports (setRouterSwitches): a
+    // ticked box on a system whose default is on takes its key out of the
+    // file, so it stays unseeded; an unticked one writes false; elsewhere a
+    // ticked one writes true. UPnP is written as asked. What is not asked is
+    // left as it is, "ice_tcp_443" always: no switch writes it any more.
+    {
+        using RS = AppSettings::RouterSwitches;
+        CHECK_EQ(AppSettings::sharedPortsByDefault(), sharedByDefault);
+        for (const bool onByDefault : {true, false}) {
+            QJsonObject obj{{"other", 7}, {"ice_tcp_443", false}};
+            AppSettings::applyRouterSwitches(obj, RS{std::nullopt, false}, onByDefault);
+            CHECK(obj.value("ice_udp_mux").isBool() && !obj.value("ice_udp_mux").toBool());
+            AppSettings::applyRouterSwitches(obj, RS{std::nullopt, true}, onByDefault);
+            if (onByDefault)
+                CHECK(!obj.contains("ice_udp_mux"));
+            else
+                CHECK(obj.value("ice_udp_mux") == QJsonValue(true));
+            AppSettings::applyRouterSwitches(obj, RS{false, std::nullopt}, onByDefault);
+            CHECK(obj.value("upnp_enabled") == QJsonValue(false));
+            CHECK(obj.value("ice_tcp_443") == QJsonValue(false)); // typed by hand: kept
+            CHECK(obj.value("other") == QJsonValue(7));
+            CHECK(!obj.contains("debug_dev_standard_ports"));
+            CHECK(!obj.contains("debug_ice_mux_refuse"));
+        }
+        // Through the file: untick then tick again leaves no key behind on a
+        // system whose default is on, and the getter follows. Absent, the key
+        // of 443 says what the system's default says.
+        s.setRouterSwitches(RS{std::nullopt, false});
+        CHECK(!s.iceUdpMux());
+        s.setRouterSwitches(RS{std::nullopt, true});
+        CHECK(s.iceUdpMux());
+        CHECK_EQ(s.readAll().contains("ice_udp_mux"), !sharedByDefault);
+        CHECK(!s.readAll().contains("ice_tcp_443"));
+        CHECK_EQ(s.iceTcp443(), sharedByDefault);
+    }
+
     // keyboard_layout_fidelity: three values, "auto" by default. A boolean from
     // 0.4.0 or before cannot tell a choice from the seed (false since 19/09),
     // so false moves to the new default, and true to the value that keeps its
@@ -635,6 +769,65 @@ void run_app_settings_tests()
         s.seedDocumentedDefaults();
     }
 
+    // A booth's stream PIN (issue #68): off unless a real true, joiners as
+    // viewers unless one of the four levels is named, and the idle escape at
+    // 15 minutes unless a whole number from 0 to 240 is.
+    {
+        QJsonObject obj = s.readAll();
+        CHECK(obj.contains("booth_stream_pin"));
+        CHECK(obj.contains("booth_join_level"));
+        CHECK(obj.contains("booth_takeover_idle_minutes"));
+        CHECK(!s.boothStreamPin());
+        CHECK(s.boothJoinLevel() == QStringLiteral("viewer"));
+        CHECK_EQ(s.boothTakeoverIdleMinutes(), 15);
+
+        obj["booth_stream_pin"] = true;
+        s.writeAll(obj);
+        CHECK(s.boothStreamPin());
+        s.seedDocumentedDefaults(); // a seed never undoes the owner's word
+        CHECK(s.boothStreamPin());
+        obj["booth_stream_pin"] = "true";
+        s.writeAll(obj);
+        CHECK(!s.boothStreamPin());
+        obj["booth_stream_pin"] = 1;
+        s.writeAll(obj);
+        CHECK(!s.boothStreamPin());
+
+        for (const char* level : {"viewer", "gamer", "desktop", "full"}) {
+            obj["booth_join_level"] = QString::fromLatin1(level);
+            s.writeAll(obj);
+            CHECK(s.boothJoinLevel() == QString::fromLatin1(level));
+        }
+        for (const QJsonValue bad :
+             {QJsonValue(QStringLiteral("Full")), QJsonValue(QStringLiteral("admin")),
+              QJsonValue(QString()), QJsonValue(3), QJsonValue(true)}) {
+            obj["booth_join_level"] = bad;
+            s.writeAll(obj);
+            CHECK(s.boothJoinLevel() == QStringLiteral("viewer"));
+        }
+
+        for (const int m : {0, 1, 15, 240}) {
+            obj["booth_takeover_idle_minutes"] = m;
+            s.writeAll(obj);
+            CHECK_EQ(s.boothTakeoverIdleMinutes(), m);
+        }
+        for (const QJsonValue bad : {QJsonValue(-1), QJsonValue(241), QJsonValue(2.5),
+                                     QJsonValue(QStringLiteral("0")), QJsonValue(false)}) {
+            obj["booth_takeover_idle_minutes"] = bad;
+            s.writeAll(obj);
+            CHECK_EQ(s.boothTakeoverIdleMinutes(), 15);
+        }
+
+        obj.remove("booth_stream_pin");
+        obj.remove("booth_join_level");
+        obj.remove("booth_takeover_idle_minutes");
+        s.writeAll(obj);
+        CHECK(!s.boothStreamPin());
+        CHECK(s.boothJoinLevel() == QStringLiteral("viewer"));
+        CHECK_EQ(s.boothTakeoverIdleMinutes(), 15);
+        s.seedDocumentedDefaults();
+    }
+
     // The native host is offered unless someone says otherwise — and an absent
     // key says nothing, which is the state every install before this setting is
     // in. Only an explicit false hides the card.
@@ -659,6 +852,8 @@ void run_app_settings_tests()
     }
     CHECK(s.rememberedTunnelPorts().isEmpty());
     CHECK_EQ(s.rememberedMediaPort(0), quint16(0));
+    CHECK_EQ(s.rememberedMuxPort(0), quint16(0));
+    CHECK_EQ(s.rememberedMuxPort(1), quint16(0));
     CHECK_EQ(s.routerLanIp(), QString());
 
     // Tunnel ports keep the order they were obtained in, without duplicates.
@@ -679,11 +874,45 @@ void run_app_settings_tests()
     CHECK_EQ(s.rememberedMediaPort(0), quint16(48010));
     CHECK_EQ(s.rememberedMediaPort(1), quint16(46100));
     CHECK_EQ(s.rememberedMediaPort(2), quint16(0));
+    // All of them at once, as (slot, port)
+    CHECK(s.rememberedMediaPorts() ==
+          (QList<QPair<int, quint16>>{{0, quint16(48010)}, {1, quint16(46100)}}));
     s.forgetMediaPort(0);
+    CHECK(s.rememberedMediaPorts() == (QList<QPair<int, quint16>>{{1, quint16(46100)}}));
     CHECK_EQ(s.rememberedMediaPort(0), quint16(0));
     CHECK_EQ(s.rememberedMediaPort(1), quint16(46100));
 
-    // The LAN address the ports were obtained under, and the three live in
+    // The streams' shared ports (ice_udp_mux): one number for each of the
+    // two, 0 the conferencing port and 1 the stream block's, and no other.
+    s.rememberMuxPort(0, 3480);
+    s.rememberMuxPort(1, 48550);
+    CHECK_EQ(s.rememberedMuxPort(0), quint16(3480));
+    CHECK_EQ(s.rememberedMuxPort(1), quint16(48550));
+    s.rememberMuxPort(0, 3481); // the latest one
+    CHECK_EQ(s.rememberedMuxPort(0), quint16(3481));
+    s.rememberMuxPort(0, 0); // never a port
+    CHECK_EQ(s.rememberedMuxPort(0), quint16(3481));
+    s.rememberMuxPort(2, 5000); // not one of the two
+    s.rememberMuxPort(-1, 5000);
+    CHECK_EQ(s.rememberedMuxPort(2), quint16(0));
+    CHECK_EQ(s.rememberedMuxPort(-1), quint16(0));
+    s.forgetMuxPort(2); // a no-op, not an error
+    s.forgetMuxPort(0);
+    CHECK_EQ(s.rememberedMuxPort(0), quint16(0));
+    CHECK_EQ(s.rememberedMuxPort(1), quint16(48550));
+    s.forgetMuxPort(0); // forgotten already
+    CHECK_EQ(s.rememberedMuxPort(1), quint16(48550));
+    {
+        const QJsonObject mux =
+            s.readAll().value("router_ports").toObject().value("mux").toObject();
+        CHECK_EQ(mux.size(), qsizetype(1));
+        CHECK_EQ(mux.value("block").toInt(), 48550);
+    }
+    // The others are as they were.
+    CHECK_EQ(s.rememberedMediaPort(1), quint16(46100));
+    CHECK_EQ(s.rememberedTunnelPorts(), (QList<quint16>{5349}));
+
+    // The LAN address the ports were obtained under, and all of them live in
     // one object so a reader of settings.json sees them together.
     s.setRouterLanIp("192.168.1.20");
     CHECK_EQ(s.routerLanIp(), QString("192.168.1.20"));
@@ -693,6 +922,7 @@ void run_app_settings_tests()
         CHECK(rp.contains("lan_ip"));
         CHECK(rp.contains("tunnel"));
         CHECK(rp.contains("media"));
+        CHECK(rp.contains("mux"));
     }
     // Not seeded: it is state, not a preference to discover in the file.
     {
@@ -982,6 +1212,27 @@ void run_app_settings_tests()
         CHECK_EQ(e.httpPort(1), quint16(82));
     }
 
+    SECTION("AppSettings: virtualDisplayExclusiveEnforced defaults true and toggles");
+    {
+        const QString dir = tmp.path() + "/vdexcl";
+        QDir().mkpath(dir);
+        AppSettings vd;
+        vd.m_FilePath = dir + "/settings.json";
+        CHECK(!vd.virtualDisplayExclusive());
+        CHECK(vd.virtualDisplayExclusiveEnforced());
+
+        vd.setVirtualDisplayExclusive(true);
+        CHECK(vd.virtualDisplayExclusive());
+        CHECK(vd.virtualDisplayExclusiveEnforced());
+
+        vd.setVirtualDisplayExclusiveEnforced(false);
+        CHECK(!vd.virtualDisplayExclusiveEnforced());
+        CHECK(vd.virtualDisplayExclusive());
+
+        vd.setVirtualDisplayExclusiveEnforced(true);
+        CHECK(vd.virtualDisplayExclusiveEnforced());
+    }
+
     SECTION("AppSettings: a file that is not a settings document is kept aside");
     {
         const QString dir = tmp.path() + "/bad";
@@ -1011,5 +1262,58 @@ void run_app_settings_tests()
             b.setHttpPort(83); // starts from the defaults
             CHECK_EQ(b.httpPort(1), quint16(83));
         }
+    }
+
+    SECTION("AppSettings: one Debug box, and the old verbose_logs still turns it on");
+    {
+        const QString dir = tmp.path() + "/diag";
+        QDir().mkpath(dir);
+        AppSettings d;
+        d.m_FilePath = dir + "/settings.json";
+        const bool edition = mw::edition::isDevBuild();
+        auto write = [&](const QJsonObject& obj) {
+            QFile f(d.m_FilePath);
+            CHECK(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(QJsonDocument(obj).toJson());
+            f.close();
+        };
+        auto read = [&]() {
+            QFile f(d.m_FilePath);
+            CHECK(f.open(QIODevice::ReadOnly));
+            return QJsonDocument::fromJson(f.readAll()).object();
+        };
+
+        // Neither key: the edition's default, and no second default behind it.
+        write(QJsonObject{});
+        CHECK_EQ(d.debugMode(), edition);
+        // Only the old key: it is what this file asked for.
+        write(QJsonObject{{"verbose_logs", true}});
+        CHECK(d.debugMode());
+        write(QJsonObject{{"verbose_logs", false}});
+        CHECK_EQ(d.debugMode(), edition);
+        // Both keys: either one on is on.
+        write(QJsonObject{{"debug_mode", false}, {"verbose_logs", true}});
+        CHECK(d.debugMode());
+        write(QJsonObject{{"debug_mode", true}, {"verbose_logs", false}});
+        CHECK(d.debugMode());
+        write(QJsonObject{{"debug_mode", false}, {"verbose_logs", false}});
+        CHECK(!d.debugMode());
+        // A DEV tester's unticked box holds: the old key's absence adds nothing.
+        write(QJsonObject{{"debug_mode", false}});
+        CHECK(!d.debugMode());
+
+        // Saving the box leaves one key, and the rest of the file as it was.
+        write(QJsonObject{{"debug_mode", false}, {"verbose_logs", true}, {"http_port", 81}});
+        d.setDebugMode(false);
+        QJsonObject saved = read();
+        CHECK(!saved.contains("verbose_logs"));
+        CHECK_EQ(saved.value("debug_mode").toBool(true), false);
+        CHECK_EQ(saved.value("http_port").toInt(), 81);
+        CHECK(!d.debugMode());
+        d.setDebugMode(true);
+        saved = read();
+        CHECK(saved.value("debug_mode").toBool(false));
+        CHECK(!saved.contains("verbose_logs"));
+        CHECK(d.debugMode());
     }
 }

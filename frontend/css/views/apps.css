@@ -272,7 +272,8 @@
 .app-card-badge {
     position: absolute;
     top: var(--space-2);
-    left: var(--space-2);
+    /* Right: the top left corner is the link button's (issue #63). */
+    right: var(--space-2);
     padding: 1px var(--space-2);
     font-family: var(--font-mono);
     font-size: var(--fs-xs);
@@ -282,6 +283,99 @@
     background: var(--neon-cyan);
     pointer-events: none;
 }
+/* ── The link straight to an app (issue #63) ────────────────────────────
+   Made from the host's ⋮ menu: a sheet to pick the app, and on a phone or a
+   tablet the name its home-screen icon will take. */
+.app-shortcut-sheet label {
+    display: block;
+    margin: var(--space-3) 0 var(--space-1);
+    font-size: var(--fs-xs);
+    color: var(--text-secondary);
+}
+.app-shortcut-sheet select {
+    width: 100%;
+    padding: var(--space-2) var(--space-3);
+    font: inherit;
+    font-size: 16px; /* under 16 px, iOS zooms the page on focus */
+    color: var(--text-primary, #fff);
+    background: var(--surface-1, #05080b);
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    border-radius: var(--radius-sm);
+}
+.app-shortcut-name {
+    margin-top: var(--space-3);
+    font-size: var(--fs-xs);
+    color: var(--text-secondary);
+}
+.app-shortcut-name strong {
+    display: block;
+    margin-top: 2px;
+    font-size: var(--fs-sm);
+    color: var(--text-primary, #fff);
+    overflow-wrap: anywhere;
+}
+
+/* What a link straight to one app shows while it opens: the launch, not the
+   list of hosts behind it. Under the toasts, which say how the launch goes,
+   and under the stream once it is there. */
+.app-link-loader {
+    position: fixed;
+    inset: 0;
+    z-index: 900;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-3);
+    padding: var(--space-4);
+    background: var(--surface-0);
+    color: var(--text-primary, #fff);
+    text-align: center;
+}
+.app-link-loader-spin {
+    width: 32px;
+    height: 32px;
+    border: 3px solid var(--text-3);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: btnSpin 0.8s linear infinite;
+}
+
+/* The banner that turns the page into a home-screen icon for one app. */
+.app-link-banner {
+    position: fixed;
+    left: 50%;
+    bottom: calc(var(--space-4) + env(safe-area-inset-bottom, 0px));
+    transform: translateX(-50%);
+    z-index: 1000;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+    width: min(560px, calc(100vw - 32px));
+    padding: var(--space-3) var(--space-4);
+    background: var(--surface-2);
+    border: 1px solid var(--neon-cyan);
+    border-radius: var(--radius-sm);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.app-link-banner-text {
+    display: flex;
+    flex: 1 1 220px;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+.app-link-banner-text strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.app-link-banner-actions {
+    display: flex;
+    gap: var(--space-2);
+}
+
 .app-card-quit {
     margin-top: calc(-1 * var(--space-1));
     padding: 2px var(--space-3);
@@ -405,10 +499,10 @@
 
 /* ── A display a stream turned off (issue #39) ───────────────────────────── */
 /* While a stream on the virtual display has the PC's other screens off, their
-   cards stay where they were, drawn dark: the machine in grey, and behind it
-   a ghost of its glow, cyan one way and magenta the other, drifting a few
-   pixels over seconds. Slow on purpose, never a blink: the card is asleep,
-   not in alarm. It opens nothing (HostListView), and lifts on no hover. */
+   cards stay where they were, drawn dark: the machine in grey, still, with
+   the faint cyan glow every card has. No colour fringe: a magenta ghost read
+   as a rendering fault (VDBENCH2, 21/11/2026). The card is asleep, not in
+   alarm. It opens nothing (HostListView), and lifts on no hover. */
 .app-card--off {
     cursor: default;
 }
@@ -419,7 +513,7 @@
     transform: none;
 }
 .app-card--off .app-icon-sprite {
-    animation: app-card-ghost 7s ease-in-out infinite alternate;
+    filter: grayscale(1) brightness(0.42) drop-shadow(0 0 2px rgba(0, 229, 255, 0.22));
 }
 .app-card--off .app-card-name {
     color: var(--text-3);
@@ -430,16 +524,6 @@
 .app-card--off:hover .app-icon-label,
 .app-card--off:focus-visible .app-icon-label {
     animation: none;
-}
-@keyframes app-card-ghost {
-    from {
-        filter: grayscale(1) brightness(0.42) drop-shadow(-3px 0 1px rgba(0, 229, 255, 0.28))
-            drop-shadow(3px 0 1px rgba(255, 42, 109, 0.18));
-    }
-    to {
-        filter: grayscale(1) brightness(0.42) drop-shadow(3px 1px 2px rgba(0, 229, 255, 0.16))
-            drop-shadow(-3px -1px 2px rgba(255, 42, 109, 0.26));
-    }
 }
 .app-card-off-note {
     position: absolute;
@@ -461,11 +545,6 @@
 @media (prefers-reduced-motion: reduce) {
     .app-card--launching .app-card-name {
         animation: none;
-    }
-    /* The ghost holds still, half-way between its two drifts. */
-    .app-card--off .app-icon-sprite {
-        animation: none;
-        filter: grayscale(1) brightness(0.42) drop-shadow(0 0 2px rgba(0, 229, 255, 0.22));
     }
     .app-card--launching::before {
         animation: none;

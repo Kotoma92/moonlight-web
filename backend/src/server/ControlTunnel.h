@@ -127,6 +127,20 @@ public:
         m_KnownCaller = std::move(isKnown);
     }
 
+    /// A TCP connection that came in on the streams' shared port and whose
+    /// first frame names one of this tunnel's ICE agents (network/IceMuxTcp,
+    /// by the router's TCP 443: settings.json ice_tcp_443): it is taken out
+    /// of the listener and offered to that agent, in this process, whose own
+    /// gate decides as for a connection to its own listener. On the main
+    /// thread. One for a peer that is gone is closed.
+    void takeSharedConnection(quint32 feed, quint32 number);
+
+    /// Internet Access was turned off (server/InternetAccessOff.h): every
+    /// browser goes, its channel open or not, kept after a `close` or not, and
+    /// its router hole with it. From the moment the switch is off, the tunnel
+    /// takes no browser and goes on with none (mw::internetoff::tunnelAdmits).
+    void dropAllPeers(const QString& why);
+
     // The wire format lives in server/TunnelFrame.h, on its own and free of
     // libdatachannel — its other half is JavaScript on a machine we will never
     // see, so it is the one part of this that has to be testable in isolation.
@@ -164,6 +178,27 @@ private:
         /// eight identical candidates to check in turn.
         bool publicCandidateSent = false;
         bool publicTcpCandidateSent = false; // the passive listener's, ice_tcp_passive
+        /// The copy of that one on the router's TCP 443 (ice_tcp_443), and the
+        /// number this connection's agent is known under where such a
+        /// connection comes in (IceMuxTcp::openHere()); 0 when none is
+        /// expected there.
+        bool public443CandidateSent = false;
+        quint32 sharedFeed = 0;
+        /// This browser said it needs the router's TCP 443 (needs443 in its
+        /// hello, or a failure report): only such a browser is offered the copy
+        /// on 443, and its saying so is what may have 443 asked for
+        /// (RouterPortAllocator::need443(), mw::tcp443::Asker::Rendezvous).
+        bool wants443 = false;
+        /// That copy, made as the listener's candidate came, and kept until
+        /// it may be sent: 443 may be held only seconds after the browser
+        /// asked (tcp443Changed()). With its media line.
+        std::string by443Candidate;
+        std::string by443Mid;
+        /// A connection by the shared port was taken by this connection's
+        /// agent; and, once it connected so, it is counted as a browser on 443
+        /// (RouterPortAllocator::peer443()) until it goes.
+        bool tookBy443 = false;
+        bool countedOn443 = false;
         /// The bench switch debug_ice_drop_udp, read when the connection was
         /// built: no UDP candidate crosses either way (mw::ice::isUdpCandidate).
         bool dropUdp = false;
@@ -229,6 +264,25 @@ private:
     /// Refuse this connection and take it down. The peer is DESTROYED — every
     /// caller must return immediately afterwards.
     void abort(Peer& p, const QString& why);
+    /// This peer's agent is expected where a connection by the router's TCP
+    /// 443 comes in, from now on and for as long as an agent checks: true
+    /// when it is (it was already, or the listener of the shared ports took
+    /// it). False when 443 leads nowhere of this host's, or it cannot be.
+    bool expectBy443(Peer& p);
+    /// It expects none there any more: connected, or gone.
+    void endBy443(Peer& p, bool connected);
+    /// The copy on 443 this browser asked for goes, once: when 443 leads here
+    /// and its agent is expected where such a connection comes in.
+    void offerBy443(Peer& p);
+    /// The router's 443 leads here from now on, or no longer does: the
+    /// browsers that asked for it and wait are offered the copy.
+    void onTcp443Changed(quint16 leadsTo);
+    /// This browser no longer counts as one on 443 (it goes, or is rebuilt).
+    void uncount443(Peer& p);
+    /// This browser said it needs 443, through the introduction server: it is
+    /// offered the copy on 443 when 443 leads here, and 443 is asked for
+    /// within the bounds of such an ask (mw::tcp443::Asker::Rendezvous).
+    void want443(Peer& p);
 
     void onChannelMessage(const QString& sessionId, const QByteArray& message);
     void handleRequestFrame(Peer& p, quint32 id, const QByteArray& payload);

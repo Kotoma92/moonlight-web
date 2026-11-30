@@ -63,20 +63,12 @@
   #define MyAppName "MoonlightWebDev"
   #define MyAppId "{5B1E7A8C-8D0E-4F53-8D6F-E1373C70AFE6}"
   #define MyIconFile "..\..\frontend\assets\dev\favicon.ico"
-  ; The DEV edition listens on the DEV ports (Edition.h), clear of 443.
-  #define MyHttpsSuffix ":48443"
 #else
   #define MyAppName "MoonlightWeb"
   #define MyAppId "{6F2C9E4A-7B3D-4E5F-9A1C-2D8E4B6F0A33}"
   #define MyIconFile "..\..\frontend\assets\favicon.ico"
-  #define MyHttpsSuffix ""
 #endif
 #define MyAppExe MyAppName + ".exe"
-; Provisional admin URL written before first launch. The server rewrites this
-; Desktop shortcut on startup with the real HTTPS port / public domain.
-#ifndef AdminUrl
-  #define AdminUrl "https://localhost" + MyHttpsSuffix + "/admin"
-#endif
 
 [Setup]
 ; "{{" is Inno's escape for a literal brace.
@@ -118,6 +110,12 @@ WizardSmallImageFile=..\..\frontend\assets\logo-512.png
 UninstallDisplayIcon={app}\{#MyAppExe}
 UninstallDisplayName={#MyAppName}
 PrivilegesRequired=admin
+; Setup keeps its own log, "Setup Log <date> #<n>.txt" in the %TEMP% of the
+; account it runs as, so that a step that went wrong on someone's machine
+; leaves a trace to read. The rule for that file: no Log() in [Code] ever
+; writes a link, a key (#k=), a token, a PIN, a claim code or an address; and
+; no secret is ever taken as a /PARAM, since Inno writes its command line there.
+SetupLogging=yes
 ; Do NOT let Inno's Restart Manager pass deal with the running MoonlightWeb.
 ; That pass happens while "Preparing to Install", i.e. BEFORE ssInstall — before
 ; StopRunningInstance() gets its turn — and it is looking at a process that may
@@ -143,6 +141,12 @@ Name: "fr"; MessagesFile: "compiler:Languages\French.isl"
 Name: "zh"; MessagesFile: "ChineseSimplified.isl"
 
 [CustomMessages]
+; Shown after an uninstall that may have left port forwards on the router
+; (QuitServer below). The English one stands for every language that has none
+; of its own.
+RouterEntriesLeft=Some port forwards MoonlightWeb made may still be on your router. To remove them, open your router's port forwarding (UPnP) page and delete the entries named MoonlightWeb.
+fr.RouterEntriesLeft=Des redirections de ports créées par MoonlightWeb peuvent rester sur votre box. Pour les retirer, ouvrez la page de redirection de ports (UPnP) de votre box et supprimez les entrées nommées MoonlightWeb.
+zh.RouterEntriesLeft=MoonlightWeb 创建的部分端口转发可能仍保留在您的路由器上。如需删除，请打开路由器的端口转发（UPnP）页面，并删除名为 MoonlightWeb 的条目。
 ; InternetPageBody keeps the literal product name in both editions: it is the
 ; consent the app's own setup wizard shows word for word, and the text recorded
 ; as agreed to (frontend/test/InternetConsentText.test.js holds the two together).
@@ -260,10 +264,17 @@ Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 [Run]
 ; The tray server is already launched during the provisioning checklist (see
 ; RunProvisionChecklist in [Code]); only offer to open the admin page here.
-; GetAdminUrl hands out what ResolveAdminUrl settled while the server was coming
-; up: the rendezvous address when the internet link is on and answering, the
-; published loopback URL (real HTTPS port) otherwise.
-Filename: "{code:GetAdminUrl}"; Description: "{cm:RunAdmin}"; Flags: shellexec postinstall skipifsilent
+; The program itself opens it, as the tray icon does: at the click it asks the
+; running server for its owner's link (the rendezvous address when the internet
+; link is on and answering, this machine's own otherwise) and hands it to the
+; browser. Asked at the click, not before: the link is good once, for ten
+; minutes, and this page can stay open longer than that. As the person who
+; started Setup (runasoriginaluser), whose browser it is. Not offered when this
+; Setup started no server (ServerWasStarted): there is no page to open yet.
+; When no link can be had, the program opens the admin page without one and
+; says why in its own log, moonlightweb-openlink.log (server/OwnerLinkOpen.h):
+; nobody reads what it prints here.
+Filename: "{app}\{#MyAppExe}"; Parameters: "--open-link"; WorkingDir: "{app}"; Description: "{cm:RunAdmin}"; Flags: postinstall skipifsilent nowait runasoriginaluser; Check: ServerWasStarted
 
 [Code]
 const
@@ -335,10 +346,13 @@ var
   // The server runs as an NSSM service (session 0): stop/start it around the file
   // copy instead of killing and relaunching a tray process.
   ServiceInstalled: Boolean;
-  // Where the Finish page's "open the admin page" leads, settled by
-  // ResolveAdminUrl at the end of the post-install step and read back by
-  // GetAdminUrl when the [Run] entry fires.
-  ResolvedAdminUrl: String;
+  // This Setup runs as the system's own account (LocalSystem), as the exe reads
+  // it from Setup's token (SetupRunsAsSystem). Such a Setup is nobody's: it
+  // leaves the tasks that run as a person exactly as they are.
+  SetupIsSystem: Boolean;
+  // This Setup started no server: nobody with their own rights only started
+  // it, and there is no logon task to go through (RunProvisionChecklist).
+  ServerNotStarted: Boolean;
   // "Start MoonlightWeb at logon" on the Finished page, above the "open the
   // admin page" row. Ticked by default on a first install; on an update it
   // shows whether the logon task is there right now — the tray menu and the
@@ -982,6 +996,39 @@ begin
          '', SW_HIDE, ewWaitUntilTerminated, rc);
 end;
 
+// --- A Setup run as the system ----------------------------------------------
+//
+// Setup can run as LocalSystem (a deployment tool, a task made to run as the
+// system). Its own account is then nobody's: a task registered for it would
+// name the machine account, and would replace the one the person who installed
+// has. So such a Setup registers, replaces and removes none of the tasks that
+// run as a person, and says so in its log. The exe tells which account Setup
+// runs as, from Setup's own token (`--setup-account`, common/OwnerAccount.h):
+// 0 a person's, 18 the system's. Any other answer, or none, is taken for the
+// system's: the person's tasks stay as they are, and the log says why.
+function SetupRunsAsSystem(): Boolean;
+var
+  rc: Integer;
+begin
+  Result := True;
+  if not Exec(ExpandConstant('{app}\{#MyAppExe}'), '--setup-account', ExpandConstant('{app}'),
+              SW_HIDE, ewWaitUntilTerminated, rc) then begin
+    Log('WARNING: the account Setup runs as could not be asked: taken for the system''s');
+    Exit;
+  end;
+  if rc = 0 then
+    Result := False
+  else if rc = 18 then
+    Log('setup runs as the system')
+  else
+    Log(Format('WARNING: the account Setup runs as answered %d: taken for the system''s', [rc]));
+end;
+
+procedure LogTaskLeft(const name: String);
+begin
+  Log(Format('setup runs as the system: the "%s" task is left as it is', [name]));
+end;
+
 // The start-at-logon box, made true on the machine: register the task (over
 // any existing one, so an update also refreshes its exe path) or drop it. The
 // same task the app's own switch drives afterwards (tray menu, admin page).
@@ -991,6 +1038,12 @@ procedure ApplyAutostartChoice(want: Boolean);
 var
   rc: Integer;
 begin
+  // A Setup run as the system is nobody's: the task, and the answer recorded
+  // for it, stay as the person who installed left them.
+  if SetupIsSystem then begin
+    LogTaskLeft('{#MyAppName}');
+    Exit;
+  end;
   if want then
     RegisterLogonTask()
   else if LogonTaskExists() then
@@ -1167,16 +1220,58 @@ begin
        ewWaitUntilTerminated, rc);
 end;
 
+// What the processes that run with more rights than their user keep under
+// {app}\host-data: their crash dumps, which always go with the program, and
+// their logs, which go with the configuration. The exe deletes them itself
+// (PrivilegedPlace.cpp). Asked again for a few seconds: a process that was
+// just ended can still hold one of the files.
+procedure RemoveHostData(withLogs: Boolean);
+var
+  rc, i: Integer;
+  params: String;
+begin
+  params := '--remove-host-data';
+  if withLogs then params := params + ' --with-logs';
+  for i := 1 to 10 do begin
+    if Exec(ExpandConstant('{app}\{#MyAppExe}'), params, '', SW_HIDE,
+            ewWaitUntilTerminated, rc) and (rc = 0) then
+      Break;
+    Sleep(300);
+  end;
+end;
+
+// --- The account this installation is made by ------------------------------
+//
+// A server that runs as a service starts its stream worker as whoever sits at
+// the console, and gives that worker what it gives a process of its own
+// account only when the account is the one that installed MoonlightWeb. That
+// account is recorded here, as a SID under VDisplaySetupKey: HKLM, where only
+// an administrator or SYSTEM writes. The exe records it itself, since it
+// knows the account it runs as, and this installer runs it elevated as that
+// account (common/OwnerAccount.cpp). Recorded again on every install a person
+// runs, so a repair sets it. A server that is a service updates itself by
+// running this installer as the system, which is nobody's account: the exe
+// then records nothing, and what was recorded stays. It goes with the key at
+// uninstall.
+procedure RecordOwnerAccount();
+var
+  rc: Integer;
+begin
+  Exec(ExpandConstant('{app}\{#MyAppExe}'), '--owner-record', '', SW_HIDE,
+       ewWaitUntilTerminated, rc);
+end;
+
 // Run the app's own elevated helper for one verb on "MoonlightWeb Virtual
 // Display": `install` creates the driver's device node from the files under
 // {app}\drivers\vdd, named, disabled, and creates none when one is there;
 // `uninstall` removes it (and the driver package, unless another node still
-// uses it). The request is a file holding the verb and nothing else; the
-// helper re-hashes the driver against the constants compiled into it before
-// SetupAPI sees a byte. Exit 0 or 3010 (reboot wanted) both mean done.
+// uses it). The verb goes on the command line, like the virtual HID helper's
+// below: the helper takes `install` or `uninstall` and nothing else, builds
+// its request from it, and reads no file and no directory for it. It
+// re-hashes the driver against the constants compiled into it before SetupAPI
+// sees a byte. Exit 0 or 3010 (reboot wanted) both mean done.
 procedure RunVirtualDisplayHelper(verb: String);
 var
-  dir: String;
   rc: Integer;
 begin
 #if MyArch == "arm64"
@@ -1185,11 +1280,8 @@ begin
   Log(Format('virtual display helper (%s): skipped, no driver on ARM64', [verb]));
   Exit;
 #endif
-  dir := ExpandConstant('{tmp}\vdisplay');
-  ForceDirectories(dir);
-  if not SaveStringToFile(dir + '\request.json', '{"action":"' + verb + '"}', False) then Exit;
   Exec(ExpandConstant('{app}\{#MyAppExe}'),
-       VDisplayArgs + ' --stage=driver --vdisplay-dir "' + dir + '"',
+       VDisplayArgs + ' --stage=driver --vdisplay-verb ' + verb,
        ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, rc);
   Log(Format('virtual display helper (%s): exit %d', [verb, rc]));
 end;
@@ -1220,12 +1312,81 @@ begin
   Log(Format('virtual HID helper (%s): exit %d', [verb, rc]));
 end;
 
+// --- Asking the server to quit before it is killed ---------------------------
+//
+// A server that is killed takes nothing off the router: the port forwards it
+// holds stay on the box. Asked to quit, it takes them off first (within a few
+// seconds, server/QuitServer.h), and the kill that follows finds nothing.
+//
+// Only an exe known to have the verb is ever started with it: one this
+// installer, or a later one, copied — its SHA-256 is recorded under
+// VDisplaySetupKey when it is copied, and compared right before each start.
+// An older version's exe (no value), an exe put back by an older installer
+// or by hand (another hash): not asked, killed as before, without a wait. An
+// exe that does not know an option shows a box on the desktop.
+const
+  QuitVerbValue = 'QuitVerbExe';
+
+procedure RecordQuitVerbExe();
+var
+  exe: String;
+begin
+  exe := ExpandConstant('{app}\{#MyAppExe}');
+  try
+    RegWriteStringValue(HKEY_LOCAL_MACHINE, VDisplaySetupKey, QuitVerbValue,
+                        GetSHA256OfFile(exe));
+  except
+    Log('quit-server: the exe could not be hashed; it will not be asked to quit');
+    RegDeleteValue(HKEY_LOCAL_MACHINE, VDisplaySetupKey, QuitVerbValue);
+  end;
+end;
+
+function CanQuitCleanly(): Boolean;
+var
+  exe, recorded, current: String;
+begin
+  Result := False;
+  exe := ExpandConstant('{app}\{#MyAppExe}');
+  if not FileExists(exe) then Exit;
+  if not RegQueryStringValue(HKEY_LOCAL_MACHINE, VDisplaySetupKey, QuitVerbValue, recorded) then
+    Exit;
+  try
+    current := GetSHA256OfFile(exe);
+  except
+    Exit;
+  end;
+  Result := CompareText(recorded, current) = 0;
+end;
+
+// The verb's exit code (QuitServer.h: 0 gone, 1 entries left, 2 nobody to ask,
+// 3 still running at its limit, 4 refused, 5 record unreadable, 6 nobody to
+// ask and entries left, 7 gone but another account's, whose record is not
+// read), or -1 when it was not asked. The verb ends itself
+// within 17 s whatever happens. Whatever it says, the kill comes after it.
+function QuitServer(): Integer;
+var
+  rc: Integer;
+begin
+  Result := -1;
+  if not CanQuitCleanly() then begin
+    Log('quit-server: not asked (the installed exe is not one known to have the verb)');
+    Exit;
+  end;
+  if Exec(ExpandConstant('{app}\{#MyAppExe}'), '--quit-server', '', SW_HIDE,
+          ewWaitUntilTerminated, rc) then
+    Result := rc;
+  Log(Format('quit-server: exit %d', [Result]));
+end;
+
 // Release the files under {app} before the copy: a running server holds its exe
 // and Qt DLLs open and Inno would fail (or defer to a reboot) on every one.
+// Asked to quit first, so that its port forwards leave the router; an update's
+// next start takes off whatever stayed, so nothing is said here.
 procedure StopRunningInstance();
 var
   rc: Integer;
 begin
+  QuitServer();
   if ServiceInstalled then
     Exec(ExpandConstant('{sys}\net.exe'), 'stop {#MyAppName}', '', SW_HIDE,
          ewWaitUntilTerminated, rc);
@@ -1336,173 +1497,86 @@ begin
   Result := Copy(content, p, q - p);
 end;
 
-// The loopback admin URL: the one the server wrote into provisioning.status.json
-// at startup (it knows the real HTTPS port, which may be a fallback), falling
-// back to the provisional compile-time default if the server never started.
-function LoopbackAdminUrl(): String;
+// Wait, on the page that is already waiting, until the server just started
+// knows which link its owner's entry points open.
+//
+// The Finish page offers to open the admin page, and the program opens it the
+// way the tray icon does: the rendezvous address when the internet link is on
+// and answering, this machine's own otherwise (see [Run]). Through the
+// rendezvous the page arrives under a certificate the browser already trusts,
+// so there is no interstitial to accept first. But the line needs a few seconds
+// to come up after the server starts, and a click that comes before it has
+// would land on this machine's own address, which read as the installer not
+// believing the question it had just asked about the internet link.
+//
+// Waited for HERE rather than at the click on Finish: those are seconds this
+// page is already spending, and a wizard that freezes on its last button is
+// worse than one that waits where it is already waiting.
+//
+// The program does the waiting (--wait-link) and asks the running server the
+// way its other commands do. It asks for no link: that one is good once, for
+// ten minutes, so it is asked for at the click. How long is the program's own
+// rule: until the server has a verdict, not a fixed budget, up to a ceiling.
+// It used to be six seconds, and that is why an update landed on this machine's
+// own address: on an update nothing is provisioned, so this starts the instant
+// the server is relaunched, and a Snapdragon 7c needs about eleven seconds from
+// there to line up and check the entry page (13/09/2026).
+procedure WaitForOwnerLink();
 var
-  raw: AnsiString;
-  url: String;
+  rc: Integer;
 begin
-  Result := '{#AdminUrl}';
-  if LoadStringFromFile(
-       ExpandConstant('{userappdata}\MoonlightWeb\{#MyAppName}\provisioning.status.json'), raw) then
-  begin
-    url := StatusValue(raw, 'admin_url');
-    if url <> '' then Result := url;
-  end;
-end;
-
-// Origin to talk to the local server on, derived from the URL it published:
-// same port, but 127.0.0.1 rather than the "localhost" that URL names. The
-// server only answers this route to a local caller, and 127.0.0.1 is the one
-// spelling of "local" that cannot come out as ::1 on the way.
-function LoopbackOrigin(const adminUrl: String): String;
-var
-  rest: String;
-  i: Integer;
-begin
-  Result := 'https://127.0.0.1';
-  rest := adminUrl;
-  i := Pos('://', rest);
-  if i > 0 then rest := Copy(rest, i + 3, Length(rest));
-  // Host[:port], without the path.
-  i := Pos('/', rest);
-  if i > 0 then rest := Copy(rest, 1, i - 1);
-  i := Pos(':', rest);
-  if i > 0 then Result := Result + Copy(rest, i, Length(rest));
-end;
-
-// Ask the running server for the internet way into its own admin page: the
-// rendezvous address, with a single-use host key in the fragment.
-//
-// Loopback, self-signed certificate, no proxy. Empty on anything unexpected, so
-// the caller falls back. `answered` says whether the server replied at all (it
-// may still be restarting), `pending` whether its empty url only means "not yet".
-//
-// The question can only be put to the server, because only the server knows
-// whether the line is up AND whether the introduction server answers when asked
-// — it probes that itself. An empty url without `pending` is its considered
-// answer, not a failure: it means loopback is the honest address here.
-function AskRemoteAdminLink(const origin: String; var answered, pending: Boolean): String;
-var
-  req: Variant;
-  body: String;
-begin
-  Result := '';
-  answered := False;
-  pending := False;
-  try
-    req := CreateOleObject('MSXML2.ServerXMLHTTP.6.0');
-  except
-    Exit;
-  end;
-  try
-    req.open('GET', origin + '/api/server/remote-link?p=/admin', False);
-    // Loopback: an answer takes milliseconds. The server may still be probing
-    // the entry page though, so allow the receive a little room.
-    req.setTimeouts(2000, 2000, 2000, 6000);
-    // The loopback listener serves MoonlightWeb's own self-signed certificate.
-    req.setOption(2, 13056);
-    // SXH_PROXY_SET_DIRECT — a configured proxy must never see loopback.
-    req.setProxy(1);
-    req.send('');
-    if req.status <> 200 then Exit;
-    body := req.responseText;
-  except
-    Exit;
-  end;
-  answered := True;
-  // Compact JSON: {"pending":false,"url":"https://.../xxxx#k=...&p=/admin"}.
-  // A server older than `pending` never sends it, and is read as settled.
-  pending := Pos('"pending":true', body) > 0;
-  Result := StatusValue(body, 'url');
-end;
-
-// Decide, once, where the Finish page's "open the admin page" leads.
-//
-// Loopback is always true from this machine, and it is what this handed out
-// unconditionally until now — including to the user who had just accepted the
-// internet link on the page before, which read as the installer not believing
-// its own question. Through the rendezvous the same page arrives under a
-// certificate the browser already trusts, so there is no interstitial to accept
-// first; loopback is served by the self-signed one. The server picks between
-// them, and answers with loopback whenever the internet way in is off, not up,
-// or not answering.
-//
-// Asked HERE rather than at the click on Finish, and this is the whole reason
-// the answer is cached in a variable: the line needs a few seconds to come up
-// after the server starts, and those are seconds this page is already spending.
-// A wizard that freezes on its last button is worse than one that waits where
-// it is already waiting.
-//
-// How long: until the server has a verdict, not a fixed budget. It used to be
-// six seconds, and that is why an update landed on loopback: on an update
-// nothing is provisioned, so this starts the instant the server is relaunched,
-// and a Snapdragon 7c needs about eleven seconds from there to line up and
-// check the entry page (13/09/2026). A plain empty url is a verdict and ends
-// the wait. While the server is still restarting (no answer) or says `pending`,
-// the wait goes on, up to a ceiling; the server itself stops saying `pending`
-// twenty seconds after its start. Then loopback, silently.
-procedure ResolveAdminUrl();
-var
-  origin, link: String;
-  answered, pending: Boolean;
-  // Cardinal, like GetTickCount itself: the difference then stays correct
-  // across the 49-day wrap instead of going through a signed overflow.
-  started, elapsed: Cardinal;
-begin
-  ResolvedAdminUrl := LoopbackAdminUrl();
-  // Nothing to prefer, or nobody to show it to.
-  if WizardSilent then Exit;
+  // Nothing to prefer, or nobody to show it to, or no server to ask. A Setup
+  // run as the system has no person of its own to ask for.
+  if WizardSilent or ServerNotStarted or SetupIsSystem then Exit;
   if not (InternetAuthorized or SettingsBoolEnabled('internet_access_enabled')) then Exit;
 
-  origin := LoopbackOrigin(ResolvedAdminUrl);
   ProgressPage.SetText(ExpandConstant('{cm:ResolveLinkWait}'), '');
   // The bar is full from the checklist above, and this wait has no measurable
   // progress to show: it ends the moment the server has a verdict, or at the
   // ceiling. So the bar simply stays full. Neither a refilling bar
   // (100% dropping to a slowly refilling 50% read as the install going
   // backwards) nor a marquee (switching style recreates the control, which
-  // restarts empty with its block at the left edge: a flash of 0%). The
-  // SetProgress calls below keep it at 100% and pump the message queue.
+  // restarts empty with its block at the left edge: a flash of 0%).
   ProgressPage.Show;
   ProgressPage.SetProgress(100, 100);
   try
-    // Bounded on the CLOCK, not on a number of attempts: a server that has
-    // wedged answers each attempt with a timeout rather than a refusal, and
-    // fifteen of those would hold the wizard for a minute and a half.
-    started := GetTickCount;
-    repeat
-      link := AskRemoteAdminLink(origin, answered, pending);
-      if link <> '' then begin
-        ResolvedAdminUrl := link;
-        Break;
-      end;
-      elapsed := GetTickCount - started;
-      // SetProgress pumps the message queue, which is what keeps the page
-      // painted across the Sleep below.
-      ProgressPage.SetProgress(100, 100);
-      // The server just installed is the one answering, so it knows `pending`:
-      // an empty url without it is settled.
-      if answered and not pending then Break;
-      if elapsed >= 30000 then Break;
-      // Still refusing after fifteen seconds: it is not coming back up.
-      if not answered and (elapsed >= 15000) then Break;
-      Sleep(400);
-    until False;
+    // Whatever it answers, the Finish page comes next: a wait that failed only
+    // means the click may open this machine's own address. As the person who
+    // started Setup, like the click it waits for: it asks a question of that
+    // person's own server and needs none of Setup's rights.
+    ExecAsOriginalUser(ExpandConstant('{app}\{#MyAppExe}'), '--wait-link',
+                       ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, rc);
   finally
     ProgressPage.Hide;
   end;
 end;
 
-// Filename of the [Run] entry. ResolveAdminUrl has already settled this; the
-// fallback covers the paths that never call it (a silent install, an aborted
-// post-install), where loopback is the only answer anyway.
-function GetAdminUrl(Param: String): String;
+// Whether the Finished page may offer the server's page. Never to a Setup run
+// as the system: the page would open in the system's own browser session.
+function ServerWasStarted(): Boolean;
 begin
-  if ResolvedAdminUrl <> '' then Result := ResolvedAdminUrl
-  else Result := LoopbackAdminUrl();
+  Result := (not ServerNotStarted) and (not SetupIsSystem);
+end;
+
+// The server is the user's: it runs with that person's own rights, never with
+// Setup's. So Setup asks the exe, run as the person who started Setup, what
+// that account is (`--has-user-rights`, common/OwnerAccount.h): 0, their own
+// rights and the account this install is made by; 8, their own rights and
+// another account; anything else, not an account to start the server as (Setup
+// itself was started with an administrator's rights, or the question could
+// not be asked).
+function AskStartAs(): Integer;
+var
+  rc: Integer;
+begin
+  Result := -1;
+  try
+    if ExecAsOriginalUser(ExpandConstant('{app}\{#MyAppExe}'), '--has-user-rights',
+                          ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, rc) then
+      Result := rc;
+  except
+    Result := -1;
+  end;
 end;
 
 // Launch the server (kicks off first-run provisioning) and poll its status file,
@@ -1511,16 +1585,33 @@ procedure RunProvisionChecklist();
 var
   statusPath, content, ar, spin: String;
   raw: AnsiString; // LoadStringFromFile requires an AnsiString out-param.
-  i, j, rc: Integer;
+  i, j, rc, startAs: Integer;
   pctAr, itAr: Integer;
   prevAr: String;
-  holdDone: Boolean;
+  holdDone, followFirstRun: Boolean;
 begin
+  ServerNotStarted := False;
+  followFirstRun := True;
   // Bring the server back up. A service install owns its own lifecycle (session
   // 0, no tray) — restarting it is what StopRunningInstance stopped.
   if ServiceInstalled then
     Exec(ExpandConstant('{sys}\net.exe'), 'start {#MyAppName}', '', SW_HIDE,
          ewWaitUntilTerminated, rc)
+  // A Setup run as the system starts no server of its own: only the person's
+  // logon task can, as that person, at its least-privileged level. Without
+  // one, nothing starts. Nobody's first steps to follow either.
+  else if SetupIsSystem then begin
+    followFirstRun := False;
+    if LogonTaskExists() then begin
+      Log('setup runs as the system: the server is started by the "{#MyAppName}" task, ' +
+          'as the account it names');
+      Exec('schtasks.exe', '/Run /TN "{#MyAppName}"', '', SW_HIDE, ewWaitUntilTerminated, rc);
+    end else begin
+      ServerNotStarted := True;
+      Log('setup runs as the system: the server is not started, there is no logon task. ' +
+          'It starts at the next logon of the person who installed, or from the Start menu.');
+    end;
+  end
   // On an update this setup is itself running elevated (started by the app
   // through the "MoonlightWeb Update" task), so Exec'ing the exe here would
   // leave the server running as administrator until the next logon. Going
@@ -1528,17 +1619,41 @@ begin
   // privileged level.
   else if UpdateMode and LogonTaskExists() then
     Exec('schtasks.exe', '/Run /TN "{#MyAppName}"', '', SW_HIDE, ewWaitUntilTerminated, rc)
-  else
-    // Start the windowless tray server now so provisioning.json is consumed and
-    // pairing + A-record run. ewNoWait: it keeps running after setup exits.
-    // --autostart: an automatic launch must not open the browser itself — the
-    // [Run] "open the admin page" checkbox owns that.
-    Exec(ExpandConstant('{app}\{#MyAppExe}'), '--autostart', ExpandConstant('{app}'),
-         SW_HIDE, ewNoWait, rc);
+  else begin
+    // Start the windowless tray server now so provisioning.json is read and
+    // the A-record runs, as the person who started Setup: the server never
+    // gets Setup's rights. What it needs them for was done above, by Setup
+    // (firewall rule, drivers, tasks, service). ewNoWait: it keeps running
+    // after setup exits. --autostart: an automatic launch must not open the
+    // browser itself — the [Run] "open the admin page" checkbox owns that.
+    startAs := AskStartAs();
+    if (startAs = 0) or (startAs = 8) then begin
+      try
+        ExecAsOriginalUser(ExpandConstant('{app}\{#MyAppExe}'), '--autostart',
+                           ExpandConstant('{app}'), SW_HIDE, ewNoWait, rc);
+      except
+        ServerNotStarted := True;
+      end;
+      // Another account than the one this install is made by: its server keeps
+      // its first-run status in its own profile, where this Setup does not
+      // look, so there is nothing to follow here.
+      if startAs = 8 then followFirstRun := False;
+    end else if LogonTaskExists() then
+      // Nobody with their own rights only started Setup: the logon task
+      // starts the server at its least-privileged level.
+      Exec('schtasks.exe', '/Run /TN "{#MyAppName}"', '', SW_HIDE, ewWaitUntilTerminated, rc)
+    else begin
+      ServerNotStarted := True;
+      Log('server not started: Setup was started with an administrator''s rights and ' +
+          'there is no logon task. It starts at the next logon, or from the Start menu.');
+    end;
+  end;
 
   // Silent installs have no UI to drive; an update has nothing to provision.
   // Either way the server just restarted with the settings it already had.
   if WizardSilent or UpdateMode then Exit;
+  // No server, or one whose first steps are not this Setup's to follow.
+  if ServerNotStarted or (not followFirstRun) then Exit;
 
   // Qt AppDataLocation on Windows: %AppData%\<Org>\<App> = MoonlightWeb\<MyAppName>.
   statusPath := ExpandConstant('{userappdata}\MoonlightWeb\{#MyAppName}\provisioning.status.json');
@@ -1661,28 +1776,50 @@ begin
   // First: everything below that runs MoonlightWeb.exe needs its runtime.
   InstallVCRuntime();
 
+  // Which account this Setup runs as, before anything below touches a task
+  // or starts the server: a Setup run as the system leaves every task that
+  // runs as a person as it is (SetupRunsAsSystem).
+  SetupIsSystem := SetupRunsAsSystem();
+
   // Register the elevated on-demand task that lets the (unprivileged) server
   // apply the next update by itself, with no UAC prompt. Refreshed on every
   // install so the action always matches the current staging convention.
 #ifndef DevEdition
-  RegisterUpdateTask();
+  if SetupIsSystem then
+    LogTaskLeft(UpdateTaskName)
+  else
+    RegisterUpdateTask();
 #endif
   // The virtual display helper task: every edition, since a DEV build can
   // stream a headless machine just as well. Refreshed on every install so
   // the action follows {app}. Not on ARM64, which has no driver to apply;
   // the task an earlier installer may have left there goes.
 #if MyArch != "arm64"
-  RegisterVirtualDisplayTask();
+  if SetupIsSystem then
+    LogTaskLeft(VDisplayTaskName)
+  else
+    RegisterVirtualDisplayTask();
 #else
-  Exec('schtasks.exe', '/Delete /TN "' + VDisplayTaskName + '" /F', '', SW_HIDE,
-       ewWaitUntilTerminated, rc);
+  if SetupIsSystem then
+    LogTaskLeft(VDisplayTaskName)
+  else
+    Exec('schtasks.exe', '/Delete /TN "' + VDisplayTaskName + '" /F', '', SW_HIDE,
+         ewWaitUntilTerminated, rc);
 #endif
   // The elevated stream worker task: every edition, refreshed so the action
   // follows {app}.
-  RegisterStreamWorkerTask();
+  if SetupIsSystem then
+    LogTaskLeft(WorkerTaskName)
+  else
+    RegisterStreamWorkerTask();
   // And the launcher service above it, which the worker prefers when it is
   // there. Both are kept: the task is the fallback if the service is stopped.
   RegisterWorkerService();
+  // The account this installation is made by, for a server that runs as a
+  // service.
+  RecordOwnerAccount();
+  // That this exe may be asked to quit before the next update or uninstall.
+  RecordQuitVerbExe();
   // The policy under which that service may press Ctrl+Alt+Suppr.
   ClaimSasPolicy();
   // "MoonlightWeb Virtual Display" itself: on Accept, and again on every
@@ -1758,9 +1895,9 @@ begin
   // first-run provisioning completes.
   RunProvisionChecklist();
 
-  // With the server up, settle the address the Finish page will offer: the
-  // internet way in when there is one, loopback otherwise.
-  ResolveAdminUrl();
+  // With the server up, let it settle which link its owner's entry points
+  // open, the internet way in when there is one: the Finish page offers it.
+  WaitForOwnerLink();
 end;
 
 // --- Uninstall: optional removal of the user's configuration ---------------
@@ -1851,13 +1988,28 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  rc: Integer;
-  removeConfig: Boolean;
+  rc, quitCode: Integer;
+  removeConfig, recordThere, entriesLeft: Boolean;
 begin
   if CurUninstallStep = usUninstall then begin
     // Asked before anything is torn down, so the wizard is not left idling on a
     // half-removed install while the dialog waits for an answer.
     removeConfig := AskRemoveConfig();
+
+    // Asked to quit before anything else, while its exe and its task are
+    // there: its port forwards leave the router. What may be left there is
+    // said at the end, config kept or not: a reinstall, whose start would
+    // take them off, may never come.
+    quitCode := QuitServer();
+    recordThere := FileExists(
+      ExpandConstant('{userappdata}\MoonlightWeb\{#MyAppName}\router_holes.json'));
+    // Left, or not known to be gone: lines counted by the verb (1, 6), a
+    // server still running at its limit (3), another account's server whose
+    // record was not read (7), or no clean quit (not asked, refused, record
+    // unreadable) with a record there. 2: nobody answered, and the record
+    // has no line.
+    entriesLeft := (quitCode = 1) or (quitCode = 3) or (quitCode = 6) or (quitCode = 7) or
+                   (((quitCode = -1) or (quitCode = 4) or (quitCode = 5)) and recordThere);
 
     // Stop the running server first: remove the logon task (so it cannot be
     // relaunched), end any task-started instance, then force-kill the tray
@@ -1894,6 +2046,9 @@ begin
     ReleaseSasPolicy();
     Exec('taskkill.exe', '/IM "{#MyAppExe}" /F', '', SW_HIDE,
          ewWaitUntilTerminated, rc);
+    // The crash dumps under {app}\host-data, and its logs when the
+    // configuration goes too. After the taskkill: nothing writes there any more.
+    RemoveHostData(removeConfig);
     // Remove the firewall rule added at install time.
     Exec(ExpandConstant('{sys}\netsh.exe'),
          'advfirewall firewall delete rule name="{#MyAppName}"', '', SW_HIDE,
@@ -1920,6 +2075,12 @@ begin
       // itself if nothing else is left in it.
       RegDeleteKeyIncludingSubkeys(HKCU, 'Software\MoonlightWeb\{#MyAppName}');
       RegDeleteKeyIfEmpty(HKCU, 'Software\MoonlightWeb');
+    end;
+
+    if entriesLeft then begin
+      Log('quit-server: port forwards may be left on the router');
+      if not UninstallSilent then
+        MsgBox(CustomMessage('RouterEntriesLeft'), mbInformation, MB_OK);
     end;
   end;
 end;

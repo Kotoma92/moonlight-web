@@ -19,9 +19,11 @@
 
 #include "common/Edition.h"
 #include "common/Logger.h"
+#include "common/PrivilegedPlace.h"
 
 #ifdef Q_OS_WIN
 #include "network/AddressRace.h"
+#include "network/Authenticode.h"
 #include "network/SelfUpdater.h"
 #include "network/UpdateApplyRules.h"
 #include "network/UpdateChecker.h"
@@ -79,37 +81,6 @@ QString lastError(DWORD err = GetLastError())
     return QStringLiteral("%1 (%2)").arg(text).arg(err);
 }
 
-// Delete `path` without ever following a reparse point: a junction or a
-// symbolic link is removed as itself, never walked into. An elevated recursive
-// delete that followed one would delete wherever it pointed.
-bool removeNoFollow(const std::wstring& path)
-{
-    const DWORD attrs = GetFileAttributesW(path.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES) return GetLastError() == ERROR_FILE_NOT_FOUND;
-    if (attrs & FILE_ATTRIBUTE_READONLY)
-        SetFileAttributesW(path.c_str(), attrs & ~DWORD(FILE_ATTRIBUTE_READONLY));
-    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT)
-        return (attrs & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryW(path.c_str())
-                                                  : DeleteFileW(path.c_str());
-    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return DeleteFileW(path.c_str());
-
-    WIN32_FIND_DATAW fd;
-    HANDLE find = FindFirstFileExW((path + L"\\*").c_str(), FindExInfoBasic, &fd,
-                                   FindExSearchNameMatch, nullptr, 0);
-    if (find != INVALID_HANDLE_VALUE) {
-        do {
-            const std::wstring name = fd.cFileName;
-            if (name == L"." || name == L"..") continue;
-            if (!removeNoFollow(path + L"\\" + name)) {
-                FindClose(find);
-                return false;
-            }
-        } while (FindNextFileW(find, &fd));
-        FindClose(find);
-    }
-    return RemoveDirectoryW(path.c_str());
-}
-
 // The directory the installer is copied to, judged and run from. Created anew
 // on every run, by us: CreateDirectoryW failing on an existing entry is what
 // guarantees the directory is the one carrying our DACL, and not something
@@ -117,18 +88,20 @@ bool removeNoFollow(const std::wstring& path)
 QString makeLockedDir(QString* error)
 {
     const QString dir = QCoreApplication::applicationDirPath() + QStringLiteral("/update-staging");
-    if (!removeNoFollow(native(dir))) {
+    // Deleted without following a reparse point (common/PrivilegedPlace.h).
+    if (!mw::place::removeNoFollow(dir)) {
         *error =
             QStringLiteral("cannot clear %1: %2").arg(QDir::toNativeSeparators(dir), lastError());
         return {};
     }
-    // Protected (no inheritance from {app}), full control for SYSTEM and
-    // Administrators, nothing at all for anyone else — not even read: the copy
-    // is made with our rights, so a staged "file" that is really a link to
-    // something only an administrator may read must not become readable here.
+    // Owned by Administrators, protected (no inheritance from {app}), full
+    // control for SYSTEM and Administrators, nothing at all for anyone else —
+    // not even read: the copy is made with our rights, so a staged "file" that
+    // is really a link to something only an administrator may read must not
+    // become readable here.
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) {
+            L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) {
         *error = QStringLiteral("cannot build the directory's DACL: %1").arg(lastError());
         return {};
     }
@@ -142,66 +115,6 @@ QString makeLockedDir(QString* error)
         return {};
     }
     return dir;
-}
-
-// The subject of the certificate that signed this PE file, read straight from
-// its embedded signature. No trust decision here — this is only a name, used
-// to compare the installed exe's signer with the new installer's.
-QString signerSubject(const QString& path)
-{
-    HCERTSTORE store = nullptr;
-    HCRYPTMSG msg = nullptr;
-    if (!CryptQueryObject(CERT_QUERY_OBJECT_FILE, native(path).c_str(),
-                          CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
-                          0, nullptr, nullptr, nullptr, &store, &msg, nullptr))
-        return {};
-
-    QString subject;
-    DWORD len = 0;
-    if (CryptMsgGetParam(msg, CMSG_SIGNER_CERT_INFO_PARAM, 0, nullptr, &len) && len > 0) {
-        QByteArray buf(int(len), Qt::Uninitialized);
-        if (CryptMsgGetParam(msg, CMSG_SIGNER_CERT_INFO_PARAM, 0, buf.data(), &len)) {
-            auto* info = reinterpret_cast<PCERT_INFO>(buf.data());
-            if (PCCERT_CONTEXT cert =
-                    CertFindCertificateInStore(store, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
-                                               CERT_FIND_SUBJECT_CERT, info, nullptr)) {
-                const DWORD n = CertNameToStrW(X509_ASN_ENCODING, &cert->pCertInfo->Subject,
-                                               CERT_X500_NAME_STR, nullptr, 0);
-                std::wstring s(n, L'\0');
-                CertNameToStrW(X509_ASN_ENCODING, &cert->pCertInfo->Subject, CERT_X500_NAME_STR,
-                               s.data(), n);
-                subject = QString::fromWCharArray(s.c_str());
-                CertFreeCertificateContext(cert);
-            }
-        }
-    }
-    CryptMsgClose(msg);
-    CertCloseStore(store, 0);
-    return subject;
-}
-
-// Authenticode, with chains built from the machine's stores only: a root the
-// user added to their own store (which needs no elevation) proves nothing here.
-LONG verifyAuthenticode(const QString& path)
-{
-    const std::wstring w = native(path);
-    WINTRUST_FILE_INFO file{};
-    file.cbStruct = sizeof(file);
-    file.pcwszFilePath = w.c_str();
-    WINTRUST_DATA data{};
-    data.cbStruct = sizeof(data);
-    data.dwUIChoice = WTD_UI_NONE;
-    data.fdwRevocationChecks = WTD_REVOKE_NONE;
-    data.dwUnionChoice = WTD_CHOICE_FILE;
-    data.pFile = &file;
-    data.dwStateAction = WTD_STATEACTION_VERIFY;
-    data.dwProvFlags =
-        WTD_USE_LOCAL_MACHINE_CERTS | WTD_REVOCATION_CHECK_NONE | WTD_DISABLE_MD2_MD4;
-    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    const LONG result = WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &data);
-    data.dwStateAction = WTD_STATEACTION_CLOSE;
-    WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &data);
-    return result;
 }
 
 // The chain the TLS connection presented, judged again by the machine's chain
@@ -489,16 +402,22 @@ int run()
     // 4. The signer, for a signed install. An unsigned one (a fork, a CI run
     //    without the signing secrets) has nothing to compare with, and the
     //    digest above is the whole proof.
-    const QString installedSigner = signerSubject(QCoreApplication::applicationFilePath());
+    const QString installedSigner =
+        Authenticode::signerSubject(QCoreApplication::applicationFilePath());
     if (!installedSigner.isEmpty()) {
-        if (const LONG trust = verifyAuthenticode(copy); trust != ERROR_SUCCESS)
+        const LONG trust = Authenticode::verify(copy);
+        const QString signer =
+            trust == ERROR_SUCCESS ? Authenticode::signerSubject(copy) : QString();
+        switch (UpdateApplyRules::signerVerdict(installedSigner, trust == ERROR_SUCCESS, signer)) {
+        case UpdateApplyRules::Signer::MayRun: break;
+        case UpdateApplyRules::Signer::NotVerified:
             return refuse(QStringLiteral("the installer's signature does not verify: %1")
                               .arg(lastError(DWORD(trust))));
-        const QString signer = signerSubject(copy);
-        if (signer != installedSigner)
+        case UpdateApplyRules::Signer::OtherSigner:
             return refuse(
                 QStringLiteral("the installer is signed by \"%1\", this install by \"%2\"")
                     .arg(signer, installedSigner));
+        }
     }
 
     // 5. Run it, and get out of its way.

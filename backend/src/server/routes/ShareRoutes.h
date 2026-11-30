@@ -24,9 +24,11 @@
 #include <QString>
 
 #include <functional>
+#include <memory>
 #include <utility>
 
 class HttpServer;
+class OwnerProof;
 
 /**
  * Everything the share routes need from the stream lifecycle, which lives in
@@ -37,10 +39,11 @@ struct ShareRoutesDeps
 {
     /// Start a player's stream on their slot. Answers with the same payload as
     /// POST /api/hosts/:id/start so the frontend reuses its pipeline verbatim.
-    /// @p height is one of 720/1080/1440; @p aspect is the player's "W:H" screen
-    /// ratio (width is derived from it) — everything else (fps, codec, bitrate)
-    /// is decided server-side. @p serverHost is the hostname the player reached
-    /// us on, needed to build the signaling URL they must come back to.
+    /// @p height is one of 720/1080/1440, or 0 for Auto: worked out there from
+    /// the screen @p req describes, at the host's shape (GuestProfile);
+    /// @p aspect is a "W:H" override of that shape (width is derived from it)
+    /// — everything else (fps, codec, bitrate) is decided server-side. @p serverHost is the
+    /// hostname the player reached us on, needed to build the signaling URL they must come back to.
     /// @p transportIndex is the rung of the transport chain to try, walked by the
     /// guest's browser exactly as the owner's walks theirs; @p req is the join
     /// request itself, for where the guest is and how they arrived.
@@ -127,17 +130,38 @@ struct ShareRoutesDeps
     /// says so — they cannot change the answer, but they get to know it.
     std::function<bool()> statsReporting;
 
-    /// How the guests of @p hostUuid get their picture. On a native host its
-    /// height is the owner's pick (ShareManager::feedHeight), not the guest's,
-    /// and — the shared feed switched on — they all watch one encode of it.
-    /// Every other host: neither, each guest picks and gets a stream of their
-    /// own.
+    /// How the guests of @p hostUuid get their picture. On a native host with
+    /// the shared feed switched on they all watch one encode of it, so its
+    /// height is the owner's pick (ShareManager::feedHeight), not the guest's.
+    /// Every other host — a native one without the feed included (issue #67):
+    /// neither, each guest picks and gets a stream of their own.
     struct GuestPicture
     {
         bool ownerHeight = false;
         bool shared = false;
     };
     std::function<GuestPicture(const QString& hostUuid)> guestPicture;
+
+    // ── A booth's stream PIN (issue #68) ─────────────────────────────────────
+
+    /// The store of the board's and the booth's proof challenges, one for both:
+    /// a challenge drawn at /api/share/owner-proof is checked by the booth's
+    /// routes too. A store of its own when none is given.
+    std::shared_ptr<OwnerProof> proofs;
+
+    /// The PIN of the stream a booth guest on @p slot joined, and how many times
+    /// it has changed, for that guest's presence answer. Empty when there is
+    /// none (the stream ended, or the slot is no booth guest's).
+    std::function<std::pair<QString, qint64>(int slot)> boothPinFor;
+
+    /// Under booth_stream_pin: whether @p req comes from whoever started the
+    /// stream the guest on @p slot joined, the one who may change that guest's
+    /// level or name, or remove them.
+    std::function<bool(const HttpRequest& req, int slot)> boothManages;
+
+    /// A booth guest left, or was removed, from the stream of @p hostUuid on
+    /// @p appId: that stream's PIN changes, so the one they read is dead.
+    std::function<void(const QString& hostUuid, int appId)> boothGuestGone;
 };
 
 /// Register the share API. A no-op when ShareManager::kSessionSharingEnabled is

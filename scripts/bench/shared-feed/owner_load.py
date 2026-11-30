@@ -1,8 +1,10 @@
 """The owner's latency while guests watch the same native host.
 
     python owner_load.py --tag rtx-s0 --display-gpu RTX --client-gpu AMD --guest-gpu Arc
-    python owner_load.py --tag n95-s0 --host-url https://10.0.0.8:48443/ --ssh bench-intel \\
+    python owner_load.py --tag n95-s0 --host-url https://10.0.0.8:48443/ --fleet-id mw-intel \\
                          --client-gpu AMD --guest-gpu Arc
+    python owner_load.py ... --client-gpu RTX --client-screen \\\\.\\DISPLAY5 \\
+                             --guest-gpu RTX --guest-screen \\\\.\\DISPLAY5 --guests 0,1,0
 
 Plan « flux commun des invités » (S0 then S9): does a guest cost the owner
 anything, and how much? One owner stream on the display a GPU drives, then
@@ -28,7 +30,11 @@ bench page (content/scroll.html) for the whole run.
 
 A local host is the --dev instance (MW_BENCH_LOCAL_PORTS, as the acceptance run
 reads it). A remote one (--host-url) is reached over the LAN; its PIN is minted
-over SSH (--ssh) by fleet.py, and so is its worker count.
+over SSH by fleet.py (--fleet-id), and its workers are not counted.
+
+--client-screen and --guest-screen put the windows on a given screen of their
+GPU instead of its first one; a guest window that would not fit inside the
+guests' screen stops the run before any window opens.
 """
 import argparse
 import json
@@ -46,6 +52,7 @@ REPO = os.path.dirname(os.path.dirname(BENCH))
 sys.path.insert(0, BENCH)
 sys.path.insert(0, os.path.join(BENCH, "acceptance"))
 import run, drive, fleet  # noqa: E402
+import guest_link as gl  # noqa: E402
 
 OUT = os.path.join(REPO, "bench-out", "shared-feed")
 HOOK = open(os.path.join(HERE, "hook.js"), encoding="utf-8").read()
@@ -68,17 +75,67 @@ def monitors():
     return rects
 
 
-def gpu(name):
-    """(full name, "high,low" LUID, (x, y, w, h) of its screen) for the GPU
-    whose name contains `name`. A GPU with no screen is refused: a client there
-    would present through another GPU (bench-campaign §4)."""
-    g = next((g for g in run.list_gpus() if name.lower() in g[0].lower()), None)
+FORBIDDEN_SCREEN = run.FORBIDDEN_SCREEN
+overlaps = run.overlaps
+
+
+def gpu(name, screen=""):
+    """(full name, "high,low" LUID, (x, y, w, h) of its screen, the screen's
+    name, whether that rectangle is in physical pixels) for the GPU whose name
+    contains `name`. A GPU with no screen is refused: a client there would
+    present through another GPU (bench-campaign §4). So is FORBIDDEN_SCREEN.
+
+    `screen` ("\\\\.\\DISPLAY5") puts the windows on that screen rather than the
+    GPU's first one; the GPU is then the adapter behind it, by identity
+    (run.gpu_on_screen). Its rectangle is in the coordinates kiosk.ps1 takes
+    (unaware of the scaling), which the guests' windows are opened with."""
+    if screen:
+        run.check_screen(screen)
+        if screen.lower() == FORBIDDEN_SCREEN.lower():
+            raise SystemExit("%s is refused: no bench window on that screen" % screen)
+        full, luid = run.gpu_on_screen(name, screen)
+        rect = run.screen_bounds(screen)
+        if not rect:
+            raise SystemExit("%s is not on the desktop" % screen)
+        return full, luid, rect, screen, False
+    g = run.gpu_by_name(name)
     if not g:
         raise SystemExit("no GPU named like %r" % name)
+    if g[2] and g[2].lower() == FORBIDDEN_SCREEN.lower():
+        raise SystemExit("the %s's first screen is %s, which is refused: name another of its "
+                         "screens (--client-screen / --guest-screen)" % (g[0], g[2]))
     rect = monitors().get(g[2]) if g[2] else None
     if not rect:
         raise SystemExit("the %s drives no screen on the desktop" % g[0])
-    return g[0], g[1], rect
+    return g[0], g[1], rect, g[2], True
+
+
+def check_windows(owner_screen, guest_rect, guest_physical, guests):
+    """Every window the run opens, before any opens: the owner's at the size
+    kiosk_start gives it, and each guest's, inside its own screen and clear of
+    FORBIDDEN_SCREEN. The owner is placed in unaware coordinates; the guests in
+    those of guest_rect (physical on the default path, as before)."""
+    owner = run.kiosk_rect(run.screen_bounds(owner_screen))
+    if guests > 3:
+        raise SystemExit("at most 3 guests: the board has slots 2-4")
+    gx, gy, gw, gh = guest_rect
+    spots = [(gx, gy), (gx + GUEST_W, gy), (gx, gy + GUEST_H)][:guests]
+    forbidden_unaware = run.screen_bounds(FORBIDDEN_SCREEN)
+    forbidden_guest = (monitors().get(FORBIDDEN_SCREEN) if guest_physical
+                       else forbidden_unaware)
+    windows = [("the owner's window", owner, run.screen_bounds(owner_screen), forbidden_unaware)]
+    windows += [("guest window %d" % (i + 2), (sx, sy, GUEST_W, GUEST_H), guest_rect,
+                 forbidden_guest) for i, (sx, sy) in enumerate(spots)]
+    for label, r, screen, forbidden in windows:
+        x, y, w, h = r
+        sx, sy, sw, sh = screen
+        if x < sx or y < sy or x + w > sx + sw or y + h > sy + sh:
+            raise SystemExit("%s at %d,%d %dx%d would leave its screen %d,%d %dx%d: fewer "
+                             "guests, or another screen" % (label, x, y, w, h, sx, sy, sw, sh))
+        if forbidden and overlaps(r, forbidden):
+            raise SystemExit("%s at %d,%d %dx%d would reach %s" % (label, x, y, w, h,
+                                                                  FORBIDDEN_SCREEN))
+    return spots
 
 
 # ── the machine ─────────────────────────────────────────────────────────────
@@ -104,19 +161,10 @@ def dev_server_pid():
     return None, []
 
 
-def worker_count(ssh):
-    if ssh:
-        # The edition installed there streams through its SYSTEM launcher: the
-        # workers are the MoonlightWebDev.exe whose parent is one too (the
-        # service). A script copied there beforehand (README): quotes do not
-        # survive two shells on the way.
-        out = subprocess.run(["ssh", ssh, "powershell -NoProfile -ExecutionPolicy Bypass -File "
-                              r"C:\Users\Public\mw-run\count-workers.ps1 < NUL"],
-                             capture_output=True, text=True, timeout=60).stdout.strip()
-        try:
-            return int(out.splitlines()[-1])
-        except (ValueError, IndexError):
-            return None
+def worker_count():
+    """The local --dev instance's stream workers. A remote host's are not
+    counted: that took one more SSH per window, and the script it ran counted
+    the DEV edition's processes whatever edition was measured."""
     _pid, children = dev_server_pid()
     return len(children)
 
@@ -224,6 +272,38 @@ def overlay(d):
     return keep
 
 
+def parse_feed_height(text):
+    """One --feed-heights entry: None keeps the owner's pick, 0 is Auto (ShareManager::kFeedAuto)."""
+    text = text.strip().lower()
+    if not text:
+        return None
+    return FEED_AUTO if text == "auto" else int(text)
+
+
+FEED_AUTO = 0
+
+
+def feed_height(d):
+    """The guests' picture height the host keeps (0 = Auto). Only that field leaves the page:
+    the status also carries the board's rows."""
+    return d.json_eval("""(async () => {
+        const r = await fetch('/api/share/status', {credentials: 'same-origin'});
+        const j = r.ok ? await r.json() : {};
+        return JSON.stringify({status: r.status, height: j.feed_height});
+    })()""")
+
+
+def pick_feed_height(d, height):
+    """The owner's pick on the board, as its button sends it."""
+    return d.json_eval("""(async () => {
+        const r = await fetch('/api/share/feed', {method: 'POST',
+            credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({height: %d})});
+        const j = r.ok ? await r.json() : {};
+        return JSON.stringify({status: r.status, height: j.feed_height});
+    })()""" % height)
+
+
 def first_number(text):
     m = re.search(r"(-?\d+(?:\.\d+)?)", text or "")
     return float(m.group(1)) if m else None
@@ -246,34 +326,22 @@ class Guest:
 
     def join(self, owner, base_url):
         """Open the row on the board (owner's page), then have this guest's
-        own Chrome open the link, enter the PIN and press Join."""
-        act = owner.json_eval("""(async () => {
-            const r = await fetch('/api/share/slots/%d/activate', {method: 'POST',
-                credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ttl_secs: 3600})});
-            return JSON.stringify(Object.assign({status: r.status}, await r.json()));
-        })()""" % self.slot)
-        link = act.get("url", "")
-        m = re.search(r"/p/([^/?#]+)", link) or re.search(r"#t=([^&]+)", link)
-        if not m or not act.get("pin"):
-            raise drive.PassFailed("slot %d did not open: %s" % (self.slot, act))
-        url = base_url.rstrip("/") + "/p/" + m.group(1)
-        x, y, w, h = self.rect
-        subprocess.run(["powershell", "-NoProfile", "-File", os.path.join(BENCH, "kiosk.ps1"),
-                        "-Url", url, "-X", str(x), "-Y", str(y), "-W", str(w), "-H", str(h),
-                        "-DebugPort", str(self.port), "-ChromeProfile", self.profile,
-                        "-AdapterLuid", self.luid, "-Windowed"]
-                       + (["-DisableFeatures", "PlatformHEVCDecoderSupport"] if self.no_hevc else []),
-                       capture_output=True, text=True)
+        own Chrome open the link, enter the PIN and press Join. The link and
+        the PIN stay in memory (guest_link)."""
+        share = gl.activate(owner, self.slot)
+        gl.open_kiosk(self.port, self.profile, self.rect,
+                      ["-AdapterLuid", self.luid, "-Windowed"]
+                      + (["-DisableFeatures", "PlatformHEVCDecoderSupport"] if self.no_hevc else []))
         self.d = drive.Driver(self.port)
+        gl.go(self.port, base_url, share)
         # On every document this Chrome opens from now on, then on this one:
         # the Join that creates the DataChannel comes after the PIN step.
         self.d.call("Page.addScriptToEvaluateOnNewDocument", source=HOOK)
         self.d.eval(HOOK)
         if not self._wait("!!document.querySelector('.player-pin-input')", self.patience):
             raise drive.PassFailed("guest %d: the page never asked for the PIN" % self.slot)
-        self.d.eval("(() => { const i = document.querySelector('.player-pin-input'); i.value = %s; "
-                    "i.form.requestSubmit(); return 1; })()" % json.dumps(act["pin"]))
+        gl.enter_pin(self.d, share)
+        share = None
         if not self._wait("!!document.querySelector('.player-join-btn')", self.patience):
             raise drive.PassFailed("guest %d: no Join button after the PIN" % self.slot)
         self.d.eval(HOOK)  # idempotent; the PIN step may have reloaded the page
@@ -315,19 +383,17 @@ class Guest:
             return {}
 
     def leave(self, owner):
-        """The owner closes the row: the worker goes at once (a guest who only
-        closes the window is noticed when the link times out)."""
-        try:
-            owner.eval("fetch('/api/share/slots/%d/deactivate', {method: 'POST', credentials: "
-                       "'same-origin', headers: {'Content-Type': 'application/json'}, body: '{}'})"
-                       ".then(r => r.status)" % self.slot)
-        except drive.PassFailed:
-            pass
-        subprocess.run(["powershell", "-NoProfile", "-Command",
-                        "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
-                        "Where-Object { $_.CommandLine -like '*%s*' } | "
-                        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }" % self.profile],
-                       capture_output=True, text=True)
+        """The owner closes the row: the worker goes at once, and the host
+        revokes the link and the PIN (a guest who only closes the window is
+        noticed when the link times out). Then the guest's Chrome closes and
+        its profile goes. Returns the warnings, if any."""
+        warnings = []
+        if not gl.deactivate(owner, self.slot):
+            warnings.append("slot %d may still be open: close it on the share board" % self.slot)
+        left = gl.close_kiosk(self.profile)
+        if left:
+            warnings.append(left)
+        return warnings
 
 
 # ── one run ─────────────────────────────────────────────────────────────────
@@ -344,13 +410,19 @@ def main():
     ap.add_argument("--content", default="scroll.html?px=600",
                     help="the bench page over the captured screen (local host)")
     ap.add_argument("--host-url", default="", help="a remote host's address (LAN)")
-    ap.add_argument("--ssh", default="", help="SSH alias of the remote host (PIN, worker count)")
-    ap.add_argument("--fleet-id", default="", help="its id in hosts.local.json, for fleet.probe")
+    ap.add_argument("--fleet-id", default="", help="its id in hosts.local.json, for fleet.probe "
+                                                    "and the PIN (fleet.py's own SSH)")
+    ap.add_argument("--client-screen", default="",
+                    help="the owner's window on this screen (\"\\\\.\\DISPLAY5\"), decoded by the "
+                         "adapter behind it, whose name must contain --client-gpu")
+    ap.add_argument("--guest-screen", default="",
+                    help="the guests' windows on this screen, the same way with --guest-gpu")
     ap.add_argument("--display-index", default="0", help="remote host: which physical display")
     ap.add_argument("--feed-heights", default="",
                     help="the guests' picture height the owner picks before each window, in "
-                         "order (\"1080,720,1440\"; empty keeps it): a feed with guests on it is "
-                         "resized under them")
+                         "order (\"1080,720,1440\", \"auto\"; empty keeps it): a feed with guests "
+                         "on it is resized under them. The host keeps the owner's pick, so a run "
+                         "that picked one puts Auto back at its end, failed or not")
     ap.add_argument("--no-hevc-slots", default="",
                     help="guests whose Chrome decodes no HEVC, by slot (\"4\"): the shared feed "
                          "goes H.264 when one joins")
@@ -360,19 +432,23 @@ def main():
     a = ap.parse_args()
     schedule = [int(x) for x in a.guests.split(",")]
     no_hevc = {int(x) for x in a.no_hevc_slots.split(",") if x.strip()}
-    feed_heights = [int(x) if x.strip() else 0 for x in a.feed_heights.split(",")]         if a.feed_heights else []
+    feed_heights = [parse_feed_height(x) for x in a.feed_heights.split(",")] if a.feed_heights else []
     remote = bool(a.host_url)
     os.makedirs(OUT, exist_ok=True)
 
-    client_name, client_luid, client_rect = gpu(a.client_gpu)
-    guest_name, guest_luid, guest_rect = gpu(a.guest_gpu)
+    client_name, client_luid, _client_rect, client_screen, _ = gpu(a.client_gpu, a.client_screen)
+    guest_name, guest_luid, guest_rect, _guest_screen, guest_physical = gpu(a.guest_gpu,
+                                                                             a.guest_screen)
     if client_luid == guest_luid:
         print("  note: the owner's client and the guests decode on the same GPU", flush=True)
+    # Before any window opens: one that overflows lands on the next screen.
+    spots = check_windows(client_screen, guest_rect, guest_physical, max(schedule + [0]))
 
     if remote:
         mid = a.fleet_id or "mw-intel"
         probe = fleet.probe(mid)
-        pin = (probe.get("pin") or {}).get("pin")
+        # In memory only (fleet.mint_pin).
+        pin = fleet.mint_pin(mid, probe)
         base = a.host_url
         access = {"name": "bench", "pin": pin}
         display_index = int(a.display_index)
@@ -380,18 +456,17 @@ def main():
     else:
         access = dict(run.access_map().get("local") or {})
         probe = fleet.probe("local")
-        pin = (probe.get("pin") or {}).get("pin")
+        pin = fleet.mint_pin("local", probe)
         if pin:
             access["pin"] = pin
         base = fleet.lan_url("local", probe) or access.get("lan")
-        enc_name, enc_luid, enc_rect = gpu(a.display_gpu)
+        enc_name, enc_luid, enc_rect, _enc_screen, _ = gpu(a.display_gpu)
         if enc_luid in (client_luid, guest_luid):
             raise SystemExit("the encoder's GPU (%s) would also decode: move a client" % enc_name)
         encoder = {"gpu": enc_name, "luid": enc_luid}
         http_port = os.environ.get("MW_BENCH_LOCAL_PORTS", "18080,18443").split(",")[0]
-        status = json.loads(subprocess.run(
-            ["curl", "-s", "http://127.0.0.1:%s/api/native/status" % http_port],
-            capture_output=True, text=True).stdout or "{}")
+        import gpu_load
+        status = gpu_load.native_status(int(http_port))
         displays = sorted(status.get("displays") or [], key=lambda x: x["id"])
         display_index = next((i for i, x in enumerate(displays)
                               if a.display_gpu.lower() in x.get("gpu", "").lower()), None)
@@ -408,10 +483,13 @@ def main():
 
     # Owner: the acceptance run's client, on its own GPU's screen.
     started = time.time()
-    run.kiosk_start(base, on_gpu=a.client_gpu)
+    gl.keep_output()
+    warnings = []
+    run.kiosk_start(base, on_gpu=a.client_gpu, screen=a.client_screen or None)
     d = drive.Driver(run.DEBUG_PORT)
     guests = {}
     shown = False
+    feed_picked = False
     try:
         d.navigate(base)
         d.eval("(async () => { await caches.delete('mw-shell'); for (const r of await "
@@ -438,24 +516,25 @@ def main():
             raise SystemExit("the stats hook is not in the owner's page")
         time.sleep(a.settle)
 
-        gx, gy, _gw, _gh = guest_rect
         slots = [2, 3, 4]
-        spots = [(gx, gy), (gx + GUEST_W, gy), (gx, gy + GUEST_H)]
         for w_index, want in enumerate(schedule):
-            height = feed_heights[w_index] if w_index < len(feed_heights) else 0
-            if height:
-                # The owner's pick on the board, as its button sends it.
-                got = d.json_eval("""(async () => {
-                    const r = await fetch('/api/share/feed', {method: 'POST',
-                        credentials: 'same-origin', headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify({height: %d})});
-                    return JSON.stringify(Object.assign({status: r.status}, await r.json()));
-                })()""" % height)
-                print("  guests' picture -> %dp (%s)" % (height, got.get("status")), flush=True)
+            height = feed_heights[w_index] if w_index < len(feed_heights) else None
+            if height is not None:
+                if not feed_picked:
+                    was = feed_height(d)
+                    print("  guests' picture before the run's pick: %s (%s)"
+                          % (was.get("height"), was.get("status")), flush=True)
+                # Set before the POST: a pick the host took but whose answer was lost still
+                # needs Auto put back.
+                feed_picked = True
+                got = pick_feed_height(d, height)
+                print("  guests' picture -> %s (%s)" % ("Auto" if height == FEED_AUTO
+                                                        else "%dp" % height, got.get("status")),
+                      flush=True)
             # Guests arrive and leave in slot order: 1 = slot 2, 3 = slots 2-4.
             for slot in slots[want:]:
                 if slot in guests:
-                    guests.pop(slot).leave(d)
+                    warnings += guests.pop(slot).leave(d)
             for i, slot in enumerate(slots[:want]):
                 if slot not in guests:
                     g = Guest(slot, (spots[i][0], spots[i][1], GUEST_W, GUEST_H), guest_luid,
@@ -464,9 +543,9 @@ def main():
                           flush=True)
                     try:
                         g.join(d, base)
-                    except drive.PassFailed:
-                        # Its window and its row go with the run.
-                        g.leave(d)
+                    except BaseException:
+                        # Its window, its profile and its row go with the run.
+                        warnings += g.leave(d)
                         raise
                     guests[slot] = g
             time.sleep(a.settle)
@@ -485,13 +564,13 @@ def main():
                 time.sleep(a.secs)
             owner_stats = d.json_eval("JSON.stringify(window.__mwS0.take())")
             win = {
-                "guests": want, "at": t0, "feedHeight": height or None,
+                "guests": want, "at": t0, "feedHeight": height,
                 "owner": summarize(owner_stats),
                 "ownerOverlay": overlay(d),
                 "guestStages": {slot: summarize(g.take()) for slot, g in guests.items()},
                 "guestOverlay": {slot: overlay(g.d) for slot, g in guests.items()},
                 "guestCodec": {slot: g.codec() for slot, g in guests.items()},
-                "workers": worker_count(a.ssh if remote else ""),
+                "workers": None if remote else worker_count(),
                 "sessions": [] if remote else [s for s in sessions(started) if not s["ended"]],
                 "nvenc": nvenc() if "NVIDIA" in encoder["gpu"] else None,
                 "encodeEngines": engines,
@@ -502,7 +581,33 @@ def main():
                 json.dump(result, f, indent=1)
     finally:
         for g in list(guests.values()):
-            g.leave(d)
+            warnings += g.leave(d)
+        # The host keeps the owner's pick on disk (share.json): a run's 720 would
+        # otherwise size every later guest (22/11: Auto lost since the run before).
+        # Before the logout, which takes the owner's right to change it.
+        if feed_picked:
+            try:
+                back = pick_feed_height(d, FEED_AUTO)
+                now = feed_height(d)
+                print("  guests' picture put back to Auto: %s (%s), now %s"
+                      % (back.get("height"), back.get("status"), now.get("height")), flush=True)
+                if now.get("height") != FEED_AUTO:
+                    raise RuntimeError("the host reads %r" % now.get("height"))
+            except Exception as e:
+                warnings.append("the guests' picture could not be put back to Auto (%s): pick "
+                                "Auto on the share board" % e)
+        # The owner's session ends with the run, as the page ends it (the host
+        # revokes it): the PIN pairing of this run would otherwise stay in the
+        # host's list of sessions. After the guests, whose slots it closes.
+        try:
+            import owner_kiosk
+            ended = owner_kiosk.logout(run.DEBUG_PORT)
+        except Exception:
+            ended = False
+        print("owner session ended by the page: %s" % ended, flush=True)
+        if not ended:
+            warnings.append("the owner session could not be ended by the page: "
+                            "revoke it in Active Sessions")
         try:
             d.stop()
         except Exception:
@@ -510,7 +615,13 @@ def main():
         if shown:
             run.content_stop()
         run.kiosk_stop()
+        gl.proof(OUT, started, dev_logs=not remote)
+        for w in warnings:
+            print("WARNING:", w, flush=True)
     print("saved", os.path.join(OUT, a.tag + ".json"))
+    # Said again last, where they cannot be lost in the windows' lines.
+    for w in warnings:
+        print("WARNING:", w, flush=True)
 
 
 def fmt(v, w=6):

@@ -42,6 +42,8 @@ void registerAuthStatusRoute(RestRouter& router, AuthManager& authManager, AuthS
         obj["admin_locked"] = req.adminLocked;
         // share_in_booth_mode: the booth still offers Share during a stream.
         if (req.adminLocked) obj["booth_share"] = req.boothShare;
+        // booth_stream_pin: a stream carries its own PIN in place of Share.
+        if (req.adminLocked) obj["booth_pin"] = req.boothPin;
         // Signed in by where it is, never asked a PIN: an admin, or the booth's
         // own machine. Not to be confused with req.hostTrusted, whether the Host
         // header names this machine.
@@ -120,11 +122,13 @@ void registerAuthStatusRoute(RestRouter& router, AuthManager& authManager, AuthS
 
         HttpResponse resp = HttpResponse::json(obj);
         // Slide the cookie browser-side too, so an active client keeps a fresh
-        // 90-day window without ever re-entering the PIN. A session the visitor
-        // asked not to remember stays session-scoped — see sessionCookie().
+        // window (its session's lifetime, remember_me_days by default) without
+        // ever re-entering the PIN. A session the visitor asked not to remember
+        // stays session-scoped — see sessionCookie().
         if (!authedToken.isEmpty()) {
             resp.headers["Set-Cookie"] =
-                sessionCookie(authedToken, !authManager.isEphemeralSession(authedToken));
+                sessionCookie(authedToken, !authManager.isEphemeralSession(authedToken),
+                              authManager.cookieMaxAgeFor(authedToken));
         }
         return resp;
     });

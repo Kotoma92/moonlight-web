@@ -19,12 +19,16 @@
 
 #include "common/Edition.h"
 
+#include <QDir>
 #include <QFile>
 #include <QJsonDocument>
+#include <QJsonValue>
 #include <QRegularExpression>
+#include <QXmlStreamReader>
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 // The platform-free half of VirtualDisplay: names, the request/result files,
 // the driver's settings XML. Kept apart from VirtualDisplay.cpp so the
@@ -66,6 +70,8 @@ QString toString(Request::Action action)
     case Request::Action::Activate: return QStringLiteral("activate");
     case Request::Action::Deactivate: return QStringLiteral("deactivate");
     case Request::Action::OthersBack: return QStringLiteral("others_back");
+    case Request::Action::KeepOnly: return QStringLiteral("keep_only");
+    case Request::Action::RestoreLayout: return QStringLiteral("restore_layout");
     }
     return QString();
 }
@@ -84,7 +90,8 @@ std::optional<Request> parseRequest(const QByteArray& json, QString* error)
     bool known = false;
     for (const Request::Action a :
          {Request::Action::Install, Request::Action::Uninstall, Request::Action::Activate,
-          Request::Action::Deactivate, Request::Action::OthersBack}) {
+          Request::Action::Deactivate, Request::Action::OthersBack, Request::Action::KeepOnly,
+          Request::Action::RestoreLayout}) {
         if (action == toString(a)) {
             req.action = a;
             known = true;
@@ -149,7 +156,100 @@ std::optional<Request> parseRequest(const QByteArray& json, QString* error)
         return std::nullopt;
     }
     req.benchSecondary = req.action == Request::Action::Activate && benchSecondary.toBool(false);
+    if (req.action == Request::Action::KeepOnly) {
+        // The display to keep and who asks: both required, both strict. An
+        // elevated process turns every other display off on this word.
+        const QJsonValue path = obj.value(QLatin1String("device_path"));
+        if (!path.isString() || !validDevicePath(path.toString())) {
+            if (error) *error = QStringLiteral("device_path is not a display key");
+            return std::nullopt;
+        }
+        req.keepDevicePath = path.toString();
+        const QJsonValue server = obj.value(QLatin1String("server"));
+        if (!server.isString() || !parseServerId(server.toString())) {
+            if (error) *error = QStringLiteral("server is not pid:creation time");
+            return std::nullopt;
+        }
+        req.server = server.toString();
+    }
     return req;
+}
+
+std::optional<Request> requestForVerb(const QString& verb, QString* error)
+{
+    Request req;
+    if (verb == toString(Request::Action::Install)) {
+        req.action = Request::Action::Install;
+    } else if (verb == toString(Request::Action::Uninstall)) {
+        req.action = Request::Action::Uninstall;
+    } else {
+        if (error) *error = QStringLiteral("unknown verb (install|uninstall)");
+        return std::nullopt;
+    }
+    return req;
+}
+
+QString exchangeDirRefusal(const QString& asked, const QString& own, bool privileged)
+{
+    const QString a = QDir::cleanPath(QDir::fromNativeSeparators(asked));
+    const QString o = QDir::cleanPath(QDir::fromNativeSeparators(own));
+    if (!privileged || a.compare(o, Qt::CaseInsensitive) == 0) return QString();
+    return QStringLiteral("%1 is not this helper's directory (%2)")
+        .arg(QDir::toNativeSeparators(a), QDir::toNativeSeparators(o));
+}
+
+bool validDevicePath(const QString& path)
+{
+    if (path.isEmpty() || path.size() > 512) return false;
+    for (const QChar c : path)
+        if (c.category() == QChar::Other_Control) return false;
+    return true;
+}
+
+bool devicePathAmong(const QString& path, const QStringList& active)
+{
+    if (!validDevicePath(path)) return false;
+    for (const QString& a : active)
+        if (a == path) return true;
+    return false;
+}
+
+std::optional<std::pair<quint64, quint64>> parseServerId(const QString& server)
+{
+    static const QRegularExpression re(QStringLiteral("^([0-9]{1,10}):([0-9]{1,20})$"));
+    const QRegularExpressionMatch m = re.match(server);
+    if (!m.hasMatch()) return std::nullopt;
+    bool okPid = false, okTime = false;
+    const quint64 pid = m.captured(1).toULongLong(&okPid);
+    const quint64 created = m.captured(2).toULongLong(&okTime);
+    if (!okPid || !okTime || pid == 0 || pid > 0xFFFFFFFFull) return std::nullopt;
+    return std::make_pair(pid, created);
+}
+
+QByteArray othersOffMarker(const QString& kept)
+{
+    if (kept == keptOurs()) return keptOurs().toUtf8();
+    return QByteArrayLiteral("display:") + kept.toUtf8();
+}
+
+std::optional<QString> parseOthersOffMarker(const QByteArray& content)
+{
+    if (content.isEmpty() || content == keptOurs().toUtf8()) return keptOurs();
+    static const QByteArray prefix = QByteArrayLiteral("display:");
+    if (!content.startsWith(prefix) || content.size() > prefix.size() + 512 * 4)
+        return std::nullopt;
+    const QByteArray rest = content.mid(prefix.size());
+    const QString path = QString::fromUtf8(rest);
+    // Strict: what comes back as UTF-8 is what was read, nothing replaced.
+    if (path.toUtf8() != rest || !validDevicePath(path)) return std::nullopt;
+    return path;
+}
+
+KeepStep keepStep(bool markerPresent, const std::optional<QString>& marker, const QString& path)
+{
+    if (!markerPresent) return KeepStep::Apply;
+    if (marker && *marker == path) return KeepStep::Already;
+    return KeepStep::Refuse;
 }
 
 QString gpuOfSettings(const QString& xml)
@@ -167,9 +267,24 @@ bool othersGoOff(Asker asker, bool optionOn, bool guestOn, bool othersOff)
     return asker == Asker::Owner && optionOn && (!guestOn || othersOff);
 }
 
-bool ownerWantsOthersOff(bool allowed, bool hasChoice, bool choice, bool inherited)
+bool ownerWantsOthersOff(bool allowed, bool hasChoice, bool choice, bool inherited, bool enforced)
 {
-    return allowed && (hasChoice ? choice : inherited);
+    if (!allowed) return false;
+    return enforced || (hasChoice ? choice : inherited);
+}
+
+std::optional<bool> othersOffChoice(const QJsonObject& body)
+{
+    const QJsonValue value = body.value(QLatin1String("others_off"));
+    if (!value.isBool()) return std::nullopt;
+    return value.toBool();
+}
+
+bool ownerWantsOthersOff(bool allowed, const QJsonObject& body, bool inherited, bool enforced)
+{
+    const std::optional<bool> choice = othersOffChoice(body);
+    return ownerWantsOthersOff(allowed, choice.has_value(), choice.value_or(false), inherited,
+                               enforced);
 }
 
 QList<int> darkDisplays(const QList<int>& lit, const QList<int>& listed, bool othersOff)
@@ -179,6 +294,57 @@ QList<int> darkDisplays(const QList<int>& lit, const QList<int>& listed, bool ot
     for (int id : lit)
         if (!listed.contains(id) && !dark.contains(id)) dark.append(id);
     return dark;
+}
+
+QString cardName(const QList<int>& lit, const QStringList& litNames, int id,
+                 const QString& listedName, bool othersOff)
+{
+    if (!othersOff || lit.size() != litNames.size()) return listedName;
+    const int at = lit.indexOf(id);
+    if (at < 0 || litNames.at(at).isEmpty()) return listedName;
+    return litNames.at(at);
+}
+
+bool screenOthersGoOff(Asker asker, bool optionOn, bool otherStream)
+{
+    return asker == Asker::Owner && optionOn && !otherStream;
+}
+
+bool screenOthersComeBack(bool offForScreen, bool keptStreamed)
+{
+    return offForScreen && !keptStreamed;
+}
+
+bool launchBlockedByKeep(const QString& keptKey, const QString& launchKey, bool launchIsOurs)
+{
+    if (keptKey.isEmpty()) return false;
+    if (launchIsOurs) return true;
+    return launchKey != keptKey;
+}
+
+KeptLaunch launchWhileKept(Asker asker, const QString& keptKey, const QString& liveKey,
+                           const QString& darkKey, bool keptStreamed)
+{
+    if (keptKey.isEmpty() || !liveKey.isEmpty() || asker != Asker::Owner) return KeptLaunch::Launch;
+    // Matched as written: a display turned off by that stream, not the kept
+    // one, and not a name that only looks like one.
+    if (!validDevicePath(darkKey) || darkKey == keptKey) return KeptLaunch::Launch;
+    return keptStreamed ? KeptLaunch::Refuse : KeptLaunch::RestoreThenLaunch;
+}
+
+KeptGraceEnd keptGraceEnd(quint64 armedAt, quint64 layoutNow, bool kept, bool keptStreamed,
+                          bool launching)
+{
+    if (armedAt != layoutNow || !kept || keptStreamed) return KeptGraceEnd::Nothing;
+    return launching ? KeptGraceEnd::Again : KeptGraceEnd::Restore;
+}
+
+bool detachOursAfterRestore(bool markerOurs, bool layoutApplied, bool oursActive)
+{
+    // The layout from before ours has it off already; whatever left it on —
+    // the extended fallback, or a layout that still lists it — it goes.
+    Q_UNUSED(layoutApplied);
+    return markerOurs && oursActive;
 }
 
 bool othersComeBack(bool ownerOn, bool othersOff)
@@ -203,6 +369,97 @@ GuardStep guardStep(bool serverAlive, bool othersOff)
 {
     if (!othersOff) return GuardStep::Leave;
     return serverAlive ? GuardStep::Wait : GuardStep::Restore;
+}
+
+namespace {
+
+bool readNonNegIntField(const QJsonObject& obj, QLatin1String key, int* out, QString* error)
+{
+    const QJsonValue v = obj.value(key);
+    if (v.isUndefined()) return true;
+    if (!v.isDouble()) {
+        if (error) *error = QStringLiteral("%1 must be an integer").arg(key);
+        return false;
+    }
+    const double d = v.toDouble();
+    const int n = v.toInt(-1);
+    if (d < 0.0 || d > 2147483647.0 || double(n) != d) {
+        if (error) *error = QStringLiteral("%1 must be a non-negative integer").arg(key);
+        return false;
+    }
+    *out = n;
+    return true;
+}
+
+bool readBoolField(const QJsonObject& obj, QLatin1String key, bool* out, QString* error)
+{
+    const QJsonValue v = obj.value(key);
+    if (v.isUndefined()) return true;
+    if (!v.isBool()) {
+        if (error) *error = QStringLiteral("%1 must be a boolean").arg(key);
+        return false;
+    }
+    *out = v.toBool();
+    return true;
+}
+
+} // namespace
+
+std::optional<ExclusiveWanted> parseExclusiveWanted(const QByteArray& json, QString* error)
+{
+    QJsonParseError parseErr;
+    const QJsonDocument doc = QJsonDocument::fromJson(json, &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+        if (error) *error = QStringLiteral("exclusive state must be a JSON object");
+        return std::nullopt;
+    }
+    const QJsonObject obj = doc.object();
+    ExclusiveWanted w;
+    if (!readNonNegIntField(obj, QLatin1String("width"), &w.width, error) ||
+        !readNonNegIntField(obj, QLatin1String("height"), &w.height, error) ||
+        !readNonNegIntField(obj, QLatin1String("refresh_mhz"), &w.refreshMilliHz, error) ||
+        !readBoolField(obj, QLatin1String("bench_secondary"), &w.benchSecondary, error) ||
+        !readBoolField(obj, QLatin1String("mode_pending"), &w.modePending, error)) {
+        return std::nullopt;
+    }
+    return w;
+}
+
+QByteArray toJson(const ExclusiveWanted& wanted)
+{
+    QJsonObject obj;
+    if (wanted.width > 0) obj[QLatin1String("width")] = wanted.width;
+    if (wanted.height > 0) obj[QLatin1String("height")] = wanted.height;
+    if (wanted.refreshMilliHz > 0) obj[QLatin1String("refresh_mhz")] = wanted.refreshMilliHz;
+    if (wanted.benchSecondary) obj[QLatin1String("bench_secondary")] = true;
+    if (wanted.modePending) obj[QLatin1String("mode_pending")] = true;
+    return QJsonDocument(obj).toJson(QJsonDocument::Compact);
+}
+
+bool hasOtherActiveDisplays(const QStringList& activeDevicePaths, const QString& ourDevicePath)
+{
+    if (ourDevicePath.isEmpty()) return false;
+    bool foundOurs = false;
+    bool foundOther = false;
+    for (const QString& path : activeDevicePaths) {
+        if (path.compare(ourDevicePath, Qt::CaseInsensitive) == 0)
+            foundOurs = true;
+        else
+            foundOther = true;
+    }
+    return foundOurs && foundOther;
+}
+
+bool shouldGuardEnforce(bool serverAlive, bool exclusiveWanted, bool hasOtherActive,
+                        bool modePending)
+{
+    return serverAlive && exclusiveWanted && (hasOtherActive || modePending);
+}
+
+int guardPollIntervalMs(bool exclusiveWanted, bool modePending)
+{
+    if (modePending) return 250;
+    return exclusiveWanted ? 500 : 1000;
 }
 
 bool othersOffAfter(LayoutStep step, bool othersOff, bool ok)
@@ -251,6 +508,8 @@ QByteArray toJson(const Request& req)
     if (!req.gpu.isEmpty()) obj["gpu"] = req.gpu;
     if (req.benchHdr) obj["bench_hdr"] = true;
     if (req.benchSecondary) obj["bench_secondary"] = true;
+    if (!req.keepDevicePath.isEmpty()) obj["device_path"] = req.keepDevicePath;
+    if (!req.server.isEmpty()) obj["server"] = req.server;
     return QJsonDocument(obj).toJson(QJsonDocument::Compact);
 }
 
@@ -420,6 +679,29 @@ static QString settingsMarker()
 bool isOurSettings(const QString& xml)
 {
     return xml.contains(settingsMarker());
+}
+
+QString settingsProblem(const QString& xml)
+{
+    // Read token by token and nothing more: no entity is looked up anywhere,
+    // and the first document type declaration ends the reading.
+    QXmlStreamReader reader(xml);
+    bool element = false;
+    while (!reader.atEnd()) {
+        switch (reader.readNext()) {
+        case QXmlStreamReader::DTD: return QStringLiteral("it carries a document type declaration");
+        case QXmlStreamReader::EntityReference:
+            return QStringLiteral("it refers to an entity it does not define");
+        case QXmlStreamReader::StartElement: element = true; break;
+        default: break;
+        }
+    }
+    if (reader.hasError())
+        return QStringLiteral("it is not well-formed XML: %1, line %2")
+            .arg(reader.errorString())
+            .arg(reader.lineNumber());
+    if (!element) return QStringLiteral("it holds no element");
+    return {};
 }
 
 /// One `<resolution>` block in the driver's own spelling: one refresh rate,
@@ -615,6 +897,24 @@ QPoint placeBeside(const QList<DesktopRect>& others)
         if (!edge || right > edgeRight || (right == edgeRight && r.y < edge->y)) edge = &r;
     }
     return edge ? QPoint(edge->x + edge->width, edge->y) : QPoint(0, 0);
+}
+
+std::optional<QList<QPoint>> movedToOrigin(const QList<QPoint>& origins, int kept)
+{
+    if (kept < 0 || kept >= origins.size()) return std::nullopt;
+    const qint64 dx = -qint64(origins.at(kept).x());
+    const qint64 dy = -qint64(origins.at(kept).y());
+    constexpr qint64 lo = std::numeric_limits<qint32>::min();
+    constexpr qint64 hi = std::numeric_limits<qint32>::max();
+    QList<QPoint> moved;
+    moved.reserve(origins.size());
+    for (const QPoint& o : origins) {
+        const qint64 x = qint64(o.x()) + dx;
+        const qint64 y = qint64(o.y()) + dy;
+        if (x < lo || x > hi || y < lo || y > hi) return std::nullopt;
+        moved.append(QPoint(int(x), int(y)));
+    }
+    return moved;
 }
 
 } // namespace VirtualDisplay

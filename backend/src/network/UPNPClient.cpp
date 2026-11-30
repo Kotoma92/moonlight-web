@@ -183,16 +183,34 @@ bool UPNPClient::discover(int timeoutMs)
         return false;
     }
 
-    // Status 1 = valid IGD found (WANIPConnection or WANPPPConnection)
-    // Status 2 = valid IGD but not connected to the internet
-    // Status 3 = WANIPC device found but not a valid IGD
-    if (igdStatus == 1) {
-        qInfo() << "[UPNP] Valid IGD found and connected";
-    } else if (igdStatus == 2) {
-        qWarning() << "[UPNP] Valid IGD found but NOT connected to internet";
-        // Still usable — we can add mappings that will work when it connects
+    // What the statuses mean since miniupnpc API 18 (the submodule is API 21):
+    //   UPNP_CONNECTED_IGD    (1) a router that says it is connected, with a
+    //                             public WAN address;
+    //   UPNP_PRIVATEIP_IGD    (2) a router that says it is connected, but its WAN
+    //                             address is a reserved one (CGNAT, or another
+    //                             router in front): its mappings are made but the
+    //                             internet does not reach them;
+    //   UPNP_DISCONNECTED_IGD (3) a router whose WAN connection says it is down,
+    //                             which is also what one set as a bridge or put
+    //                             behind another router can answer;
+    //   UPNP_UNKNOWN_DEVICE   (4) a UPnP device that is not a router at all.
+    // 2 is kept: the mappings cost nothing, and checkDoubleNat() tells the user
+    // what it means. 3 and 4 have no WAN to map on.
+    if (igdStatus == UPNP_CONNECTED_IGD) {
+        qInfo() << "[UPNP] Router found, connected, with a public WAN address";
+    } else if (igdStatus == UPNP_PRIVATEIP_IGD) {
+        qWarning() << "[UPNP] Router found, connected, but its WAN address is a reserved one "
+                      "(CGNAT or another router in front): its mappings will not be reachable "
+                      "from the internet";
+    } else if (igdStatus == UPNP_DISCONNECTED_IGD) {
+        qWarning() << "[UPNP] Router found, but it reports its WAN connection down (bridge "
+                      "mode or another router in front can answer this): not used, status="
+                   << igdStatus;
+        cleanup();
+        return false;
     } else {
-        qWarning() << "[UPNP] IGD found but not usable, status=" << igdStatus;
+        qWarning() << "[UPNP] UPnP device found, but it is not a router: not used, status="
+                   << igdStatus;
         cleanup();
         return false;
     }
@@ -207,20 +225,48 @@ bool UPNPClient::discover(int timeoutMs)
 #endif
 }
 
-bool UPNPClient::getExistingPortMapping(uint16_t externalPort, const std::string& protocol,
-                                        std::string& internalClient, std::string& internalPort,
-                                        std::string* leaseDuration)
+std::string UPNPClient::addressTowardsGateway() const
+{
+    if (!m_Available || m_GatewayAddr.protocol() != QAbstractSocket::IPv4Protocol) return {};
+    // Connecting a UDP socket makes the system pick the source address by its
+    // routing table, without a packet sent: the address a request to the IGD
+    // leaves from, which is the one discover() read (UPNP_GetValidIGD).
+    QUdpSocket probe;
+    probe.connectToHost(m_GatewayAddr, 1900);
+    const QHostAddress local = probe.localAddress();
+    probe.close();
+    if (local.isNull() || local.protocol() != QAbstractSocket::IPv4Protocol) return {};
+    return local.toString().toStdString();
+}
+
+// A description as the logs show it. An entry MoonlightWeb wrote ends with a
+// tag of its installation (RouterHoles.h): the log says there is one, not
+// which, so that no log carries a mark an installation keeps for life.
+[[maybe_unused]] static std::string shownDescription(const std::string& desc)
+{
+    static const std::string product = "MoonlightWeb ";
+    if (desc.size() < product.size() + 7 || desc.compare(0, product.size(), product) != 0)
+        return desc;
+    const size_t tagAt = desc.size() - 6;
+    if (desc[tagAt - 1] != ' ') return desc;
+    for (size_t i = tagAt; i < desc.size(); ++i) {
+        const char c = desc[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return desc;
+    }
+    return desc.substr(0, tagAt) + "(tag)";
+}
+
+UPNPClient::Mapping UPNPClient::portMapping(uint16_t externalPort, const std::string& protocol,
+                                            MappingEntry& out)
 {
 #ifndef MW_HAVE_MINIUPNPC
     Q_UNUSED(externalPort);
     Q_UNUSED(protocol);
-    Q_UNUSED(internalClient);
-    Q_UNUSED(internalPort);
-    Q_UNUSED(leaseDuration);
-    return false;
+    Q_UNUSED(out);
+    return Mapping::Unknown;
 #else
     if (!m_Available || !m_Urls || !m_Data) {
-        return false;
+        return Mapping::Unknown;
     }
 
     char portStr[8];
@@ -238,24 +284,25 @@ bool UPNPClient::getExistingPortMapping(uint16_t externalPort, const std::string
                                                intClient, intPort, desc, enabled, leaseDur);
 
     if (ret != 0) {
-        // 714 = NoSuchEntryInArray (not an error, just means the port is free)
-        if (ret != 714) {
-            const char* errStr = strupnperror(ret);
-            qInfo() << "[UPNP] GetSpecificPortMappingEntry for port" << externalPort
-                    << protocol.c_str() << ":" << errStr << "(error=" << ret << ")";
-        }
-        return false;
+        // 714 = NoSuchEntryInArray: not an error, the port is free, and it is
+        // the one answer that says so. Anything else says nothing of the port.
+        if (ret == 714) return Mapping::None;
+        const char* errStr = strupnperror(ret);
+        qInfo() << "[UPNP] GetSpecificPortMappingEntry for port" << externalPort << protocol.c_str()
+                << ":" << errStr << "(error=" << ret << ")";
+        return Mapping::Unknown;
     }
 
-    internalClient = std::string(intClient);
-    internalPort = std::string(intPort);
-    if (leaseDuration) *leaseDuration = std::string(leaseDur);
+    out.internalClient = std::string(intClient);
+    out.internalPort = std::string(intPort);
+    out.description = std::string(desc);
+    out.leaseDuration = std::string(leaseDur);
 
     qInfo() << "[UPNP] Existing port mapping found:" << externalPort << protocol.c_str() << "->"
-            << intClient << ":" << intPort << "desc='" << desc << "' enabled='" << enabled
-            << "' lease='" << leaseDur << "'";
+            << intClient << ":" << intPort << "desc='" << shownDescription(out.description).c_str()
+            << "' enabled='" << enabled << "' lease='" << leaseDur << "'";
 
-    return true;
+    return Mapping::Found;
 #endif
 }
 
@@ -291,8 +338,8 @@ bool UPNPClient::addPortMapping(uint16_t externalPort, uint16_t internalPort,
     snprintf(intAddr, sizeof(intAddr), "%s", m_LanAddr);
 
     qInfo() << "[UPNP] Adding port mapping:" << externalPort << protocol.c_str() << "->" << intAddr
-            << ":" << internalPort << "(lease=" << leaseDurationSec << "s, desc=" << desc.c_str()
-            << ")";
+            << ":" << internalPort << "(lease=" << leaseDurationSec
+            << "s, desc=" << shownDescription(desc).c_str() << ")";
 
     int ret = UPNP_AddPortMapping(m_Urls->controlURL, m_Data->first.servicetype,
                                   portStr,          // external port (string)

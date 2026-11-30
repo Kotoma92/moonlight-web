@@ -7,9 +7,12 @@
  * that stopped working once.
  */
 #include "test_framework.h"
+#include "network/AllowedPorts.h"
 #include "network/RouterPortCore.h"
 #include "network/RouterPortPools.h"
 
+#include <QJsonArray>
+#include <QJsonValue>
 #include <QMap>
 #include <QSet>
 
@@ -23,17 +26,18 @@ using Reason = RouterPortCore::SkipReason;
 /// A router's table, with the knobs the bugs were found under.
 struct FakeGateway : IUpnpGateway
 {
-    struct Entry
+    struct Row
     {
         QString client;
         uint16_t internal = 0;
         /// Seconds left; 0 = permanent.
         uint32_t lease = 0;
+        QString description;
     };
 
     QString lan = QStringLiteral("192.168.1.20");
     /// (external, protocol) → entry
-    QMap<QPair<uint16_t, QString>, Entry> table;
+    QMap<QPair<uint16_t, QString>, Row> table;
     /// A Livebox: AddPortMapping on an entry somebody else holds succeeds and
     /// the table keeps pointing at them.
     bool keepsForeignEntries = false;
@@ -52,13 +56,13 @@ struct FakeGateway : IUpnpGateway
 
     void foreign(uint16_t port, const QString& client)
     {
-        table.insert({port, QStringLiteral("UDP")}, {client, port});
+        table.insert({port, QStringLiteral("UDP")}, {client, port, 0, {}});
     }
 
     /// A neighbour's TCP forward alone: a web server, a game, someone's own tunnel.
     void foreignTcp(uint16_t port, const QString& client)
     {
-        table.insert({port, QStringLiteral("TCP")}, {client, port});
+        table.insert({port, QStringLiteral("TCP")}, {client, port, 0, {}});
     }
 
     /// Time passes: leases count down, and an entry whose lease runs out is gone.
@@ -78,7 +82,7 @@ struct FakeGateway : IUpnpGateway
 
     QString lanAddress() const override { return lan; }
 
-    bool add(uint16_t ext, uint16_t in, uint32_t leaseSec, const QString&,
+    bool add(uint16_t ext, uint16_t in, uint32_t leaseSec, const QString& description,
              const QString& proto) override
     {
         ++adds;
@@ -89,18 +93,20 @@ struct FakeGateway : IUpnpGateway
         if (ignoresRenewal && table.contains(key) && table[key].client == lan &&
             table[key].internal == in)
             return true;
-        table[key] = {lan, in, leaseSec};
+        table[key] = {lan, in, leaseSec, description};
         return true;
     }
 
-    bool owner(uint16_t ext, const QString& proto, QString& client, int& leaseLeft) override
+    Lookup entry(uint16_t ext, const QString& proto, Entry& out) override
     {
-        if (mute) return false;
+        if (mute) return Lookup::Unknown;
         const auto key = qMakePair(ext, proto);
-        if (!table.contains(key)) return false;
-        client = table[key].client;
-        leaseLeft = static_cast<int>(table[key].lease);
-        return true;
+        if (!table.contains(key)) return Lookup::None;
+        out.client = table[key].client;
+        out.internalPort = table[key].internal;
+        out.leaseLeft = static_cast<int>(table[key].lease);
+        out.description = table[key].description;
+        return Lookup::Found;
     }
 
     bool remove(uint16_t ext, const QString& proto) override
@@ -109,6 +115,45 @@ struct FakeGateway : IUpnpGateway
         return table.remove(qMakePair(ext, proto)) > 0;
     }
 };
+
+/// A record of this installation's, in memory: what proves an entry it left
+/// behind its own (RouterHoles.h). The sweep tests have the rest of it.
+struct TagRecord : mw::routerholes::IRecord
+{
+    QList<mw::routerholes::Hole> lines;
+
+    QString tag() const override { return QStringLiteral("a3f9c1"); }
+    QList<mw::routerholes::Hole> holes() const override { return lines; }
+    bool find(uint16_t external, bool tcp, mw::routerholes::Hole& out) const override
+    {
+        for (const auto& line : lines) {
+            if (line.external != external || line.tcp != tcp) continue;
+            out = line;
+            return true;
+        }
+        return false;
+    }
+    void note(const mw::routerholes::Hole& hole) override
+    {
+        for (auto& line : lines) {
+            if (line.external != hole.external || line.tcp != hole.tcp) continue;
+            line = hole;
+            return;
+        }
+        lines.append(hole);
+    }
+    void strike(uint16_t external, bool tcp) override
+    {
+        for (qsizetype i = 0; i < lines.size(); ++i) {
+            if (lines.at(i).external != external || lines.at(i).tcp != tcp) continue;
+            lines.removeAt(i);
+            return;
+        }
+    }
+};
+
+/// The words of an entry of the streams' shared ports this installation wrote
+const QString kOurStreams = QStringLiteral("MoonlightWeb streams a3f9c1");
 
 RouterPortCore::Request tunnelRequest(const QList<uint16_t>& remembered = {})
 {
@@ -119,7 +164,6 @@ RouterPortCore::Request tunnelRequest(const QList<uint16_t>& remembered = {})
         r.preferred.append(p);
     r.poolBegin = mw::routerports::kTunnelPoolBegin;
     r.poolEnd = mw::routerports::kTunnelPoolEnd;
-    r.description = QStringLiteral("MoonlightWeb tunnel");
     return r;
 }
 
@@ -133,7 +177,6 @@ RouterPortCore::Request mediaRequest(int slot, uint16_t remembered = 0)
     r.preferred.append(r.internalPort);
     r.poolBegin = mw::routerports::kMediaPoolBegin;
     r.poolEnd = mw::routerports::kMediaPoolEnd;
-    r.description = QStringLiteral("MoonlightWeb media slot %1").arg(slot);
     return r;
 }
 
@@ -227,11 +270,11 @@ void run_router_port_core_tests()
         struct LateLiar : FakeGateway
         {
             int looks = 0;
-            bool owner(uint16_t ext, const QString& proto, QString& client, int& leaseLeft) override
+            Lookup entry(uint16_t ext, const QString& proto, Entry& out) override
             {
                 // First look at 3478 says "nobody"; the read-back tells the truth.
-                if (ext == 3478 && looks++ == 0) return false;
-                return FakeGateway::owner(ext, proto, client, leaseLeft);
+                if (ext == 3478 && looks++ == 0) return Lookup::None;
+                return FakeGateway::entry(ext, proto, out);
             }
         } liar;
         liar.keepsForeignEntries = true;
@@ -279,19 +322,22 @@ void run_router_port_core_tests()
         CHECK(r.skipped.first().reason == Reason::Foreign);
     }
 
-    // ── Our own stale entry after a DHCP renumbering is taken back ────────
+    // ── An entry at the address this host had before a DHCP renumbering is
+    //    another machine's, unless its record and its tag say otherwise:
+    //    without a record nothing does (the RouterSweep tests take one back
+    //    by both) ────────────────────────────────────────────────────────────
     {
         FakeGateway gw;
         gw.foreign(3478, QStringLiteral("192.168.1.77")); // what we were
         RouterPortCore core(gw, kAlwaysFree);
-        core.setPreviousLanAddress(QStringLiteral("192.168.1.77"));
 
         const auto r = core.claim(tunnelRequest({3478}));
         CHECK(r.ok);
-        CHECK_EQ(r.claim.external, uint16_t(3478));
-        CHECK_EQ(r.reclaimedFrom, QString("192.168.1.77"));
+        CHECK_EQ(r.claim.external, uint16_t(3479));
+        CHECK(r.reclaimedFrom.isEmpty());
+        CHECK(r.skipped.first().reason == Reason::Foreign);
         CHECK_EQ(gw.table[qMakePair(uint16_t(3478), QStringLiteral("UDP"))].client,
-                 QString("192.168.1.20"));
+                 QString("192.168.1.77"));
     }
 
     // ── A port another program holds on this machine is skipped ──────────
@@ -469,24 +515,28 @@ void run_router_port_core_tests()
                  mw::routerports::kLeaseSec);
     }
 
-    // ── An entry this host left behind (killed, not stopped) is made
-    //    afresh, not kept on its old lease ───────────────────────────────
+    // ── An entry at this host's address that it does not hold: another
+    //    edition on this machine may have written it, and without a record
+    //    nothing proves it this installation's. Passed over, said without
+    //    an address, and left as it is (the RouterSweep tests take back one
+    //    that carries the tag, afresh rather than on its old lease) ───────
     {
-        using mw::routerports::kLeaseSec;
         const auto udp = qMakePair(uint16_t(3478), QStringLiteral("UDP"));
         const auto tcp = qMakePair(uint16_t(3478), QStringLiteral("TCP"));
         FakeGateway gw;
         gw.ignoresRenewal = true;
-        gw.table.insert(udp, {gw.lan, 3478, 200}); // minutes from running out
-        gw.table.insert(tcp, {gw.lan, 3478, 200});
+        gw.table.insert(udp, {gw.lan, 3478, 200, {}}); // minutes from running out
+        gw.table.insert(tcp, {gw.lan, 3478, 200, {}});
         RouterPortCore core(gw, kAlwaysFree);
 
         const auto r = core.claim(tunnelRequest({3478}));
         CHECK(r.ok);
-        CHECK_EQ(r.claim.external, uint16_t(3478));
-        CHECK(r.claim.tcp);
-        CHECK_EQ(gw.table[udp].lease, kLeaseSec);
-        CHECK_EQ(gw.table[tcp].lease, kLeaseSec);
+        CHECK_EQ(r.claim.external, uint16_t(3479));
+        CHECK_EQ(r.skipped.size(), 1);
+        CHECK(r.skipped.first().reason == Reason::OtherInstallation);
+        CHECK(r.skipped.first().owner.isEmpty());
+        CHECK_EQ(gw.table[udp].lease, uint32_t(200));
+        CHECK_EQ(gw.table[tcp].lease, uint32_t(200));
     }
 
     // ── The switch to permanent mappings takes on such a router too ──────
@@ -586,16 +636,18 @@ void run_router_port_core_tests()
         CHECK(gw.table.contains(tcp));
         CHECK_EQ(gw.table[tcp].client, neighbour);
 
-        // A router that keeps its old lease on a write (#37) is re-added by
-        // remove-then-add: never on the neighbour's entry.
+        // A leftover at this host's address that nothing proves its own
+        // (no record) is passed over: the neighbour's TCP entry beside it is
+        // never touched either way (the RouterSweep tests remove and add one
+        // of this installation's again, on a router that keeps its lease).
         FakeGateway mini;
         mini.ignoresRenewal = true;
-        mini.table.insert({48550, QStringLiteral("UDP")}, {mini.lan, 48550, kLeaseSec / 2});
+        mini.table.insert({48550, QStringLiteral("UDP")}, {mini.lan, 48550, kLeaseSec / 2, {}});
         mini.foreignTcp(48550, neighbour);
         RouterPortCore kept(mini, kAlwaysFree);
         const auto k = kept.claim(mediaRequest(0));
         CHECK(k.ok);
-        CHECK(!k.claim.tcp);
+        CHECK_EQ(k.claim.external, uint16_t(46100));
         CHECK(mini.table.contains(tcp));
         CHECK_EQ(mini.table[tcp].client, neighbour);
 
@@ -629,6 +681,20 @@ void run_router_port_core_tests()
         CHECK(kDevTunnelPoolBegin <= kDevTunnelPoolEnd);
         CHECK(kDevTunnelPoolEnd < kMediaPoolBegin);
         CHECK(kDevTunnelPoolEnd - kDevTunnelPoolBegin + 1 >= kTunnelPortCap);
+        // A DEV identity's stream block sits right above the installed host's,
+        // as clear of everything else, and its media pool past the installed
+        // host's, room for a slot each: the two never ask for one number.
+        CHECK_EQ(kDevMediaBasePort, uint16_t(kMediaBasePort + kMediaPortCount));
+        CHECK(kDevMediaBasePort + kMediaPortCount - 1 < 48984);
+        CHECK(kMediaPoolEnd < kDevMediaPoolBegin);
+        CHECK(kDevMediaPoolEnd < 47984);
+        CHECK(kDevMediaPoolEnd - kDevMediaPoolBegin + 1 >= kMediaPortCount);
+        for (int p = kMediaBasePort; p < kDevMediaBasePort + kMediaPortCount; ++p)
+            CHECK(inMediaBlock(false, p) != inMediaBlock(true, p));
+        for (int p = kMediaPoolBegin; p <= kDevMediaPoolEnd; ++p)
+            CHECK(!(inMediaPool(false, p) && inMediaPool(true, p)));
+        CHECK_EQ(mediaBasePort(false), kMediaBasePort);
+        CHECK_EQ(mediaBasePort(true), kDevMediaBasePort);
     }
 
     // ── A --dev beside the installed host never asks for the installed
@@ -677,66 +743,705 @@ void run_router_port_core_tests()
                  uint16_t(3479));
     }
 
-    // ── A custom media_base_port moves stream slots and is avoided by the
-    //    control tunnel (e.g. 3480 for restrictive corporate firewalls) ───
+    // ── The streams' shared ports: the router forwards each to itself ─────
     {
         using namespace mw::routerports;
+        const int kStandard = RouterPortCore::kMuxStandard;
+        const int kBlock = RouterPortCore::kMuxBlock;
+        const auto udp = [](uint16_t p) { return qMakePair(p, QStringLiteral("UDP")); };
+        const auto tcp = [](uint16_t p) { return qMakePair(p, QStringLiteral("TCP")); };
 
-        // With default mediaBasePort (48550), all kTunnelPreferred ports are allowed.
-        for (const uint16_t p : kTunnelPreferred) {
-            CHECK(RouterPortCore::tunnelPortAllowed(false, p));
-            CHECK(RouterPortCore::tunnelPortAllowed(false, p, kMediaBasePort));
-        }
-
-        // With mediaBasePort = 3480, stream slots take 3480..3503:
-        // 3480 and 3481 are masked from the tunnel, while 3478, 3479 and 5349 remain allowed.
-        CHECK(!RouterPortCore::tunnelPortAllowed(false, 3480, 3480));
-        CHECK(!RouterPortCore::tunnelPortAllowed(false, 3481, 3480));
-        CHECK(RouterPortCore::tunnelPortAllowed(false, 3478, 3480));
-        CHECK(RouterPortCore::tunnelPortAllowed(false, 3479, 3480));
-        CHECK(RouterPortCore::tunnelPortAllowed(false, 5349, 3480));
-        CHECK(
-            !RouterPortCore::tunnelPortAllowed(false, uint16_t(3480 + kMediaPortCount - 1), 3480));
-        // 3480 + kMediaPortCount (3504) is outside the tunnel pool entirely, so also not allowed.
-        CHECK(!RouterPortCore::tunnelPortAllowed(false, uint16_t(3480 + kMediaPortCount), 3480));
-        // When mediaBasePort lands in the tunnel pool, ports immediately past the media block
-        // remain allowed.
-        CHECK(!RouterPortCore::tunnelPortAllowed(
-            false, uint16_t(kTunnelPoolBegin + kMediaPortCount - 1), kTunnelPoolBegin));
-        CHECK(RouterPortCore::tunnelPortAllowed(false, uint16_t(kTunnelPoolBegin + kMediaPortCount),
-                                                kTunnelPoolBegin));
-
-        // tunnelRequest filters media ports out of remembered and preferred.
-        const auto req = RouterPortCore::tunnelRequest(false, {3480, 3479}, 3480);
-        CHECK_EQ(req.remembered, (QList<uint16_t>{3479}));
-        CHECK(!req.preferred.contains(3480));
-        CHECK(!req.preferred.contains(3481));
-        CHECK(req.preferred.contains(3478));
-        CHECK(req.preferred.contains(3479));
-        for (uint16_t p = 5349; p <= 5352; ++p)
-            CHECK(req.preferred.contains(p));
-        CHECK_EQ(req.preferred, (QList<uint16_t>{3478, 3479, 5349, 5350, 5351, 5352}));
-
-        // Default argument unchanged: 3480 remains in preferred and remembered.
-        const auto defReq = RouterPortCore::tunnelRequest(false, {3480});
-        CHECK(defReq.remembered.contains(3480));
-        CHECK(defReq.preferred.contains(3480));
-
-        // A media claim for internal port 3480 maps external == internal on the gateway.
+        // A lone host: the conferencing port and the head of the block.
         FakeGateway gw;
         RouterPortCore core(gw, kAlwaysFree);
-        RouterPortCore::Request mediaReq;
-        mediaReq.purpose = Purpose::Media;
-        mediaReq.slot = 0;
-        mediaReq.internalPort = 3480;
-        mediaReq.preferred.append(3480);
-        mediaReq.description = QStringLiteral("MoonlightWeb media slot 0");
-        const auto mediaClaim = core.claim(mediaReq);
-        CHECK(mediaClaim.ok);
-        CHECK_EQ(mediaClaim.claim.external, uint16_t(3480));
-        CHECK_EQ(mediaClaim.claim.internal, uint16_t(3480));
-        CHECK_EQ(mediaClaim.claim.slot, 0);
-        CHECK(gw.table.contains(qMakePair(uint16_t(3480), QStringLiteral("UDP"))));
-        CHECK(gw.table.contains(qMakePair(uint16_t(3480), QStringLiteral("TCP"))));
+        const auto a = core.claim(RouterPortCore::muxRequest(false, kStandard, {}));
+        CHECK(a.ok);
+        CHECK(a.claim.purpose == Purpose::Mux);
+        CHECK_EQ(a.claim.slot, kStandard);
+        CHECK_EQ(a.claim.external, uint16_t(3478));
+        CHECK_EQ(a.claim.internal, uint16_t(3478));
+        CHECK_EQ(gw.table[udp(3478)].internal, uint16_t(3478));
+        CHECK_EQ(gw.table[tcp(3478)].internal, uint16_t(3478));
+        const auto b = core.claim(RouterPortCore::muxRequest(false, kBlock, {}));
+        CHECK(b.ok);
+        CHECK_EQ(b.claim.slot, kBlock);
+        CHECK_EQ(b.claim.external, kMediaBasePort);
+        CHECK_EQ(b.claim.internal, kMediaBasePort);
+        // One allocator for the tunnel and the mux: the tunnel walks past the
+        // port the streams hold, and is never handed it.
+        const auto t = core.claim(RouterPortCore::tunnelRequest(false, {3478}));
+        CHECK(t.ok);
+        CHECK_EQ(t.claim.external, uint16_t(3479));
+        CHECK(t.skipped.isEmpty());
+        CHECK_EQ(core.held().size(), 3);
+
+        // The other way round: the tunnel got there first, the streams walk on.
+        FakeGateway gw2;
+        RouterPortCore core2(gw2, kAlwaysFree);
+        CHECK_EQ(core2.claim(RouterPortCore::tunnelRequest(false, {})).claim.external,
+                 uint16_t(3478));
+        CHECK_EQ(core2.claim(RouterPortCore::muxRequest(false, kStandard, {})).claim.external,
+                 uint16_t(3479));
+
+        // A neighbour on the front of both walks: never its entries, and the
+        // block port moves up the block, not out to the media pool — the mux
+        // has no use for a hole whose number its socket does not bind.
+        FakeGateway busy;
+        busy.foreign(3478, QStringLiteral("192.168.1.34"));
+        busy.foreign(3479, QStringLiteral("192.168.1.34"));
+        busy.foreign(kMediaBasePort, QStringLiteral("192.168.1.34"));
+        RouterPortCore core3(busy, kAlwaysFree);
+        const auto s = core3.claim(RouterPortCore::muxRequest(false, kStandard, {}));
+        CHECK(s.ok);
+        CHECK_EQ(s.claim.external, uint16_t(3480));
+        CHECK_EQ(s.skipped.size(), 2);
+        CHECK(s.skipped.first().reason == Reason::Foreign);
+        const auto k = core3.claim(RouterPortCore::muxRequest(false, kBlock, {}));
+        CHECK(k.ok);
+        CHECK_EQ(k.claim.external, uint16_t(kMediaBasePort + 1));
+        CHECK_EQ(k.claim.internal, uint16_t(kMediaBasePort + 1));
+        CHECK_EQ(busy.table[udp(3478)].client, QString("192.168.1.34"));
+        CHECK_EQ(busy.table[udp(kMediaBasePort)].client, QString("192.168.1.34"));
+
+        // All eight conferencing ports taken: none for the streams, and no
+        // pool behind the list. The block port is still theirs.
+        FakeGateway full;
+        for (const uint16_t p : kTunnelPreferred)
+            full.foreign(p, QStringLiteral("192.168.1.34"));
+        RouterPortCore core4(full, kAlwaysFree);
+        const auto none = core4.claim(RouterPortCore::muxRequest(false, kStandard, {}));
+        CHECK(!none.ok);
+        CHECK_EQ(none.skipped.size(), 8);
+        CHECK(core4.held().isEmpty());
+        CHECK(core4.claim(RouterPortCore::muxRequest(false, kBlock, {})).ok);
+
+        // A remembered port comes first, as for the tunnel; one this host may
+        // not hold as that port of the mux is forgotten.
+        const auto req = RouterPortCore::muxRequest(false, kStandard, {5350, 46000, 48550});
+        CHECK_EQ(req.remembered, (QList<uint16_t>{5350}));
+        CHECK_EQ(req.preferred.size(), qsizetype(std::size(kTunnelPreferred)));
+        CHECK_EQ(RouterPortCore::muxRequest(false, kBlock, {3478, uint16_t(kMediaBasePort + 2)})
+                     .remembered,
+                 (QList<uint16_t>{uint16_t(kMediaBasePort + 2)}));
+        FakeGateway again;
+        RouterPortCore core5(again, kAlwaysFree);
+        CHECK_EQ(core5.claim(RouterPortCore::muxRequest(false, kStandard, {5350})).claim.external,
+                 uint16_t(5350));
+    }
+
+    // ── A shared port is listened on in TCP too: its TCP hole comes alongside ─
+    {
+        using namespace mw::routerports;
+        const auto udp = [](uint16_t p) { return qMakePair(p, QStringLiteral("UDP")); };
+        const auto tcp = [](uint16_t p) { return qMakePair(p, QStringLiteral("TCP")); };
+        const int kStandard = RouterPortCore::kMuxStandard;
+        const int kBlock = RouterPortCore::kMuxBlock;
+
+        CHECK(RouterPortCore::muxRequest(false, kStandard, {}).tcp);
+        CHECK(RouterPortCore::muxRequest(false, kBlock, {}).tcp);
+        CHECK(RouterPortCore::muxRequest(true, kBlock, {}).tcp);
+        CHECK(RouterPortCore::tunnelRequest(false, {}).tcp);
+
+        FakeGateway gw;
+        RouterPortCore core(gw, kAlwaysFree);
+        const auto a = core.claim(RouterPortCore::muxRequest(false, kStandard, {}));
+        const auto b = core.claim(RouterPortCore::muxRequest(false, kBlock, {}));
+        CHECK(a.ok && b.ok);
+        CHECK(a.claim.tcp);
+        CHECK(b.claim.tcp);
+        CHECK_EQ(gw.adds, 4);
+        CHECK_EQ(gw.table[udp(3478)].internal, uint16_t(3478));
+        CHECK_EQ(gw.table[tcp(3478)].internal, uint16_t(3478));
+        CHECK_EQ(gw.table[tcp(kMediaBasePort)].internal, kMediaBasePort);
+
+        // A renewal writes both, the half-hourly one and the one made for a
+        // single port.
+        gw.elapse(1800);
+        CHECK(core.renew().isEmpty());
+        CHECK_EQ(gw.adds, 8);
+        CHECK(core.renew(3478).isEmpty());
+        CHECK_EQ(gw.adds, 10);
+        // And the release takes both off.
+        core.releaseAll();
+        CHECK(!gw.table.contains(udp(3478)) && !gw.table.contains(tcp(3478)));
+        CHECK(!gw.table.contains(udp(kMediaBasePort)) && !gw.table.contains(tcp(kMediaBasePort)));
+
+        // The same on a router that ignores a renewal and gets the entries
+        // afresh, from an entry this installation left behind (its tag says so).
+        FakeGateway deco;
+        deco.ignoresRenewal = true;
+        deco.table.insert(udp(3478), {deco.lan, 3478, 200, kOurStreams});
+        TagRecord decoRecord;
+        RouterPortCore core2(deco, kAlwaysFree);
+        core2.setRecord(&decoRecord);
+        const auto c = core2.claim(RouterPortCore::muxRequest(false, kStandard, {}));
+        CHECK(c.ok);
+        CHECK(c.claim.tcp);
+        CHECK_EQ(deco.table[udp(3478)].lease, kLeaseSec);
+        CHECK(deco.table.contains(tcp(3478)));
+        deco.elapse(1800);
+        CHECK(core2.renew().isEmpty());
+        CHECK_EQ(deco.table[udp(3478)].lease, kLeaseSec);
+        CHECK(deco.table.contains(tcp(3478)));
+
+        // A neighbour's TCP forward on the same number is the neighbour's: not
+        // written over at the claim, not at the renewal, not removed at the
+        // release. The UDP hole is held all the same, without its TCP side.
+        FakeGateway theirs;
+        theirs.foreignTcp(3478, QStringLiteral("192.168.1.34"));
+        RouterPortCore core3(theirs, kAlwaysFree);
+        const auto d = core3.claim(RouterPortCore::muxRequest(false, kStandard, {}));
+        CHECK(d.ok);
+        CHECK_EQ(d.claim.external, uint16_t(3478));
+        CHECK(!d.claim.tcp);
+        core3.renew();
+        core3.releaseAll();
+        CHECK(core3.held().isEmpty());
+        CHECK(!theirs.table.contains(udp(3478)));
+        CHECK_EQ(theirs.table[tcp(3478)].client, QString("192.168.1.34"));
+
+        // A request that says nothing listens in TCP: the TCP forward on the
+        // number is somebody else's business whoever's it is, the neighbour's
+        // or another program's on this machine. Not written, not renewed, not
+        // removed.
+        const auto quiet = []() {
+            auto request = RouterPortCore::muxRequest(false, RouterPortCore::kMuxStandard, {});
+            request.tcp = false;
+            return request;
+        };
+        FakeGateway mixed;
+        mixed.foreignTcp(3478, QStringLiteral("192.168.1.34"));
+        mixed.foreignTcp(3479, mixed.lan);
+        RouterPortCore core4(mixed, kAlwaysFree);
+        const auto e = core4.claim(quiet());
+        CHECK(e.ok && !e.claim.tcp);
+        CHECK_EQ(e.claim.external, uint16_t(3478));
+        const auto f = core4.claim(quiet());
+        CHECK(f.ok && !f.claim.tcp);
+        CHECK_EQ(f.claim.external, uint16_t(3479));
+        core4.renew();
+        core4.releaseAll();
+        CHECK(core4.held().isEmpty());
+        CHECK(!mixed.table.contains(udp(3478)));
+        CHECK(!mixed.table.contains(udp(3479)));
+        CHECK_EQ(mixed.table[tcp(3478)].client, QString("192.168.1.34"));
+        CHECK(mixed.table.contains(tcp(3479)));
+        CHECK_EQ(mixed.table[tcp(3479)].lease, uint32_t(0));
+    }
+
+    // ── The mux binds for real, late, and hands back what the router denies ─
+    {
+        using namespace mw::routerports;
+        using Hold = RouterPortCore::Hold;
+        const int kStandard = RouterPortCore::kMuxStandard;
+        QList<uint16_t> bound;
+        QList<uint16_t> handedBack;
+        QSet<uint16_t> taken;   // by another program on this machine
+        QSet<uint16_t> already; // bound by the mux before the claim
+        const auto request = [&]() {
+            auto r = RouterPortCore::muxRequest(false, kStandard, {});
+            r.hold = [&](uint16_t p) {
+                if (taken.contains(p)) return Hold::Failed;
+                if (already.contains(p)) return Hold::AlreadyHeld;
+                bound.append(p);
+                return Hold::NewlyBound;
+            };
+            r.drop = [&](uint16_t p) { handedBack.append(p); };
+            return r;
+        };
+        // The probe is the tunnel's: the mux never asks it once it has a hold.
+        const auto kNever = [](uint16_t) { return false; };
+
+        // A neighbour's port costs no socket; a port another program holds is
+        // passed over; the first that can be bound is kept.
+        FakeGateway gw;
+        gw.foreign(3478, QStringLiteral("192.168.1.34"));
+        taken.insert(3479);
+        RouterPortCore core(gw, kNever);
+        const auto r = core.claim(request());
+        CHECK(r.ok);
+        CHECK_EQ(r.claim.external, uint16_t(3480));
+        CHECK_EQ(bound, (QList<uint16_t>{3480}));
+        CHECK(handedBack.isEmpty());
+        CHECK_EQ(r.skipped.size(), 2);
+        CHECK(r.skipped.at(0).reason == Reason::Foreign);
+        CHECK(r.skipped.at(1).reason == Reason::LocalBusy);
+
+        // The router refuses the port once it is bound: handed back, next one.
+        bound.clear();
+        taken.clear();
+        FakeGateway picky;
+        picky.refuse.insert(3478);
+        RouterPortCore core2(picky, kNever);
+        const auto r2 = core2.claim(request());
+        CHECK(r2.ok);
+        CHECK_EQ(r2.claim.external, uint16_t(3479));
+        CHECK_EQ(bound, (QList<uint16_t>{3478, 3479}));
+        CHECK_EQ(handedBack, (QList<uint16_t>{3478}));
+
+        // "Added", yet the table still aims at the neighbour: handed back too.
+        bound.clear();
+        handedBack.clear();
+        struct LateLiar : FakeGateway
+        {
+            int looks = 0;
+            Lookup entry(uint16_t ext, const QString& proto, Entry& out) override
+            {
+                if (ext == 3478 && looks++ == 0) return Lookup::None;
+                return FakeGateway::entry(ext, proto, out);
+            }
+        } liar;
+        liar.keepsForeignEntries = true;
+        liar.foreign(3478, QStringLiteral("192.168.1.34"));
+        RouterPortCore core3(liar, kNever);
+        const auto r3 = core3.claim(request());
+        CHECK(r3.ok);
+        CHECK_EQ(r3.claim.external, uint16_t(3479));
+        CHECK_EQ(handedBack, (QList<uint16_t>{3478}));
+        CHECK(!core3.holds(3478));
+
+        // An entry this host left behind is made afresh — and the router will
+        // not have it the second time: handed back as well, and the walk goes on.
+        bound.clear();
+        handedBack.clear();
+        struct Fickle : FakeGateway
+        {
+            bool remove(uint16_t ext, const QString& proto) override
+            {
+                refuse.insert(ext);
+                return FakeGateway::remove(ext, proto);
+            }
+        } fickle;
+        fickle.ignoresRenewal = true;
+        const auto left = qMakePair(uint16_t(3478), QStringLiteral("UDP"));
+        fickle.table.insert(left, {fickle.lan, 3478, 200, kOurStreams});
+        TagRecord fickleRecord;
+        RouterPortCore core6(fickle, kNever);
+        core6.setRecord(&fickleRecord);
+        const auto r6 = core6.claim(request());
+        CHECK(r6.ok);
+        CHECK_EQ(r6.claim.external, uint16_t(3479));
+        CHECK_EQ(bound, (QList<uint16_t>{3478, 3479}));
+        CHECK_EQ(handedBack, (QList<uint16_t>{3478}));
+        CHECK_EQ(r6.skipped.size(), 1);
+        CHECK(r6.skipped.first().reason == Reason::Refused);
+        CHECK(!fickle.table.contains(left));
+
+        // A port the mux held before the claim — the hole was lost, the socket
+        // kept — is claimed again without a new bind...
+        bound.clear();
+        handedBack.clear();
+        already.insert(3478);
+        FakeGateway back;
+        RouterPortCore core7(back, kNever);
+        const auto r7 = core7.claim(request());
+        CHECK(r7.ok);
+        CHECK_EQ(r7.claim.external, uint16_t(3478));
+        CHECK(bound.isEmpty());
+        CHECK(handedBack.isEmpty());
+        // ...and is never handed back, whatever the router answers: that
+        // socket may be serving streams. Refused, kept elsewhere, refused
+        // afresh — the walk goes on, the socket stays.
+        FakeGateway no;
+        no.refuse.insert(3478);
+        RouterPortCore core8(no, kNever);
+        const auto r8 = core8.claim(request());
+        CHECK(r8.ok);
+        CHECK_EQ(r8.claim.external, uint16_t(3479));
+        CHECK(r8.skipped.first().reason == Reason::Refused);
+        CHECK_EQ(bound, (QList<uint16_t>{3479}));
+        CHECK(handedBack.isEmpty());
+
+        bound.clear();
+        LateLiar liar2;
+        liar2.keepsForeignEntries = true;
+        liar2.foreign(3478, QStringLiteral("192.168.1.34"));
+        RouterPortCore core9(liar2, kNever);
+        const auto r9 = core9.claim(request());
+        CHECK(r9.ok);
+        CHECK_EQ(r9.claim.external, uint16_t(3479));
+        CHECK(r9.skipped.first().reason == Reason::KeptElsewhere);
+        CHECK(handedBack.isEmpty());
+
+        bound.clear();
+        Fickle fickle2;
+        fickle2.ignoresRenewal = true;
+        fickle2.table.insert(left, {fickle2.lan, 3478, 200, kOurStreams});
+        TagRecord fickle2Record;
+        RouterPortCore core10(fickle2, kNever);
+        core10.setRecord(&fickle2Record);
+        const auto r10 = core10.claim(request());
+        CHECK(r10.ok);
+        CHECK_EQ(r10.claim.external, uint16_t(3479));
+        CHECK_EQ(bound, (QList<uint16_t>{3479}));
+        CHECK(handedBack.isEmpty());
+        already.clear();
+
+        // Nothing can be bound at all: no hole, and not one write to the router.
+        bound.clear();
+        handedBack.clear();
+        for (const uint16_t p : kTunnelPreferred)
+            taken.insert(p);
+        FakeGateway idle;
+        RouterPortCore core4(idle, kNever);
+        const auto r4 = core4.claim(request());
+        CHECK(!r4.ok);
+        CHECK_EQ(r4.skipped.size(), 8);
+        CHECK_EQ(idle.adds, 0);
+        CHECK(bound.isEmpty());
+        CHECK(handedBack.isEmpty());
+
+        // Without a hold the probe answers, as it does for the tunnel.
+        FakeGateway plain;
+        RouterPortCore core5(plain, [](uint16_t p) { return p != 3478; });
+        const auto r5 = core5.claim(RouterPortCore::muxRequest(false, kStandard, {}));
+        CHECK(r5.ok);
+        CHECK_EQ(r5.claim.external, uint16_t(3479));
+        CHECK(r5.skipped.first().reason == Reason::LocalBusy);
+    }
+
+    // ── A shared port the router now aims elsewhere is reported, like any ──
+    {
+        FakeGateway gw;
+        RouterPortCore core(gw, kAlwaysFree);
+        const auto a =
+            core.claim(RouterPortCore::muxRequest(false, RouterPortCore::kMuxStandard, {}));
+        const auto b = core.claim(RouterPortCore::muxRequest(false, RouterPortCore::kMuxBlock, {}));
+        CHECK(a.ok && b.ok);
+
+        gw.keepsForeignEntries = true;
+        gw.foreign(a.claim.external, QStringLiteral("192.168.1.34"));
+        gw.elapse(1800);
+        const auto lost = core.renew();
+        CHECK_EQ(lost.size(), 1);
+        CHECK(lost.first().claim.purpose == Purpose::Mux);
+        CHECK_EQ(lost.first().claim.slot, RouterPortCore::kMuxStandard);
+        CHECK_EQ(lost.first().owner, QString("192.168.1.34"));
+        CHECK(!core.holds(a.claim.external));
+        CHECK(core.holds(b.claim.external));
+        // The next claim for that port of the mux walks past the neighbour.
+        const auto next =
+            core.claim(RouterPortCore::muxRequest(false, RouterPortCore::kMuxStandard, {3478}));
+        CHECK(next.ok);
+        CHECK_EQ(next.claim.external, uint16_t(3479));
+    }
+
+    // ── A --dev shares one port, from the top of its own block, and never a
+    //    conferencing port; the installed host's walk and its own never meet ─
+    {
+        using namespace mw::routerports;
+        const int kStandard = RouterPortCore::kMuxStandard;
+        const int kBlock = RouterPortCore::kMuxBlock;
+        const uint16_t top = static_cast<uint16_t>(kDevMediaBasePort + kMediaPortCount - 1);
+        const uint16_t installedTop = static_cast<uint16_t>(kMediaBasePort + kMediaPortCount - 1);
+
+        for (const uint16_t p : kTunnelPreferred) {
+            CHECK(RouterPortCore::muxPortAllowed(false, kStandard, p));
+            CHECK(!RouterPortCore::muxPortAllowed(true, kStandard, p));
+            CHECK(!RouterPortCore::muxPortAllowed(false, kBlock, p));
+        }
+        CHECK(!RouterPortCore::muxPortAllowed(false, kStandard, kTunnelPoolBegin));
+        CHECK(!RouterPortCore::muxPortAllowed(false, kStandard, kMediaBasePort));
+        CHECK(!RouterPortCore::muxPortAllowed(false, 2, kMediaBasePort));
+        // Every port of the two blocks belongs to one walk at most, never to both.
+        int installedPorts = 0, devPorts = 0;
+        for (int p = kMediaBasePort; p <= top; ++p) {
+            const bool installed = RouterPortCore::muxPortAllowed(false, kBlock, uint16_t(p));
+            const bool dev = RouterPortCore::muxPortAllowed(true, kBlock, uint16_t(p));
+            CHECK(!(installed && dev));
+            installedPorts += installed;
+            devPorts += dev;
+        }
+        CHECK_EQ(installedPorts, kMuxBlockSpan);
+        CHECK_EQ(devPorts, kMuxBlockSpan);
+        CHECK(2 * kMuxBlockSpan <= kMediaPortCount);
+        CHECK(RouterPortCore::muxPortAllowed(false, kBlock, kMediaBasePort));
+        CHECK(RouterPortCore::muxPortAllowed(true, kBlock, top));
+        CHECK(!RouterPortCore::muxPortAllowed(true, kBlock, kMediaBasePort));
+        CHECK(!RouterPortCore::muxPortAllowed(true, kBlock, kDevMediaBasePort));
+        CHECK(!RouterPortCore::muxPortAllowed(false, kBlock, top));
+        CHECK(!RouterPortCore::muxPortAllowed(false, kBlock, uint16_t(kMediaBasePort - 1)));
+        CHECK(!RouterPortCore::muxPortAllowed(true, kBlock, uint16_t(top + 1)));
+        // Where a DEV drew its shared port from while it bound the installed
+        // host's block: neither walk's any more
+        CHECK(!RouterPortCore::muxPortAllowed(true, kBlock, installedTop));
+        CHECK(!RouterPortCore::muxPortAllowed(false, kBlock, installedTop));
+        CHECK(inEarlierDevMuxStretch(installedTop));
+        CHECK(inEarlierDevMuxStretch(uint16_t(installedTop - kMuxBlockSpan + 1)));
+        CHECK(!inEarlierDevMuxStretch(uint16_t(installedTop - kMuxBlockSpan)));
+        CHECK(!inEarlierDevMuxStretch(top));
+
+        // No conferencing port for a --dev: no candidate, and the router is
+        // not asked a thing — whatever the --dev remembers.
+        FakeGateway gw;
+        RouterPortCore dev(gw, kAlwaysFree);
+        const auto none = dev.claim(RouterPortCore::muxRequest(true, kStandard, {3478}));
+        CHECK(!none.ok);
+        CHECK(none.skipped.isEmpty());
+        CHECK_EQ(gw.adds, 0);
+        CHECK(gw.table.isEmpty());
+
+        // Its one port: the top of its block, then down. What it remembers
+        // of the installed host's block is not asked for again.
+        const auto req =
+            RouterPortCore::muxRequest(true, kBlock, {kMediaBasePort, 3478, installedTop});
+        CHECK(req.remembered.isEmpty());
+        CHECK_EQ(req.preferred.size(), qsizetype(kMuxBlockSpan));
+        CHECK_EQ(req.preferred.first(), top);
+        CHECK_EQ(req.preferred.last(), uint16_t(top - kMuxBlockSpan + 1));
+        const auto first = dev.claim(RouterPortCore::muxRequest(true, kBlock, {}));
+        CHECK(first.ok);
+        CHECK_EQ(first.claim.external, top);
+        CHECK_EQ(first.claim.internal, top);
+        FakeGateway gw2;
+        RouterPortCore dev2(gw2, [top](uint16_t p) { return p != top; });
+        CHECK_EQ(dev2.claim(RouterPortCore::muxRequest(true, kBlock, {})).claim.external,
+                 uint16_t(top - 1));
+
+        // Both on one machine, one LAN address, one router: each in its own
+        // stretch, whichever started first.
+        FakeGateway shared;
+        RouterPortCore scratch(shared, kAlwaysFree);
+        CHECK_EQ(scratch.claim(RouterPortCore::muxRequest(true, kBlock, {})).claim.external, top);
+        RouterPortCore installed(shared, kAlwaysFree);
+        CHECK_EQ(installed.claim(RouterPortCore::muxRequest(false, kBlock, {})).claim.external,
+                 kMediaBasePort);
+        CHECK_EQ(installed.claim(RouterPortCore::muxRequest(false, kStandard, {})).claim.external,
+                 uint16_t(3478));
+    }
+
+    // ── A stream slot's own port, beside the mux ──────────────────────────
+    {
+        using namespace mw::routerports;
+        const int kBlock = RouterPortCore::kMuxBlock;
+        // Without the mux, and for a DEV identity with it: the slot's number
+        // in its identity's block.
+        for (int slot = 0; slot < kMediaPortCount; ++slot) {
+            CHECK_EQ(slotMediaPort(slot, false, false), uint16_t(kMediaBasePort + slot));
+            CHECK_EQ(slotMediaPort(slot, false, true), uint16_t(kDevMediaBasePort + slot));
+            CHECK_EQ(slotMediaPort(slot, true, true), uint16_t(kDevMediaBasePort + slot));
+        }
+        // With it, the installed host's slots start where the mux's stretch ends.
+        CHECK_EQ(slotMediaPort(0, true, false), uint16_t(kMediaBasePort + kMuxBlockSpan));
+        for (const bool dev : {false, true}) {
+            QSet<uint16_t> seen;
+            for (int slot = 0; slot < kMediaPortCount; ++slot) {
+                const uint16_t port = slotMediaPort(slot, true, dev);
+                // A port of its identity's block, never of the other's, each
+                // slot its own.
+                CHECK(inMediaBlock(dev, port) && !inMediaBlock(!dev, port));
+                CHECK(!seen.contains(port));
+                seen.insert(port);
+                // The first slots, the ones a host runs, never sit in the
+                // mux's stretch: whichever number the mux holds there, their
+                // hole cannot lead to it.
+                if (slot < kMediaPortCount - kMuxBlockSpan) CHECK(!inMuxBlockStretch(dev, port));
+                CHECK_EQ(inMuxBlockStretch(dev, port),
+                         RouterPortCore::muxPortAllowed(dev, kBlock, port));
+            }
+        }
+    }
+
+    // ── A slot's hole keeps out of the mux's numbers ──────────────────────
+    {
+        using namespace mw::routerports;
+        const int kBlock = RouterPortCore::kMuxBlock;
+        // Without the mux: what the slot had, its own number, the pool.
+        const uint16_t third = uint16_t(kMediaBasePort + 3);
+        const auto plain = RouterPortCore::mediaRequest(false, false, 3, third, 46120, false);
+        CHECK(plain.purpose == Purpose::Media);
+        CHECK_EQ(plain.slot, 3);
+        CHECK_EQ(plain.internalPort, third);
+        CHECK(plain.remembered == QList<uint16_t>{46120});
+        CHECK(plain.preferred == QList<uint16_t>{third});
+        CHECK_EQ(plain.poolBegin, kMediaPoolBegin);
+        CHECK_EQ(plain.poolEnd, kMediaPoolEnd);
+        CHECK(plain.tcp);
+        CHECK(plain.hasCandidate());
+        CHECK(RouterPortCore::mediaRequest(false, false, 3, third, 0, false).remembered.isEmpty());
+        // A remembered number that is neither of the block nor of the pool is
+        // no number a slot's hole may have: it is not asked for again.
+        CHECK(
+            RouterPortCore::mediaRequest(false, false, 3, third, 3478, false).remembered.isEmpty());
+        CHECK(RouterPortCore::mediaRequest(false, false, 3, third, 48010, false)
+                  .remembered.isEmpty());
+        CHECK(RouterPortCore::mediaPortAllowed(false, kMediaBasePort));
+        CHECK(RouterPortCore::mediaPortAllowed(false, kMediaPoolBegin));
+        CHECK(RouterPortCore::mediaPortAllowed(false, kMediaPoolEnd));
+        CHECK(!RouterPortCore::mediaPortAllowed(false, uint16_t(kMediaPoolEnd + 1)));
+        CHECK(!RouterPortCore::mediaPortAllowed(false, uint16_t(kMediaBasePort + kMediaPortCount)));
+        CHECK(!RouterPortCore::mediaPortAllowed(false, 0));
+        // A DEV identity's: its own block and pool, and neither of the
+        // installed host's
+        CHECK(RouterPortCore::mediaPortAllowed(true, kDevMediaBasePort));
+        CHECK(RouterPortCore::mediaPortAllowed(true, kDevMediaPoolBegin));
+        CHECK(RouterPortCore::mediaPortAllowed(true, kDevMediaPoolEnd));
+        CHECK(!RouterPortCore::mediaPortAllowed(true, kMediaBasePort));
+        CHECK(!RouterPortCore::mediaPortAllowed(true, kMediaPoolBegin));
+        CHECK(!RouterPortCore::mediaPortAllowed(true, uint16_t(kDevMediaPoolEnd + 1)));
+        CHECK(!RouterPortCore::mediaPortAllowed(false, kDevMediaBasePort));
+        CHECK(!RouterPortCore::mediaPortAllowed(false, kDevMediaPoolBegin));
+        // The same request the tests above make by hand.
+        const auto byHand = mediaRequest(3, 46120);
+        CHECK(byHand.remembered == plain.remembered && byHand.preferred == plain.preferred);
+        CHECK(byHand.poolBegin == plain.poolBegin && byHand.poolEnd == plain.poolEnd);
+
+        // With the mux, the installed host's first slot binds 48562. It had
+        // 48550 on the router before there was a mux: that number is the
+        // mux's now, and is not asked for again.
+        const uint16_t own = slotMediaPort(0, true, false);
+        const auto beside =
+            RouterPortCore::mediaRequest(true, false, 0, own, kMediaBasePort, false);
+        CHECK(beside.remembered.isEmpty());
+        CHECK(beside.preferred == QList<uint16_t>{own});
+        // Without the mux it would have been.
+        CHECK(RouterPortCore::mediaRequest(false, false, 0, kMediaBasePort, kMediaBasePort, false)
+                  .remembered == QList<uint16_t>{kMediaBasePort});
+        // A DEV identity's stretch is the top of its own block, and its pool
+        // its own: what it had of the installed host's numbers, before it had
+        // a block of its own, is never asked for again.
+        const uint16_t top = uint16_t(kDevMediaBasePort + kMediaPortCount - 1);
+        const auto devSlot =
+            RouterPortCore::mediaRequest(true, true, 0, kDevMediaBasePort, top, false);
+        CHECK(devSlot.remembered.isEmpty());
+        CHECK(devSlot.preferred == QList<uint16_t>{kDevMediaBasePort});
+        CHECK_EQ(devSlot.poolBegin, kDevMediaPoolBegin);
+        CHECK_EQ(devSlot.poolEnd, kDevMediaPoolEnd);
+        for (const uint16_t before : {kMediaPoolBegin, uint16_t(kMediaBasePort + 1)})
+            CHECK(RouterPortCore::mediaRequest(false, true, 1, uint16_t(kDevMediaBasePort + 1),
+                                               before, false)
+                      .remembered.isEmpty());
+        CHECK(RouterPortCore::mediaRequest(false, true, 1, uint16_t(kDevMediaBasePort + 1),
+                                           kDevMediaPoolBegin, false)
+                  .remembered == QList<uint16_t>{kDevMediaPoolBegin});
+        // A release and a DEV on one machine, one address, one router: each
+        // slot 0 in its own block, never on one number.
+        {
+            FakeGateway gw;
+            RouterPortCore installed(gw, kAlwaysFree);
+            RouterPortCore dev(gw, kAlwaysFree);
+            const auto a = installed.claim(
+                RouterPortCore::mediaRequest(false, false, 0, kMediaBasePort, 46100, false));
+            CHECK(a.ok && a.claim.external == 46100 && a.claim.internal == kMediaBasePort);
+            const auto d = dev.claim(
+                RouterPortCore::mediaRequest(false, true, 0, kDevMediaBasePort, 46100, false));
+            CHECK(d.ok && d.claim.external == kDevMediaBasePort &&
+                  d.claim.internal == kDevMediaBasePort);
+            CHECK_EQ(gw.table[qMakePair(uint16_t(46100), QStringLiteral("UDP"))].internal,
+                     kMediaBasePort);
+            // Its own number taken by a neighbour: its own pool, not the other's
+            FakeGateway busy;
+            busy.foreign(kDevMediaBasePort, QStringLiteral("192.168.1.34"));
+            RouterPortCore dev2(busy, kAlwaysFree);
+            CHECK_EQ(dev2.claim(RouterPortCore::mediaRequest(false, true, 0, kDevMediaBasePort, 0,
+                                                             false))
+                         .claim.external,
+                     kDevMediaPoolBegin);
+        }
+
+        // Whoever asks first, the mux finds its number free of this host's
+        // own slots.
+        {
+            FakeGateway gw;
+            RouterPortCore core(gw, kAlwaysFree);
+            const auto slot0 = core.claim(beside);
+            CHECK(slot0.ok);
+            CHECK_EQ(slot0.claim.external, own);
+            CHECK_EQ(slot0.claim.internal, own);
+            const auto block = core.claim(RouterPortCore::muxRequest(false, kBlock, {}));
+            CHECK(block.ok);
+            CHECK_EQ(block.claim.external, kMediaBasePort);
+        }
+
+        // A thirteenth slot comes round to the mux's stretch. Its router-side
+        // number is from the pool, never from the stretch…
+        const uint16_t late = slotMediaPort(kMediaPortCount - kMuxBlockSpan, true, false);
+        CHECK(inMuxBlockStretch(false, late));
+        const auto pooled = RouterPortCore::mediaRequest(true, false, 12, late, late, false);
+        CHECK(pooled.remembered.isEmpty() && pooled.preferred.isEmpty());
+        CHECK(pooled.hasCandidate());
+        {
+            FakeGateway gw;
+            RouterPortCore core(gw, kAlwaysFree);
+            const auto hole = core.claim(pooled);
+            CHECK(hole.ok);
+            CHECK_EQ(hole.claim.external, kMediaPoolBegin);
+            CHECK_EQ(hole.claim.internal, late);
+        }
+        // …and when the mux itself is bound to that port, it gets no hole at
+        // all: the router is not asked a thing.
+        const auto shared = RouterPortCore::mediaRequest(true, false, 12, late, 46120, true);
+        CHECK(!shared.hasCandidate());
+        CHECK(shared.remembered.isEmpty() && shared.preferred.isEmpty());
+        {
+            FakeGateway gw;
+            RouterPortCore core(gw, kAlwaysFree);
+            const auto none = core.claim(shared);
+            CHECK(!none.ok);
+            CHECK(none.skipped.isEmpty());
+            CHECK_EQ(gw.adds, 0);
+            CHECK(gw.table.isEmpty());
+        }
+        // A request that names a port has a candidate; an empty one has none.
+        RouterPortCore::Request empty;
+        CHECK(!empty.hasCandidate());
+        empty.poolBegin = 5;
+        empty.poolEnd = 4;
+        CHECK(!empty.hasCandidate());
+        empty.poolEnd = 5;
+        CHECK(empty.hasCandidate());
+        CHECK(RouterPortCore::muxRequest(false, RouterPortCore::kMuxStandard, {}).hasCandidate());
+        CHECK(
+            !RouterPortCore::muxRequest(true, RouterPortCore::kMuxStandard, {3478}).hasCandidate());
+    }
+
+    // ── The owner's list (router_ports_allowed): three holes, three of its ports
+    {
+        using namespace mw::routerports;
+        using Hold = RouterPortCore::Hold;
+        const int kStandard = RouterPortCore::kMuxStandard;
+        const int kBlock = RouterPortCore::kMuxBlock;
+        // 20 ports, the one source of both shared ports and of the tunnel,
+        // in this order. As the server runs: the block port is bound at once
+        // on the list's first; the conferencing claim comes first and passes
+        // over it (IceMuxPorts' hold says Failed for a port the other role
+        // serves); the block's claim lands on the port it has; the tunnel's
+        // after them
+        setAllowedPorts(
+            parseAllowedPorts(QJsonValue(QJsonArray{QStringLiteral("11756-11775")}), {}));
+        const AllowedPorts list = allowedPorts();
+        CHECK(list.valid() && list.ports().size() == 20);
+        const uint16_t first = list.ports().value(0);
+        FakeGateway gw;
+        RouterPortCore core(gw, kAlwaysFree);
+        auto standard = RouterPortCore::muxRequest(false, kStandard, {});
+        standard.hold = [first](uint16_t p) {
+            return p == first ? Hold::Failed : Hold::NewlyBound;
+        };
+        standard.drop = [](uint16_t) {};
+        auto block = RouterPortCore::muxRequest(false, kBlock, {first});
+        block.hold = [first](uint16_t p) {
+            return p == first ? Hold::AlreadyHeld : Hold::NewlyBound;
+        };
+        block.drop = [](uint16_t) {};
+        const auto s = core.claim(standard);
+        const auto b = core.claim(block);
+        const auto t = core.claim(RouterPortCore::tunnelRequest(false, {}));
+        CHECK(s.ok && b.ok && t.ok);
+        const QList<uint16_t> got = {s.claim.external, b.claim.external, t.claim.external};
+        CHECK_EQ(b.claim.external, first);
+        CHECK_EQ(s.claim.external, list.ports().value(1));
+        CHECK_EQ(t.claim.external, list.ports().value(2));
+        // Three distinct ports, each one of the list's, TCP 443 never asked
+        CHECK(QSet<uint16_t>(got.begin(), got.end()).size() == 3);
+        for (const uint16_t p : got)
+            CHECK(list.contains(p) && p != 443);
+        CHECK(!gw.table.contains(qMakePair(uint16_t(443), QStringLiteral("TCP"))));
+        for (auto it = gw.table.constBegin(); it != gw.table.constEnd(); ++it)
+            CHECK(list.contains(it.key().first));
+        // Nothing taken off, nothing given back
+        CHECK_EQ(gw.removes, 0);
+        CHECK_EQ(core.held().size(), 3);
+        setAllowedPorts({});
     }
 }

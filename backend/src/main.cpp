@@ -17,7 +17,6 @@
 
 #include <QApplication>
 #include <QCommandLineParser>
-#include <QDesktopServices>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -41,16 +40,27 @@
 #include <QTextStream>
 #include <QTimer>
 #include <QUrl>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QHostInfo>
+#include <QSet>
 #include <QHostAddress>
 #include <QNetworkInterface>
 #include <QSysInfo>
 #include <QJsonArray>
 #include <QRandomGenerator>
+#include <QIcon>
+#include <QScopeGuard>
+#include <QStyle>
+#include <QSystemTrayIcon>
+
+#include <chrono>
+#include <cstdlib>
+#include <thread>
 
 // isatty(): the operator CLI prompts for consent only when a human can answer.
 #include <cstdio>
+#include <ctime>
 #ifdef Q_OS_WIN
 #define NOMINMAX
 #include <windows.h>
@@ -67,31 +77,60 @@
 #include <utility>
 #include "server/AppSettings.h"
 #include "common/DetachedProcess.h"
+#include "common/OpenInBrowser.h"
+#include "common/PrivilegedPlace.h"
 #include "server/ClientUniqueId.h"
+#include "server/ErrorReports.h"
+#include "server/Feedback.h"
+#include "server/GuestProfile.h"
 #include "server/LogArchive.h"
+#include "server/routes/ErrorRoutes.h"
+#include "server/routes/FeedbackRoutes.h"
 #include "server/routes/LogRoutes.h"
 #include "common/RunFlags.h"
 #include "server/CertManager.h"
 #include "server/Provisioning.h"
+#include "server/ServerRestart.h"
+#include "server/SharedPortsRestart.h"
 #include "server/HostKeyVault.h"
+#include "server/OwnerHandoff.h"
+#include "server/FirstRunLink.h"
 #include "server/HttpServer.h"
 #include "server/ControlChannel.h"
 #include "server/ControlTunnel.h"
 #include "server/LocalChannel.h"
+#include "server/LocalRequest.h"
+#include "server/OwnerLinkOpen.h"
+#include "server/OwnerLinkWait.h"
+#include "server/QuitServer.h"
+#include "common/QuitSignals.h"
+#include "server/QuitRefusal.h"
 #include "server/RestRouter.h"
 #include "server/AuthManager.h"
 #include "server/NetClassify.h"
 #include "server/RequestGuard.h"
+#include "server/BoothGate.h"
+#include "streaming/TakeoverNotice.h"
+#include "server/BoothPin.h"
+#include "server/OwnerProof.h"
 #include "server/ShareManager.h"
 #include "server/SessionPool.h"
 #include "server/SingleSessionHosts.h"
+#include "server/SlotPortPlan.h"
 #include "server/StreamActivity.h"
+#include "server/AppLinks.h"
+#include "server/routes/AppLinkRoutes.h"
 #include "server/routes/AuthRoutes.h"
+#include "server/routes/BoothRoutes.h"
 #include "server/routes/HostRoutes.h"
 #include "server/routes/HostAppRoutes.h"
 #include "server/routes/ShareRoutes.h"
+#include "server/routes/LaunchGate.h"
 #include "server/routes/SystemRoutes.h"
 #include "server/routes/PairRequestRoutes.h"
+#include "server/routes/LanHttpRoutes.h"
+#include "server/LanHttp.h"
+#include "server/LanHttpPairing.h"
 #include "common/Logger.h"
 #include "common/LinuxCapabilities.h"
 #include "common/PairingCrypto.h"
@@ -116,6 +155,7 @@
 #include "backend/streambackend/NativeHostBackend.h"
 #include "Limelight.h" // SCM_* codec-support masks
 #include "streaming/DataChannelRelay.h"
+#include "streaming/DisplayAwayAnswer.h"
 #include "streaming/MediaTrackRelay.h"
 #include "streaming/StreamRelay.h"
 #include "streaming/TransportPriorities.h"
@@ -124,18 +164,28 @@
 #include "streaming/SharedFeed.h"
 #include "streaming/StreamEnds.h"
 #include "streaming/StreamWorkerHost.h"
+#include "streaming/MuxRefuse.h"
+#include "streaming/MicUplink.h"
 #include "streaming/WorkerService.h"
 #include "streaming/worker/StreamWorkerMain.h"
+#include "server/ConnectionHistory.h"
 #include "server/HomeScreenShell.h"
 #include "server/HostAppImage.h"
 #include "server/HostAppLauncher.h"
 #include "server/LauncherDetect.h"
+#include "common/OwnerAccount.h"
 #include "network/AddressRace.h"
+#include "network/IceMux.h"
+#include "network/IceMuxPorts.h"
+#include "network/IceMuxRouter.h"
 #include "network/InternetAccessManager.h"
 #include "network/MdnsAdvertiser.h"
+#include "network/PortIdentity.h"
 #include "network/RendezvousClient.h"
+#include "network/AllowedPorts.h"
 #include "network/RouterPortAllocator.h"
 #include "network/RouterPortPools.h"
+#include "network/Tcp443Probe.h"
 #include "network/GeoIpService.h"
 #include "network/SelfUpdater.h"
 #include "network/SessionMetrics.h"
@@ -158,6 +208,11 @@
 // captures through would re-wrap a 600-line capture list for nothing.
 static QString g_LastOwnerHostUuid;
 static int g_LastOwnerAppId = 0;
+// The sign-in screen stream let through and not in its slot yet
+// (RemoteDesktopReturnPolicy::SignInReservation). File scope for the same
+// reason as above: the /start handler sets it, its startWorker clears it.
+static RemoteDesktopReturnPolicy::SignInReservation g_SignInReservation;
+static quint64 g_SignInReservationSeq = 0;
 
 // The latest launch asked of each stream slot. A launch now waits for the
 // router to hand its slot a hole before the worker is spawned, and a second
@@ -166,6 +221,38 @@ static int g_LastOwnerAppId = 0;
 // when its turn comes and stands down. File scope for the same reason as the
 // two above.
 static QHash<int, quint64> g_SlotLaunchGeneration;
+// Since when each slot's launch has been on its way, until its worker is in
+// the slot (VDEXCLALL): a stream still launching counts as one running when a
+// real display's stream asks for the other displays off. A launch that ends
+// without a worker leaves its entry, which stops counting after
+// kLaunchingCountsMs.
+static QHash<int, qint64> g_SlotLaunchingSinceMs;
+static constexpr qint64 kLaunchingCountsMs = 60 * 1000;
+// Set in main once the pool exists (VDEXCLALL): see there.
+static std::function<bool(int)> g_OtherStreamOn;
+static std::function<void(int)> g_RestoreKeptSoon;
+static std::function<bool(const QString&, bool*)> g_KeptStreamed;
+static std::function<void(const HttpRequest&, ResponseCallback)> g_StartHostAgain;
+// The grace before the displays a real display's stream turned off come
+// back, as the virtual display's (VirtualDisplayJob::kReleaseGraceMs).
+static constexpr int kKeptReleaseGraceMs = 4000;
+
+// The real display a native host stream of @p appId shows, by its display
+// key (DisplayInfo::key, the monitor device path on Windows), or empty: a
+// display's card, or an owner's app that opens on the primary display. Our
+// virtual display and a gamescope are not "real displays" here (VDEXCLALL).
+static QString screenKeyForApp(int appId)
+{
+    QString why;
+    if (NativeHostBackend::isDisplayCard(appId))
+        return NativeHostBackend::displayKeyForApp(appId, &why);
+    if (NativeHostBackend::isHostAppCard(appId) &&
+        NativeHostBackend::hostAppScreen() == NativeHostBackend::HostAppScreen::Primary) {
+        const int primary = NativeHostBackend::primaryDisplayAppId(&why);
+        if (primary > 0) return NativeHostBackend::displayKeyForApp(primary, &why);
+    }
+    return QString();
+}
 // The quit commands of the native host's apps opened on "MoonlightWeb Virtual
 // Display" since it came on: run when it goes off (setBeforeRelease), or the
 // program would land on a physical screen — Big Picture full screen on the
@@ -349,14 +436,13 @@ static void writeAdminShortcut(const QString& url)
     // above (used by the installer's post-install "open admin page" action).
     Q_UNUSED(url);
 #else
-    // macOS: the app is launched from the Dock/Applications; keep a plain .url
-    // pointer on the Desktop as a convenience. Remove the legacy "MoonlightWeb
-    // Admin.url" name used before 2026-07.
+    // macOS: the app is opened from its menu bar icon, the Dock or Applications,
+    // and that is what opens the admin page signed in. Earlier versions also
+    // kept a plain .url pointer on the Desktop: a file can carry no key, so it
+    // is no longer written, and both names it has had are removed.
+    Q_UNUSED(url);
     QFile::remove(desktop + "/MoonlightWeb Admin.url");
-    QFile f(desktop + "/" + mw::edition::displayName() + ".url");
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
-    f.write(("[InternetShortcut]\r\nURL=" + url + "\r\n").toUtf8());
-    f.close();
+    QFile::remove(desktop + "/" + mw::edition::displayName() + ".url");
 #endif
 }
 
@@ -457,22 +543,6 @@ static bool arecordRunning()
     return Provisioning::stepStatus(QStringLiteral("arecord")) == QLatin1String("running");
 }
 
-// Open a URL in the user's default browser. On Linux, QDesktopServices::openUrl
-// routes through the XDG desktop portal, which under Ubuntu's snap-packaged
-// Firefox (the distro default) can pop a blank window that never receives the
-// URL — the bar stays empty. Invoking xdg-open directly (the same path a working
-// .desktop launcher uses) delivers the URL reliably. Other platforms use Qt's
-// opener. Note: a self-signed localhost cert still shows a one-time browser
-// warning the user must accept — that is inherent to self-signed TLS.
-static void openInBrowser(const QString& url)
-{
-#if defined(Q_OS_LINUX)
-    if (mw::startDetached(QStringLiteral("xdg-open"), {url})) return;
-    // xdg-open missing (minimal desktop): fall through to Qt's opener.
-#endif
-    QDesktopServices::openUrl(QUrl(url));
-}
-
 // ── The running server, asked from another process ─────────────────────────
 // A headless install has no admin page within reach: the operator is on SSH,
 // and the browser that will use the server lives on another machine. `--status`
@@ -501,6 +571,14 @@ static QString localChannelEndpoint()
         QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
 }
 
+// Where a caller looks for the running server, in order: this account's
+// channel, then the machine's one of a service (Linux, macOS).
+static QStringList localChannelEndpoints()
+{
+    return mw::localchannel::callerEndpoints(localChannelEndpoint(), mw::edition::isDevBuild(),
+                                             mw::edition::devFlag());
+}
+
 // One request to the running server: a GET, or a POST when @p postBody is
 // given. @p target is a route, with its query if it has one.
 static LocalReply localRequest(const QString& target, const QByteArray& postBody = QByteArray(),
@@ -515,7 +593,7 @@ static LocalReply localRequest(const QString& target, const QByteArray& postBody
 
     LocalReply out;
     const mw::localchannel::Reply reply =
-        mw::localchannel::request(localChannelEndpoint(), request, timeoutMs, &out.error);
+        mw::localchannel::requestFirst(localChannelEndpoints(), request, timeoutMs, &out.error);
     out.httpStatus = reply.status;
     out.json = QJsonDocument::fromJson(reply.body).object();
     out.ok = reply.status >= 200 && reply.status < 300;
@@ -543,11 +621,24 @@ static quint16 findRunningHttpsPort()
 
 // Ask the running instance to surface the admin page: it redirects an existing
 // browser tab to /admin via the control channel, or opens a fresh tab when no
-// tab is connected. False when it could not be asked, so the caller can fall
-// back to opening the browser itself.
-static bool requestFocusAdmin()
+// tab is connected. Unreachable when it could not be asked, so the caller can
+// fall back to opening the browser itself; OpenHere when the instance has no
+// desktop to start a browser on (a service), so the caller opens the page
+// itself, as the account it runs as.
+enum class FocusAnswer
 {
-    return localRequest(QStringLiteral("/api/local/focus"), QByteArrayLiteral("{}"), 3000).ok;
+    Unreachable,
+    Done,
+    OpenHere,
+};
+
+static FocusAnswer requestFocusAdmin()
+{
+    const LocalReply reply =
+        localRequest(QStringLiteral("/api/local/focus"), QByteArrayLiteral("{}"), 3000);
+    if (!reply.ok) return FocusAnswer::Unreachable;
+    return reply.json.value(QStringLiteral("open_here")).toBool(false) ? FocusAnswer::OpenHere
+                                                                       : FocusAnswer::Done;
 }
 
 // Whether something answers this install's port on this machine, asked the way
@@ -1014,6 +1105,53 @@ static int runStreamLimitsCommand(quint16 persistedHttpsPort, const std::optiona
     return 0;
 }
 
+// `moonlightweb --allow-viewer-microphone on|off`: whether this host takes a
+// viewer's microphone at all (issue #69, AppSettings::viewerMicAllowed),
+// written by the running instance into its own settings.json, like the
+// ceilings above. Off also closes the microphones of the streams running.
+static int runViewerMicCommand(quint16 persistedHttpsPort, const QString& value)
+{
+    QTextStream out(stdout);
+    const QString v = value.trimmed().toLower();
+    bool allowed = false;
+    if (v == QLatin1String("on"))
+        allowed = true;
+    else if (v != QLatin1String("off")) {
+        out << "--allow-viewer-microphone takes on or off. Nothing was changed.\n";
+        out.flush();
+        return 1;
+    }
+    if (!serverRunning()) {
+        out << notRunningText(persistedHttpsPort);
+        out.flush();
+        return 1;
+    }
+    QJsonObject body;
+    body["viewer_mic_allowed"] = allowed;
+    const LocalReply reply =
+        localRequest("/api/settings/streaming", QJsonDocument(body).toJson(QJsonDocument::Compact));
+    if (!reply.ok) {
+        const QString apiError = reply.json.value("error").toString();
+        out << "Failed: "
+            << (!apiError.isEmpty()
+                    ? apiError
+                    : (reply.error.isEmpty() ? QStringLiteral("HTTP %1").arg(reply.httpStatus)
+                                             : reply.error))
+            << "\n";
+        out.flush();
+        return 1;
+    }
+    // Read back: what the instance holds now.
+    const QJsonObject now = localRequest("/api/settings/streaming", QByteArray(), 10000).json;
+    out << (now.value("viewer_mic_allowed").toBool(true)
+                ? "\n  Viewers' microphones are accepted: a viewer who turns theirs on is heard\n"
+                  "  by this PC's apps, when the stream is of this PC.\n\n"
+                : "\n  Viewers' microphones are refused: no stream takes one, whatever the\n"
+                  "  viewer's Settings say, and the streams already running lost theirs.\n\n");
+    out.flush();
+    return 0;
+}
+
 // `moonlightweb --enable-internet`: record the operator's consent and enable
 // the Internet link. A legacy instance re-publishes its sub-domain and renews
 // its certificate; a fresh one authorizes the per-session router mapping and
@@ -1180,52 +1318,138 @@ static void waitMs(int ms)
 // `moonlightweb --open-link` / `--print-link`: the link this machine's owner
 // opens its pages with, asked of the running instance — the admin page, or the
 // front door of a booth. It carries a key made for it at that moment, good once
-// and for ten minutes. Opened, it goes to the browser and nowhere else; printed,
-// it goes to the terminal that asked. It is never written to a log, and never
-// handed to another program than the browser.
-static int runOwnerLinkCommand(quint16 persistedHttpsPort, bool print)
+// and for ten minutes. Printed, it goes to the terminal that asked. Opened, the
+// browser is given this machine's handoff page instead (open=1), with a nonce
+// made for the account this command runs as, which that page trades for the
+// link (server/OwnerHandoff.h). Neither is ever written to a log.
+//
+// @p fallback: when the owner's link could not be opened, open this machine's
+// admin page without a key instead, once (server/OwnerLinkOpen.h). The
+// installer's last page has nobody to read why nothing opened.
+static int runOwnerLinkCommand(quint16 persistedHttpsPort, bool print, bool fallback)
 {
     QTextStream out(stdout);
-    if (!serverRunning()) {
-        out << notRunningText(persistedHttpsPort);
+    OwnerLinkOpen::Deps deps;
+    deps.running = [] { return serverRunning(); };
+    deps.booth = [] {
+        return localRequest(QStringLiteral("/api/auth/status"), QByteArray(), 5000)
+            .json.value("admin_locked")
+            .toBool(false);
+    };
+    deps.ask = [](const QString& target) {
+        const LocalReply reply = localRequest(target, QByteArray(), 5000);
+        OwnerLinkOpen::Reply r;
+        r.ok = reply.ok;
+        r.httpStatus = reply.httpStatus;
+        r.error = reply.error;
+        r.url = reply.json.value("url").toString();
+        r.pending = reply.json.value("pending").toBool(false);
+        return r;
+    };
+    deps.pause = [](int ms) { waitMs(ms); };
+    deps.open = [](const QString& url) { mw::openInBrowser(url); };
+    deps.say = [&out](const QString& text) {
+        out << text;
         out.flush();
+    };
+    deps.log = [](bool warning, const QString& line) {
+        if (warning)
+            Logger::warning(line);
+        else
+            Logger::info(line);
+    };
+    OwnerLinkOpen::Options options;
+    options.print = print;
+    options.fallback = fallback;
+    options.fallbackUrl = OwnerLinkOpen::keylessAdminUrl(persistedHttpsPort);
+    options.notRunningText = notRunningText(persistedHttpsPort);
+    return OwnerLinkOpen::run(deps, options);
+}
+
+// `moonlightweb --wait-link`: returns once the running server knows which link
+// --open-link would open, or once waiting longer would not help
+// (server/OwnerLinkWait.h). For the installer's last page, which restarts the
+// server seconds before it offers that link. It asks for no link and prints
+// none: 0 when the link is settled, 1 when the wait ended without that.
+static int runWaitLinkCommand()
+{
+    using namespace OwnerLinkWait;
+    QElapsedTimer clock;
+    clock.start();
+    bool everAnswered = false;
+    for (;;) {
+        const LocalReply reply =
+            localRequest(QStringLiteral("/api/server/remote-link?probe=1"), QByteArray(), 5000);
+        Answer answer = Answer::Silent;
+        if (reply.ok)
+            answer = reply.json.value("pending").toBool(false) ? Answer::Pending : Answer::Settled;
+        // Answered with something else, or a server of another account, which
+        // this one cannot ask: neither changes by asking again.
+        else if (reply.httpStatus != 0 ||
+                 reply.error == QLatin1String(mw::localchannel::kOtherAccount))
+            answer = Answer::Refused;
+        everAnswered = everAnswered || answer != Answer::Silent;
+        switch (OwnerLinkWait::next(answer, everAnswered, clock.elapsed())) {
+        case Next::Done: return 0;
+        case Next::GiveUp: return 1;
+        case Next::AskAgain: break;
+        }
+        waitMs(kPauseMs);
+    }
+}
+
+// `moonlightweb --local-request "<METHOD> <path>"`: one request to the running
+// server over its local channel, for a script of this machine: a bench, a
+// health check (server/LocalRequest.h). The answer's body goes to standard
+// output, alone, and only for a yes; its status to standard error. A body to
+// send is read from standard input, never from the command line.
+static int runLocalRequestCommand(const QString& value)
+{
+    QTextStream err(stderr);
+    const std::optional<LocalRequest::Asked> asked = LocalRequest::parse(value);
+    // Decided here, before the channel is opened.
+    if (!asked || !LocalRequest::allowed(*asked)) {
+        err << "Not a request this command asks: one method and one exact path, of the few "
+               "it knows.\n";
         return 1;
     }
-    const bool booth = localRequest(QStringLiteral("/api/auth/status"), QByteArray(), 5000)
-                           .json.value("admin_locked")
-                           .toBool(false);
-    const QString target = QStringLiteral("/api/server/remote-link") +
-                           (booth ? QString() : QStringLiteral("?p=/admin"));
 
-    // The internet link takes a moment to come up after a start: while it is
-    // only "not yet", ask again rather than settle for this machine's address.
-    QString url;
-    for (int attempt = 0; attempt < 30 && url.isEmpty(); ++attempt) {
-        if (attempt > 0) waitMs(700);
-        const LocalReply reply = localRequest(target, QByteArray(), 5000);
-        if (!reply.ok) {
-            out << "Failed: "
-                << (reply.error.isEmpty() ? QStringLiteral("HTTP %1").arg(reply.httpStatus)
-                                          : reply.error)
-                << "\n";
-            out.flush();
+    // A null body asks with GET (localRequest): a POST always has one, empty
+    // when nothing is piped in.
+    QByteArray body;
+    if (asked->method == QLatin1String("POST")) {
+        QFile in;
+        if (in.open(stdin, QIODevice::ReadOnly)) body = in.read(LocalRequest::maxBodyBytes() + 1);
+        if (body.size() > LocalRequest::maxBodyBytes()) {
+            err << "The body is larger than one request carries.\n";
             return 1;
         }
-        url = reply.json.value("url").toString();
-        if (url.isEmpty() && !reply.json.value("pending").toBool(false)) break;
+        if (body.trimmed().isEmpty()) body = QByteArrayLiteral("{}");
     }
-    if (url.isEmpty()) {
-        out << "No link could be made.\n";
-        out.flush();
+
+    mw::localchannel::Request request;
+    request.method = asked->method;
+    request.path = asked->path;
+    request.body = body;
+    QString why;
+    const mw::localchannel::Reply reply =
+        mw::localchannel::requestFirst(localChannelEndpoints(), request, 30000, &why);
+    if (reply.status == 0) {
+        err << "No answer: " << why << "\n";
         return 1;
     }
-    if (print) {
-        out << url << "\n";
-        out.flush();
-        return 0;
+    err << "HTTP " << reply.status << "\n";
+    err.flush();
+    const int code = LocalRequest::exitCodeFor(reply.status);
+    // A refusal's body is not shown: the status says it.
+    if (code == 0) {
+        QFile out;
+        if (out.open(stdout, QIODevice::WriteOnly)) {
+            out.write(LocalRequest::printable(*asked, reply.body));
+            out.write("\n");
+        }
     }
-    openInBrowser(url);
-    return 0;
+    return code;
 }
 
 // Loopback URL for the tray entries. "localhost", not 127.0.0.1: the loopback
@@ -1295,10 +1519,13 @@ static int runTrayClient(QApplication& app, bool ownerHasNoDesktopHere)
     // blocking call is acceptable — and given a short budget so a wedged server
     // cannot freeze the menu. Empty on any failure, which is the same answer as
     // "no internet way in": the entry falls back to this machine's own address.
+    // What it opens is the handoff page (open=1), with a nonce made for the
+    // account this tray runs as (server/OwnerHandoff.h).
     tray.setRemoteLinkProvider([](const QString& path) -> QString {
         // Sent raw: the server accepts one plain path segment and nothing else,
         // so there is never anything here that needs escaping.
-        const QString query = path.isEmpty() ? QString() : QStringLiteral("?p=") + path;
+        const QString query =
+            QStringLiteral("?open=1") + (path.isEmpty() ? QString() : QStringLiteral("&p=") + path);
         const LocalReply reply =
             localRequest(QStringLiteral("/api/server/remote-link") + query, QByteArray(), 2000);
         return reply.ok ? reply.json.value(QStringLiteral("url")).toString() : QString();
@@ -1313,6 +1540,13 @@ static int runTrayClient(QApplication& app, bool ownerHasNoDesktopHere)
         []() { localRequest(QStringLiteral("/api/system/restart"), QByteArrayLiteral("{}")); });
     tray.setQuitHandler(
         []() { localRequest(QStringLiteral("/api/system/quit"), QByteArrayLiteral("{}")); });
+    // Disconnect: the stream a menu line stands for, by its id (issue #42).
+    tray.setDisconnectHandler([](const QString& id) {
+        return localRequest(QStringLiteral("/api/server/stream-disconnect"),
+                            QJsonDocument(QJsonObject{{QStringLiteral("id"), id}})
+                                .toJson(QJsonDocument::Compact))
+            .ok;
+    });
 
     // Who is watching the screen this tray sits on. The server keeps that
     // answer — this process has no slot table, no sessions and no settings —
@@ -1439,6 +1673,37 @@ static QStringList filterTransportsByCodec(const QStringList& transports, VideoC
 // can only move a browser to "public", never grant anything, so a forged
 // header costs its sender nothing but the LAN shortcut. A bare-hostname LAN
 // browser sends neither and keeps its LAN plan.
+// A TV on plain HTTP whose stream ends (issue #42): one line, with its address
+// and how long it streamed, never its name. Asked before the stream's end is
+// recorded, while its entry still says when it began; said once.
+static void noteLanHttpStreamEnd(const AuthManager& auth, const StreamEnds& ends,
+                                 const QString& streamId, const QString& token, qint64 nowMs)
+{
+    if (token.isEmpty()) return;
+    const SessionInfo tv = auth.sessionForToken(token);
+    if (!tv.lanHttp) return;
+    const StreamEnds::Entry e = ends.find(streamId, nowMs);
+    if (e.state != StreamEnds::State::Live) return;
+    const qint64 secs = qMax<qint64>(0, (nowMs - e.atMs) / 1000);
+    QString lasted;
+    if (secs >= 3600)
+        lasted = QString("%1 h %2 min").arg(secs / 3600).arg((secs % 3600) / 60);
+    else if (secs >= 60)
+        lasted = QString("%1 min").arg(secs / 60);
+    else
+        lasted = QString("%1 s").arg(secs);
+    Logger::info(QString("[LanHttp] Stream ended for %1 after %2").arg(tv.boundIp, lasted));
+}
+
+// Whether a stream's line in the connection history says "Internet": a peer
+// that is neither this machine nor this LAN, or anyone through the tunnel. A
+// mesh VPN's address (Tunnel) can be anywhere, so it counts as the Internet.
+static bool streamFromInternet(const HttpRequest& req, NetClassify::Kind kind)
+{
+    return req.viaTunnel ||
+           (kind != NetClassify::Kind::Loopback && kind != NetClassify::Kind::Private);
+}
+
 static NetClassify::Kind streamClientKind(const HttpRequest& req)
 {
     const NetClassify::Kind kind = NetClassify::classify(req.clientAddress);
@@ -1495,15 +1760,163 @@ static void dropUdpRungsWhenBlocked(QStringList& chain, const QJsonObject& body,
     chain = kept;
 }
 
+// The router's allocator, for what asks for TCP 443 outside main()'s scope.
+// Cleared with it (QPointer).
+static QPointer<RouterPortAllocator> g_RouterPorts443;
+
+// Such a browser (its STUN probe got no answer, and it is planned for the
+// internet, as above) may sit on a network that lets out nothing but TCP 443:
+// its stream is marked (cfg "wants443"), and once it really starts, past every
+// refusal of its launch, the router's 443 is asked for
+// (RouterPortAllocator::need443(), in withSharedPortsAnnounced) and the stream
+// is offered the copy on 443. Both launches that get here come from a
+// signed-in session or an invited player's: POST /api/hosts/:id/start behind
+// the API's session check (HttpServer), the player's join behind its
+// mw_player cookie (ShareRoutes). A yes, never a port. Asks nothing itself.
+static bool streamWants443(const QJsonObject& body, NetClassify::Kind clientKind, bool viaTunnel)
+{
+    if (!body.value(QStringLiteral("udp_blocked")).toBool(false)) return false;
+    return viaTunnel || clientKind == NetClassify::Kind::Public;
+}
+
 // Default ports of a DEV identity (the DEV build, or --dev): see Edition.h.
 using mw::edition::kDevHttpPort;
 using mw::edition::kDevHttpsPort;
 using mw::edition::kDevSignalingPort;
-// WebRTC media UDP port base (all modes). Each concurrent slot binds a distinct
-// port (base + slot) so simultaneous streams never collide on it; the router
-// forwards an external port to it, claimed per slot by RouterPortAllocator.
-// The packages and the dev firewall rule open base..base+kSlotHardCeiling-1.
-static constexpr quint16 kMediaBasePort = mw::routerports::kMediaBasePort;
+// WebRTC media: each concurrent slot binds a distinct port (its identity's
+// block base + slot, RouterPortPools.h) so simultaneous streams never collide
+// on it; the router forwards an external port to it, claimed per slot by
+// RouterPortAllocator. The packages and the dev firewall rule open the block.
+// Whether the streams share ports in this run (settings.json ice_udp_mux, and
+// the ports could be bound). Set once, as the server starts.
+static bool g_StreamMuxInUse = false;
+// The port a stream slot binds when it has a socket of its own: base + slot,
+// moved off the mux's stretch of the block when there is a mux
+// (RouterPortPools.h).
+static quint16 slotMediaPort(int slot)
+{
+    return mw::routerports::slotMediaPort(slot, g_StreamMuxInUse, mw::portidentity::devPorts());
+}
+// The shared ports and their holes in the router (IceMuxPorts), once started.
+// Set as the server starts, cleared before it goes.
+static IceMuxPorts* g_StreamMuxPorts = nullptr;
+// The shared port the router's TCP 443 leads to as well (settings.json
+// ice_tcp_443, RouterPortAllocator::tcp443LeadsTo()); 0 when it leads to none
+// of this host's. On the main thread.
+static quint16 g_Tcp443LeadsTo = 0;
+// The entry link's tunnel, for a connection that came in on a shared port and
+// names one of its agents. Set once it exists, cleared before it goes.
+static ControlTunnel* g_ControlTunnel = nullptr;
+
+// Whether the stream this config starts goes on the server's shared ports
+// rather than on a socket of its own: the mux is in use and reads well, and
+// the worker is one that gets the shared sockets. A connection that also
+// listens in TCP goes there when the server may listen for it
+// (ice_tcp_passive) and one of the shared ports can be listened on
+// (IceMuxTcp); otherwise that one keeps a socket of its own, which is what
+// its listener sits on. A stream on the shared ports asks the router for no
+// hole of its own: the shared ports have theirs, and a hole to a port nothing
+// binds would lead nowhere.
+static bool streamSharesPorts(const QJsonObject& cfg)
+{
+    IceMux* mux = IceMux::shared();
+    if (!g_StreamMuxInUse || !mux || !mux->running() || !mux->healthy() ||
+        !StreamWorkerHost::getsSharedPorts(cfg))
+        return false;
+    return !cfg["iceTcp"].toBool() || (AppSettings().iceTcpPassive() && mux->tcpReady());
+}
+
+// That stream's config, with what it may announce at the public address: the
+// shared ports the router forwards here, as of now.
+static QJsonObject withSharedPortsAnnounced(QJsonObject cfg)
+{
+    // Counted on the shared ports: if its worker ends up on a socket of its
+    // own all the same, it asks for its slot's hole (claimOwnHoleWhenAsked)
+    cfg["iceMuxShared"] = true;
+    // A connection that listens in TCP: the server does so for it, and its
+    // worker is told (StreamWorkerHost::withSharedSockets)
+    if (cfg["iceTcp"].toBool()) cfg["iceMuxTcp"] = true;
+    if (!g_StreamMuxPorts) return cfg;
+    const IceMuxPorts::Announced announced = g_StreamMuxPorts->announced();
+    if (announced.ports.isEmpty()) return cfg;
+    QJsonArray ports, tcpPorts;
+    for (const uint16_t port : announced.ports)
+        ports.append(static_cast<int>(port));
+    for (const uint16_t port : announced.tcpPorts)
+        tcpPorts.append(static_cast<int>(port));
+    QJsonObject told{{"ip", announced.publicIp}, {"ports", ports}, {"tcpPorts", tcpPorts}};
+    // The router's TCP 443 leads to one of them as well: that one's listener
+    // is reached by the one port some networks let out. Offered to a stream
+    // whose browser said it may need it (streamWants443), and to no other;
+    // for such a stream, which starts now, 443 is asked for (one that is not
+    // held yet serves the stream's next try)
+    if (cfg["wants443"].toBool() && g_RouterPorts443)
+        g_RouterPorts443->need443(mw::tcp443::Asker::Session);
+    if (cfg["wants443"].toBool() && g_Tcp443LeadsTo != 0 &&
+        announced.tcpPorts.contains(g_Tcp443LeadsTo))
+        told["tcp443"] = static_cast<int>(g_Tcp443LeadsTo);
+    cfg["iceMuxPublic"] = told;
+    return cfg;
+}
+
+// A stream counted on the shared ports whose worker is on a socket of its own
+// after all — the share could not be made, or the worker refused it
+// (streaming/MuxRefuse.h): the hole its slot would have had without the mux,
+// claimed once that worker says so, and given to it. Only that slot's, only
+// slotMediaPort(slot), never while the server quits, never for a launch that
+// was superseded. An answer that comes back once the server quits is taken off
+// at once. One that comes back for a launch that is over stays what a hole
+// claimed before the launch would be: an owner's slot keeps it as its held hole
+// (renewed, taken off at exit), a guest's goes the way a guest's does
+// (`guestOver`: its grace, then off unless the slot has a worker again; empty
+// for an owner's slot). The switches (UPnP, Internet Access) are
+// claimMediaPort's own: with one off it asks nothing and says why.
+static void claimOwnHoleWhenAsked(RouterPortAllocator& routerPorts, StreamWorkerHost* worker,
+                                  int slot, quint64 generation, std::function<void()> guestOver)
+{
+    const QPointer<StreamWorkerHost> live(worker);
+    QObject::connect(
+        worker, &StreamWorkerHost::ownPortNeeded, qApp,
+        [&routerPorts, live, slot, generation, guestOver]() {
+            const bool current = g_SlotLaunchGeneration.value(slot) == generation;
+            if (!mw::muxrefuse::claimWhenAsked(mw::quitting(), current) || !live) {
+                qInfo() << "[Session] No router hole for this stream's own socket —"
+                        << (mw::quitting() ? "the server quits" : "a newer launch on the slot");
+                return;
+            }
+            if (mw::edition::lanOnly()) {
+                qInfo() << "[Session] No router hole for this stream — LAN only";
+                live->sendIceMuxHole(QString(), 0);
+                return;
+            }
+            routerPorts.claimMediaPort(
+                slot, slotMediaPort(slot), qApp,
+                [&routerPorts, live, slot, generation,
+                 guestOver](const RouterPortAllocator::Claim& claim, const QString& why) {
+                    const bool current = g_SlotLaunchGeneration.value(slot) == generation;
+                    const bool workerLive = live && live->isRunning();
+                    switch (mw::muxrefuse::onAnswer(mw::quitting(), current, workerLive,
+                                                    claim.external != 0, bool(guestOver))) {
+                    case mw::muxrefuse::Answer::Use:
+                        live->sendIceMuxHole(routerPorts.publicIp(),
+                                             static_cast<quint16>(claim.external));
+                        return;
+                    case mw::muxrefuse::Answer::Release:
+                        qInfo() << "[Session] Slot" << slot
+                                << "router hole came back while the server quits — taken off";
+                        routerPorts.releaseMediaPort(slot);
+                        return;
+                    case mw::muxrefuse::Answer::Guest: guestOver(); return;
+                    case mw::muxrefuse::Answer::Nothing:
+                        if (claim.external == 0) {
+                            qInfo() << "[Session] No router hole for this stream —" << why;
+                            if (workerLive) live->sendIceMuxHole(QString(), 0);
+                        }
+                        return;
+                    }
+                });
+        });
+}
 
 // Ceiling independent of the port plan: enough for the largest per-backend cap
 // on two hosts at once (see concurrentSessionCap) plus the reserved block. It
@@ -1518,54 +1931,13 @@ static constexpr int kHostCancelGraceMs = 10000;
 // healthy stream: the page learns it only when its link times out, a few
 // seconds later, then asks why and starts the stream again (StreamEnds).
 static constexpr int kCrashGraceMs = 20000;
+// How long a start a booth's gate let through stays in reach of the next one
+// before its worker is in its slot (BoothPendingStart): a launch that never
+// answers in that time is not held against anyone.
+static constexpr qint64 kBoothPendingMs = 2 * 60 * 1000;
 
-// Where a slot's two signaling ports live, and how many slots fit.
-//
-// Slot 0 keeps the historical base; slots 1.. take two consecutive ports from a
-// second base, just above slot 0's own ports (base, +1 relay, +2 control) and
-// pushed past every block it would land on: the media block, and the ports the
-// streaming servers sharing the machine listen on. It used to start right
-// after the media block, which production and --dev share: once the block
-// moved above the --dev base, both instances would have started their slots at
-// the same port.
-//
-// The foreign blocks: Sunshine and Apollo's stock ports (47984-48010, RTSP on
-// 48010), and MultiSeat's seats (48100 - 5 onwards, thirty ports a seat, eight
-// seats) with Wolf's video and audio pings (48100, 48200) among them.
-// Production lands at 48011-48058, --dev (48501) past the media block, at
-// 48574-48621.
-struct SlotPortPlan
-{
-    quint16 extraBase = 0;
-    int maxSlots = 0;
-};
-
-static SlotPortPlan planSlotPorts(quint16 signalingBase, quint16 mediaBase, int ceiling)
-{
-    struct Block
-    {
-        int first, last;
-    };
-    const Block kTaken[] = {
-        {47984, 48010},
-        {48095, 48399},
-        {mediaBase, mediaBase + ceiling - 1},
-    };
-    int extra = signalingBase + 4;
-    for (bool moved = true; moved;) {
-        moved = false;
-        const int top = extra + 2 * (ceiling - 1) + 1;
-        for (const Block& b : kTaken)
-            if (extra <= b.last && top >= b.first) {
-                extra = b.last + 1;
-                moved = true;
-            }
-    }
-    // Only a signaling base picked by hand near the top of the port space can
-    // run out of room; it gets what fits there.
-    const int n = qBound(1, (65535 - extra + 1) / 2, ceiling);
-    return SlotPortPlan{static_cast<quint16>(extra), n};
-}
+// Where a slot's two signaling ports live, and how many slots fit:
+// planSlotPorts() in server/SlotPortPlan.h.
 
 // How many sessions one host may serve at once, by the software it runs.
 //
@@ -1578,7 +1950,7 @@ static int concurrentSessionCap(const QString& backendType)
 {
     if (backendType == QLatin1String("wolf")) return 10;
     if (backendType == QLatin1String("multiseat")) return 10;
-    return 4; // gamestream (Sunshine / Apollo), and anything not yet known
+    return 5; // gamestream (Sunshine / Apollo), and anything not yet known
 }
 
 /// Which sound a stream carries (Settings → Stream audio from), in its one form.
@@ -1599,18 +1971,117 @@ static QString streamableAudioSource(const QString& requested)
     return source;
 }
 
+// The exit code of a launch that started nothing because the channel said no
+// (SVCFIND): another program holds it, or this install's server runs and this
+// account may not ask it.
+static constexpr int kLaunchRefusedExitCode = 3;
+
+// A launch that found this install's server running: surface its admin page
+// (unless an automatic launch asked for none), then stay as its tray when it
+// has no icon on this desktop. @p persistedHttpsPort is what this account's
+// settings remember, the page's address when the server cannot be asked.
+static int surfaceRunningServer(QApplication& app, bool autostart, quint16 persistedHttpsPort,
+                                bool ownerHidden)
+{
+    if (!hasGuiSession()) return 0;
+    if (!autostart) {
+        const QString adminUrl = OwnerLinkOpen::keylessAdminUrl(persistedHttpsPort);
+        // Prefer redirecting an already-open tab (no duplicate). Only when the
+        // running instance can't be reached do we open the admin page here.
+        Logger::info("Asking the running instance to surface the admin page: " + adminUrl);
+        const FocusAnswer focus = requestFocusAdmin();
+        if (focus == FocusAnswer::Unreachable) {
+            Logger::info("Running instance unreachable — opening the admin page directly");
+            mw::openInBrowser(adminUrl);
+        } else if (focus == FocusAnswer::OpenHere) {
+            // The handoff page, for this process's account, as --open-link
+            // opens it; what it opens when no link can be made: the address
+            // without a key.
+            Logger::info("The running instance has no desktop here — opening the page from "
+                         "this session");
+            runOwnerLinkCommand(persistedHttpsPort, false, /*fallback=*/true);
+        }
+    }
+    return runTrayClient(app, ownerHidden);
+}
+
+// A launch that starts nothing, and tells its person why (SVCFIND, F3 and F4):
+// one of two fixed texts, nothing read from the channel in it. On the server's
+// own launch path (@p serverLaunch), with a desktop whose tray takes messages,
+// a notification from an icon that shows nothing else and goes with it; else
+// a line on standard error. Never a box: there is nothing to close. The wait
+// is bounded twice: the notification's time, and a watchdog that ends the
+// process even if the event loop never runs. No lock and no listener are
+// held meanwhile: this runs before either is taken.
+static int refuseLaunch(QApplication& app, mw::localchannel::Refusal refusal, bool serverLaunch)
+{
+    using namespace mw::localchannel;
+    const QString text = refusalText(refusal);
+    const NoticeWay way =
+        refusalNotice(serverLaunch, hasGuiSession(), QSystemTrayIcon::isSystemTrayAvailable(),
+                      QSystemTrayIcon::supportsMessages());
+    Logger::info(
+        QStringLiteral("[LocalChannel] refusal notice: %1")
+            .arg(way == NoticeWay::Tray ? QStringLiteral("tray") : QStringLiteral("stderr")));
+    if (way == NoticeWay::Stderr) {
+        QTextStream(stderr) << text << "\n";
+        return kLaunchRefusedExitCode;
+    }
+    std::thread([]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(kNoticeCapMs));
+        std::_Exit(kLaunchRefusedExitCode);
+    }).detach();
+    QIcon icon = TrayManager::loadAppIcon();
+    if (icon.isNull()) icon = QApplication::style()->standardIcon(QStyle::SP_MessageBoxWarning);
+    QSystemTrayIcon tray(icon);
+    tray.setToolTip(mw::edition::displayName());
+    tray.show();
+    QEventLoop loop;
+    QObject::connect(&tray, &QSystemTrayIcon::messageClicked, &loop, &QEventLoop::quit);
+    QTimer::singleShot(kNoticeShowMs, &loop, &QEventLoop::quit);
+    tray.showMessage(mw::edition::displayName(), text, QSystemTrayIcon::Warning, kNoticeShowMs);
+    loop.exec();
+    tray.hide();
+    Q_UNUSED(app);
+    return kLaunchRefusedExitCode;
+}
+
 int main(int argc, char* argv[])
 {
     // Before anything reads the environment: a mode an installer task runs
     // elevated carries the user's own HKCU\Environment, and Qt and OpenSSL
-    // would load code from where it points (InheritedEnvironment.h).
-    if (mw::inheritedenv::isElevatedHelper(argc, argv)) mw::inheritedenv::scrub();
+    // would load code from where it points (InheritedEnvironment.h). An
+    // elevated start gets the same, whatever it was asked to do.
+    if (mw::inheritedenv::mustScrub(mw::inheritedenv::isElevatedHelper(argc, argv),
+                                    mw::inheritedenv::startedElevated()))
+        mw::inheritedenv::scrub();
+
+#ifdef Q_OS_WIN
+    // The installer asks the running server to quit, before an uninstall or
+    // an update kills it (server/QuitServer.h). Before everything else this
+    // process does on start: no application object, no log file, no crash
+    // folder, no settings, no instance lock. Only as the one argument.
+    if (mw::quitserver::isTheVerb(argc, argv)) return mw::quitserver::runVerb();
+    // The installer asks, as the person who started it, whether the server
+    // may be started as that account (common/OwnerAccount.h, StartAs). Like
+    // the verb above: only as the one argument, and before anything is made
+    // or written. The answer is the exit code.
+    if (argc == 2 && argv[1] && qstrcmp(argv[1], "--has-user-rights") == 0)
+        return static_cast<int>(mw::owneraccount::startAs(
+            mw::place::isPrivileged(), mw::owneraccount::recorded(mw::owneraccount::machineStore()),
+            mw::place::currentUserSid()));
+    // The installer asks, as itself, which account it runs as: the system's
+    // own or a person's (common/OwnerAccount.h, SetupAccount). Read from this
+    // process's token, the same way and as early as the verb above.
+    if (argc == 2 && argv[1] && qstrcmp(argv[1], "--setup-account") == 0)
+        return static_cast<int>(mw::owneraccount::setupAccount(mw::place::currentUserSid()));
+#endif
 
     // First, while this is still the only thread: if the Linux launcher handed
-    // us CAP_SYS_ADMIN (KMS capture) and CAP_SYS_NICE (GPU priority), keep them
-    // permitted, run without them effective, and hand them to nothing we spawn
-    // except the native worker. See common/LinuxCapabilities.h. Logged below,
-    // once the log exists.
+    // us CAP_SYS_NICE (GPU priority) — it does for the native stream worker
+    // only — or this process holds CAP_SYS_ADMIN (KMS capture) anyway, keep them
+    // permitted, run without them effective, and hand them to nothing we spawn.
+    // See common/LinuxCapabilities.h. Logged below, once the log exists.
     const QString capabilityNote = mw::confineCapabilities();
 
     // Before QApplication: on a headless Linux host this swaps the xcb platform
@@ -1696,20 +2167,25 @@ int main(int argc, char* argv[])
     // its own file (two processes appending to one file interleave), an
     // operator command that prints and exits gets none, and an explicit --log
     // wins over all of it.
+    //
+    // Where: a process with its user's own rights writes in its AppData, as it
+    // always has. One that runs with more (the SYSTEM stream worker, the
+    // elevated helpers) writes under the install directory's host-data and
+    // takes no directory from its command line (common/PrivilegedPlace.h).
     QString workerCrashDir;
+    // --remove-host-data deletes the crash directory: it does not make one.
+    bool removesHostData = false;
     {
-        const QString logDir =
-            QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/logs";
-        QDir().mkpath(logDir);
-
         QString explicitLog;
-        // The SYSTEM worker's own AppData is systemprofile's; the launcher
-        // service passes the console user's instead, and it has to be read here
-        // with the rest, before the first line is written.
+        // A worker that runs with its user's rights (the Linux launcher's) is
+        // told where that user keeps its logs; the SYSTEM worker is told whose
+        // logs it writes, so that account can read them.
         QString workerDataDir;
+        QString workerLogReader;
         bool probe = false, worker = false, transient = false, vdisplay = false, vhid = false;
-        bool service = false;
+        bool service = false, openLink = false;
         for (int i = 1; i < argc; ++i) {
+            if (qstrcmp(argv[i], "--open-link") == 0) openLink = true;
             // --log <path> and --log=<path>, the two spellings QCommandLineParser
             // accepts; read here so the very first line lands in the right file.
             if (qstrcmp(argv[i], "--log") == 0 && i + 1 < argc)
@@ -1732,31 +2208,38 @@ int main(int argc, char* argv[])
                 workerDataDir = QString::fromLocal8Bit(argv[++i]);
             else if (qstrncmp(argv[i], "--worker-data-dir=", 18) == 0)
                 workerDataDir = QString::fromLocal8Bit(argv[i] + 18);
+            else if (qstrcmp(argv[i], "--worker-log-reader") == 0 && i + 1 < argc)
+                workerLogReader = QString::fromLocal8Bit(argv[++i]);
+            else if (qstrncmp(argv[i], "--worker-log-reader=", 20) == 0)
+                workerLogReader = QString::fromLocal8Bit(argv[i] + 20);
             else {
-                // Commands that print and exit. Both spellings again: --status
-                // and --native-bench=<spec>. Matching the bare prefix would also
-                // swallow a future --status-something, so require the boundary.
+                // Commands that print and exit (mw::edition::isTransientCommand).
                 // --update-apply too: it opens its own log once the directory
                 // only administrators can write exists (UpdateApply.h).
-                for (const char* flag :
-                     {"--native-bench", "--status", "--new-pin", "--set-admin-password",
-                      "--clear-admin-password", "--enable-internet", "--update-apply",
-                      "--open-on-desktop"}) {
-                    const size_t n = qstrlen(flag);
-                    if (qstrncmp(argv[i], flag, int(n)) == 0 &&
-                        (argv[i][n] == '\0' || argv[i][n] == '='))
-                        transient = true;
-                }
+                if (mw::edition::isTransientCommand(argv[i])) transient = true;
+                if (qstrcmp(argv[i], "--remove-host-data") == 0) removesHostData = true;
             }
         }
 
-        // Where the worker writes, when it was told: the same per-PID file as
-        // below, under the directory the launcher chose for it.
-        const QString workerLogDir =
-            workerDataDir.isEmpty() ? logDir : workerDataDir + QStringLiteral("/logs");
-        if (worker && !workerDataDir.isEmpty()) {
-            QDir().mkpath(workerLogDir);
-            workerCrashDir = workerDataDir;
+        const bool privileged = mw::place::isPrivileged();
+        QString logDir;
+        QString workerLogDir;
+        if (privileged) {
+            // Made only when a file goes in it. Empty when no place could be
+            // had: the process then writes no file, said once on stderr.
+            if (explicitLog.isEmpty() && !transient)
+                logDir = mw::place::logDir(worker ? workerLogReader : QString());
+            workerLogDir = logDir;
+        } else {
+            logDir = mw::place::logDir();
+            // Where the worker writes, when it was told: the same per-PID file
+            // as below, under the directory the launcher chose for it.
+            workerLogDir =
+                workerDataDir.isEmpty() ? logDir : workerDataDir + QStringLiteral("/logs");
+            if (worker && !workerDataDir.isEmpty()) {
+                QDir().mkpath(workerLogDir);
+                workerCrashDir = workerDataDir + QStringLiteral("/crashes");
+            }
         }
 
         if (!explicitLog.isEmpty()) {
@@ -1764,14 +2247,20 @@ int main(int argc, char* argv[])
             // capture they asked for could lose its own beginning.
             Logger::instance()->setLogFile(explicitLog, /*rotating=*/false);
         } else if (worker) {
-            Logger::instance()->setLogFile(workerLogDir +
-                                               QStringLiteral("/moonlightweb-worker-%1.log")
-                                                   .arg(QCoreApplication::applicationPid()),
-                                           /*rotating=*/false); // dies with the session
+            if (!workerLogDir.isEmpty()) {
+                Logger::instance()->setLogFile(workerLogDir +
+                                                   QStringLiteral("/moonlightweb-worker-%1.log")
+                                                       .arg(QCoreApplication::applicationPid()),
+                                               /*rotating=*/false); // dies with the session
+                // Each run names its files after itself and nothing rolls them:
+                // the privileged worker drops its own older than a week.
+                if (privileged) mw::place::pruneWorkerFiles(workerLogDir);
+            }
+        } else if (logDir.isEmpty()) {
+            // No place for a file (said on stderr): the console only.
         } else if (service) {
             // The launcher service outlives every server run and says one line
-            // per worker: its own file, rolled, under SYSTEM's AppData — which
-            // is the one place a LocalSystem process is sure it may write.
+            // per worker: its own file, rolled.
             Logger::instance()->setLogFile(logDir +
                                            QStringLiteral("/moonlightweb-worker-service.log"));
         } else if (probe) {
@@ -1785,6 +2274,15 @@ int main(int argc, char* argv[])
         } else if (vhid) {
             // The HID driver's install, the same way.
             Logger::instance()->setLogFile(logDir + QStringLiteral("/moonlightweb-vhid.log"));
+        } else if (openLink) {
+            // Run by the installer's last page, with nobody to read what it
+            // prints: why it opened what it opened goes here (OwnerLinkOpen.h),
+            // the cause alone, never a link. Its own file, as moonlightweb.log
+            // is the server's, where a run of its own read as a start. Qt's own
+            // lines can carry the page it failed to hand over, nonce included:
+            // they go through OwnerLinkOpen::qtLineForLog before this file.
+            qInstallMessageHandler(OwnerLinkOpen::qtMessageHandler);
+            Logger::instance()->setLogFile(logDir + QStringLiteral("/moonlightweb-openlink.log"));
         } else if (!transient) {
             Logger::instance()->setLogFile(logDir + QStringLiteral("/moonlightweb.log"));
         }
@@ -1792,14 +2290,13 @@ int main(int argc, char* argv[])
     if (!capabilityNote.isEmpty()) qInfo().noquote() << "[caps]" << capabilityNote;
 
     // Install the crash handler before anything can crash: on Windows it writes a
-    // minidump (call stacks + modules) next to the log so a hard C++ crash leaves
-    // a post-mortem the .pdb can symbolize. Free until an actual crash → safe in
-    // production. Dumps land in the per-user data dir (writable under an admin
-    // install), same rationale as the log path above.
-    CrashHandler::install(workerCrashDir.isEmpty()
-                              ? QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
-                                    "/crashes"
-                              : workerCrashDir + "/crashes");
+    // minidump (call stacks + modules) so a hard C++ crash leaves a post-mortem
+    // the .pdb can symbolize. Free until an actual crash → safe in production.
+    // Dumps land where the log rule above puts this process's files: the
+    // per-user data dir, or host-data for a process with more rights than its
+    // user (empty when no place could be had: no handler then).
+    if (!removesHostData)
+        CrashHandler::install(workerCrashDir.isEmpty() ? mw::place::crashDir() : workerCrashDir);
 
     // Load .env file before anything reads environment variables, then fall back
     // to any values baked in at build time (CI secrets) for vars still unset.
@@ -1834,8 +2331,12 @@ int main(int argc, char* argv[])
     parser.addHelpOption();
     parser.addVersionOption();
 
-    QCommandLineOption portOption("port", "HTTP server port", "port", "80");
-    parser.addOption(portOption);
+    // --port is the older name of --http-port, kept for existing scripts and units.
+    QCommandLineOption httpPortOption(QStringList{"http-port", "port"},
+                                      "HTTP server port (also --port)", "port");
+    parser.addOption(httpPortOption);
+    QCommandLineOption httpsPortOption("https-port", "HTTPS server port", "port");
+    parser.addOption(httpsPortOption);
 
     QCommandLineOption logOption("log", "Log file path", "path");
     parser.addOption(logOption);
@@ -1868,13 +2369,20 @@ int main(int argc, char* argv[])
         "worker-pipe", "Internal: attach the stream worker to these named pipes", "name");
     workerPipeOption.setFlags(QCommandLineOption::HiddenFromHelp);
     parser.addOption(workerPipeOption);
-    // Internal: where a SYSTEM worker writes its log and its minidumps. Its own
-    // AppData is systemprofile's, which is not where anybody looks; the
-    // launcher service passes the console user's, beside the server's own.
+    // Internal: where a worker run with its user's rights writes its log and
+    // its minidumps (the Linux launcher's). Read from raw argv above; a process
+    // with more rights than its user does not take it.
     QCommandLineOption workerDataDirOption(
         "worker-data-dir", "Internal: the stream worker's log and crash directory", "dir");
     workerDataDirOption.setFlags(QCommandLineOption::HiddenFromHelp);
     parser.addOption(workerDataDirOption);
+    // Internal: the account whose host-data logs directory a SYSTEM worker
+    // writes to, as a SID, given read access to it. Written by the launcher
+    // service; read from raw argv above.
+    QCommandLineOption workerLogReaderOption(
+        "worker-log-reader", "Internal: the account that reads the stream worker's log", "sid");
+    workerLogReaderOption.setFlags(QCommandLineOption::HiddenFromHelp);
+    parser.addOption(workerLogReaderOption);
     // Internal: the worker streams the console's sign-in screen and nothing
     // else (mw::native::NativeHost::enterSignInScreenOnly). Written by the
     // launcher service alone, on the command line of the worker it starts on
@@ -1899,6 +2407,27 @@ int main(int argc, char* argv[])
         "worker-service-remove", "Internal: remove the stream-worker launcher service");
     workerServiceRemoveOption.setFlags(QCommandLineOption::HiddenFromHelp);
     parser.addOption(workerServiceRemoveOption);
+    QCommandLineOption ownerRecordOption(
+        "owner-record", "Internal: record the account this installation is made by");
+    ownerRecordOption.setFlags(QCommandLineOption::HiddenFromHelp);
+    parser.addOption(ownerRecordOption);
+    // The uninstaller's, elevated: the crash dumps under host-data, and its
+    // logs as well with --with-logs (when the configuration goes too).
+    // The installer's question, answered before this point when it is the one
+    // argument (see the top of main); declared so that the parser knows it.
+    QCommandLineOption hasUserRightsOption(
+        "has-user-rights", "Internal: tell the installer whether to start the server as this "
+                           "account");
+    hasUserRightsOption.setFlags(QCommandLineOption::HiddenFromHelp);
+    parser.addOption(hasUserRightsOption);
+    QCommandLineOption removeHostDataOption("remove-host-data",
+                                            "Internal: delete the install directory's crash dumps");
+    removeHostDataOption.setFlags(QCommandLineOption::HiddenFromHelp);
+    parser.addOption(removeHostDataOption);
+    QCommandLineOption withLogsOption("with-logs",
+                                      "Internal: with --remove-host-data, delete its logs as well");
+    withLogsOption.setFlags(QCommandLineOption::HiddenFromHelp);
+    parser.addOption(withLogsOption);
 
     // Headless operator commands: query / configure the RUNNING instance from a
     // terminal, then exit. No server is started and no lock is taken.
@@ -1935,6 +2464,20 @@ int main(int argc, char* argv[])
         "print-link", "Print the link --open-link would open (it works once, for ten "
                       "minutes), then exit");
     parser.addOption(printLinkOption);
+    // The installer's own: it waits here, on its last page, for the link above
+    // to be settled before it offers to open it.
+    QCommandLineOption waitLinkOption(
+        "wait-link", "Wait until the running server knows which link --open-link would open, "
+                     "then exit");
+    waitLinkOption.setFlags(QCommandLineOption::HiddenFromHelp);
+    parser.addOption(waitLinkOption);
+    // A script's own: one request to the running server through the channel
+    // the commands above use (server/LocalRequest.h).
+    QCommandLineOption localRequestOption(
+        "local-request", "Ask the running server one request of its local channel, then exit",
+        "method path");
+    localRequestOption.setFlags(QCommandLineOption::HiddenFromHelp);
+    parser.addOption(localRequestOption);
 
     // The administrator's ceilings, written into the running instance's
     // settings.json (AppSettings::streamLimits). Any of the three, together.
@@ -1953,6 +2496,12 @@ int main(int argc, char* argv[])
         "height only), 0 for no limit; then exit",
         "WxH");
     parser.addOption(maxResolutionOption);
+    // The administrator's word on viewers' microphones (issue #69).
+    QCommandLineOption viewerMicOption(
+        "allow-viewer-microphone",
+        "Accept (on, the default) or refuse (off) the microphone a viewer sends, then exit",
+        "on|off");
+    parser.addOption(viewerMicOption);
 
     QCommandLineOption yesOption("yes", "Accept the --enable-internet agreement, or confirm "
                                         "--clear-admin-password, non-interactively");
@@ -1994,6 +2543,10 @@ int main(int argc, char* argv[])
     QCommandLineOption vdisplayDirOption("vdisplay-dir",
                                          "With --vdisplay-apply: the staging directory", "dir");
     parser.addOption(vdisplayDirOption);
+    QCommandLineOption vdisplayVerbOption(
+        "vdisplay-verb", "With --vdisplay-apply: the installer's verb, in place of a request file.",
+        "install|uninstall");
+    parser.addOption(vdisplayVerbOption);
     // Left behind by a server whose stream turned the other displays off:
     // brings them back if that server dies (VirtualDisplayApply::guard).
     QCommandLineOption vdisplayGuardOption(
@@ -2058,9 +2611,28 @@ int main(int argc, char* argv[])
                    "diagnostics, and the browsers' pipeline diagnostics");
     parser.addOption(verboseOption);
 
+    // Internal: given by a server that restarts itself to the copy it starts
+    // (server/ServerRestart.h): wait for that process to be gone before the
+    // single-instance lock and the ports. Never passed further.
+    QCommandLineOption afterPidOption("after-pid", "Internal: wait for this server process to end",
+                                      "pid");
+    afterPidOption.setFlags(QCommandLineOption::HiddenFromHelp);
+    parser.addOption(afterPidOption);
+
     parser.process(app);
     mw::run::setDebugFromCli(parser.isSet(debugOption));
     mw::run::setVerboseFromCli(parser.isSet(verboseOption));
+    // What a restart of this server starts again: the allowlist of
+    // mw::restart::relaunchArguments, its paths made absolute (a relaunched
+    // copy may not start where this one did).
+    mw::restart::setRelaunchArguments(mw::restart::relaunchArguments(
+        [&parser](const QString& name) { return parser.isSet(name); },
+        [&parser](const QString& name) {
+            const QString value = parser.value(name);
+            if (name == QLatin1String("config") || name == QLatin1String("log"))
+                return QFileInfo(value).absoluteFilePath();
+            return value;
+        }));
 
     // Before anything builds an AppSettings — every branch below reads it.
     if (parser.isSet(configOption)) {
@@ -2112,8 +2684,11 @@ int main(int argc, char* argv[])
     // Before the single-instance lock: the helper is a deliberate second
     // process of the same binary, started while the server holds the lock.
     if (parser.isSet(vdisplayApplyOption))
-        return VirtualDisplayApply::run(parser.value(vdisplayStageOption),
-                                        parser.value(vdisplayDirOption));
+        return VirtualDisplayApply::run(
+            parser.value(vdisplayStageOption), parser.value(vdisplayDirOption),
+            parser.isSet(vdisplayVerbOption)
+                ? std::optional<QString>(parser.value(vdisplayVerbOption))
+                : std::nullopt);
     if (parser.isSet(vdisplayGuardOption))
         return VirtualDisplayApply::guard(parser.value(vdisplayGuardOption));
     if (parser.isSet(vhidApplyOption))
@@ -2130,6 +2705,16 @@ int main(int argc, char* argv[])
     if (parser.isSet(workerServiceOption)) return WorkerService::runService();
     if (parser.isSet(workerServiceInstallOption)) return WorkerService::installService();
     if (parser.isSet(workerServiceRemoveOption)) return WorkerService::removeService();
+    if (parser.isSet(removeHostDataOption))
+        return mw::place::removeHostData(parser.isSet(withLogsOption));
+    // The installer's as well, elevated, as the account that installs: the one
+    // a server run as a service treats as its own (common/OwnerAccount.h).
+    if (parser.isSet(ownerRecordOption)) {
+        QString why;
+        if (mw::owneraccount::record(mw::owneraccount::machineStore(), &why)) return 0;
+        std::fprintf(stderr, "The owner's account is not recorded: %s\n", qPrintable(why));
+        return 1;
+    }
 
     // ── Stream-worker child process ─────────────────────────────────────────
     // Branch BEFORE the single-instance lock (the worker is a deliberate second
@@ -2138,6 +2723,10 @@ int main(int argc, char* argv[])
     // interleave. stdout carries the worker's JSON event protocol — Logger
     // writes to file/stderr only.
     if (parser.isSet(streamWorkerOption)) {
+        // Nothing between the first line of main() and runStreamWorker starts
+        // a process, the crash handler included: a worker may have been
+        // started with sockets it keeps from its own children only once it
+        // has read its config (runStreamWorker).
         // Before anything else runs, and for good: nothing later leaves it.
         if (parser.isSet(signInScreenOption) && !mw::native::NativeHost::enterSignInScreenOnly()) {
             Logger::error("[StreamWorker] the sign-in screen mode does not exist on this platform");
@@ -2184,8 +2773,29 @@ int main(int argc, char* argv[])
     }
 
     // Read HTTP/HTTPS port preferences from persisted settings.
-    // CLI --port overrides the persisted HTTP port when explicitly provided.
+    // --http-port (or --port) and --https-port override them when given.
+    // A value that is not a port from 1 to 65535 stops here, before anything runs.
+    const auto cliPort = [&parser](const QCommandLineOption& o, const char* name,
+                                   quint16& out) -> bool {
+        if (!parser.isSet(o)) return true;
+        bool ok = false;
+        const uint v = parser.value(o).toUInt(&ok);
+        if (!ok || v == 0 || v > 65535) {
+            std::fprintf(stderr, "--%s: not a port (1-65535): %s\n", name,
+                         qPrintable(parser.value(o)));
+            return false;
+        }
+        out = static_cast<quint16>(v);
+        return true;
+    };
+    quint16 cliHttpPort = 0, cliHttpsPort = 0;
+    if (!cliPort(httpPortOption, "http-port", cliHttpPort)) return 2;
+    if (!cliPort(httpsPortOption, "https-port", cliHttpsPort)) return 2;
     AppSettings appSettings;
+    // The operator commands below talk to the running instance on this port.
+    const auto targetHttpsPort = [&]() -> quint16 {
+        return cliHttpsPort ? cliHttpsPort : appSettings.httpsPort(mw::edition::defaultHttpsPort());
+    };
 
     // ── Headless operator commands ───────────────────────────────────────────
     // Talk to the instance that is already running and exit. Two orderings
@@ -2194,21 +2804,25 @@ int main(int argc, char* argv[])
     // nobody can see); and before seedDocumentedDefaults(), so querying the
     // service as a different user than it runs as does not leave a stray
     // settings.json behind in that user's home.
-    if (parser.isSet(statusOption))
-        return runStatusCommand(appSettings.httpsPort(mw::edition::defaultHttpsPort()));
-    if (parser.isSet(newPinOption))
-        return runNewPinCommand(appSettings.httpsPort(mw::edition::defaultHttpsPort()));
-    if (parser.isSet(setAdminPasswordOption))
-        return runSetAdminPasswordCommand(appSettings.httpsPort(mw::edition::defaultHttpsPort()));
+    if (parser.isSet(statusOption)) return runStatusCommand(targetHttpsPort());
+    if (parser.isSet(newPinOption)) return runNewPinCommand(targetHttpsPort());
+    if (parser.isSet(setAdminPasswordOption)) return runSetAdminPasswordCommand(targetHttpsPort());
     if (parser.isSet(clearAdminPasswordOption))
-        return runClearAdminPasswordCommand(appSettings.httpsPort(mw::edition::defaultHttpsPort()),
-                                            parser.isSet(yesOption));
+        return runClearAdminPasswordCommand(targetHttpsPort(), parser.isSet(yesOption));
     if (parser.isSet(enableInternetOption))
-        return runEnableInternetCommand(appSettings.httpsPort(mw::edition::defaultHttpsPort()),
-                                        parser.isSet(yesOption));
+        return runEnableInternetCommand(targetHttpsPort(), parser.isSet(yesOption));
     if (parser.isSet(openLinkOption) || parser.isSet(printLinkOption))
-        return runOwnerLinkCommand(appSettings.httpsPort(mw::edition::defaultHttpsPort()),
-                                   parser.isSet(printLinkOption));
+        // The keyless page instead of nothing, for a person who clicked to
+        // open the admin page: never for a printed link, an isolated --dev
+        // instance or an automatic launch, where nobody asked for a page.
+        return runOwnerLinkCommand(targetHttpsPort(), parser.isSet(printLinkOption),
+                                   !parser.isSet(printLinkOption) && !parser.isSet(devOption) &&
+                                       !parser.isSet(autostartOption));
+    if (parser.isSet(waitLinkOption)) return runWaitLinkCommand();
+    if (parser.isSet(localRequestOption))
+        return runLocalRequestCommand(parser.value(localRequestOption));
+    if (parser.isSet(viewerMicOption))
+        return runViewerMicCommand(targetHttpsPort(), parser.value(viewerMicOption));
     if (parser.isSet(maxFrameRateOption) || parser.isSet(maxBitrateOption) ||
         parser.isSet(maxResolutionOption)) {
         // Not given: nothing to change; given empty: a bad value.
@@ -2216,24 +2830,73 @@ int main(int argc, char* argv[])
             if (!parser.isSet(o)) return std::nullopt;
             return parser.value(o);
         };
-        return runStreamLimitsCommand(appSettings.httpsPort(mw::edition::defaultHttpsPort()),
-                                      given(maxFrameRateOption), given(maxBitrateOption),
-                                      given(maxResolutionOption));
+        return runStreamLimitsCommand(targetHttpsPort(), given(maxFrameRateOption),
+                                      given(maxBitrateOption), given(maxResolutionOption));
     }
 
     appSettings.seedDocumentedDefaults(); // write documented file-only keys if absent
     appSettings.migrateHostApps();        // the betas' gamescope_apps → host_apps
 
-    // The admin page's diagnostic boxes, on top of this run's flags.
+    // The admin page's diagnostic box, on top of this run's flags.
     mw::run::setDebugSetting(appSettings.debugMode());
-    mw::run::setVerboseSetting(appSettings.verboseLogs());
     mw::run::applyVerboseLogging();
     if (mw::run::debug())
         Logger::info(mw::run::debugFromCli() ? "Debug mode on (--debug)"
                                              : "Debug mode on (admin page)");
 
     quint16 httpPort = appSettings.httpPort(devMode ? kDevHttpPort : 80);
-    if (parser.isSet("port")) httpPort = parser.value("port").toUShort();
+    if (cliHttpPort) httpPort = cliHttpPort;
+
+    // ── The server this one replaces (a restart) ─────────────────────────────
+    // Before the lock and the ports, which it still holds while it exits.
+    if (parser.isSet(afterPidOption)) {
+        qint64 pid = 0;
+        if (!mw::restart::parsePid(parser.value(afterPidOption), &pid))
+            Logger::warning(QStringLiteral("--after-pid: not a process number, ignored"));
+        else if (mw::restart::waitForPredecessor(pid, 20000))
+            Logger::info(QStringLiteral("[System] The server this one replaces has exited"));
+        else
+            Logger::info(QStringLiteral("[System] No earlier server to wait for, or it did not "
+                                        "exit in 20 s: asking the channel"));
+    }
+
+    // ── This install's server, asked before any lock (SVCFIND) ──────────────
+    // A service keeps its lock in its own profile, out of this account's
+    // sight; its channel is the machine's. So the channel is asked first, and
+    // only "nothing listens" lets this launch go on to start a server. A
+    // server proved to be this install's is never doubled, whatever comes
+    // after; anything else holding the name starts nothing either. A restart
+    // (--after-pid) asks too, once the server it replaces is gone: anybody
+    // may pass that flag. A service that finds the name held goes on, and
+    // tries for its channel again later (Server::listenKeepTrying).
+    {
+        using namespace mw::localchannel;
+        const bool serviceLaunch = !qEnvironmentVariableIsEmpty("MW_SERVICE");
+        const bool restart = parser.isSet(afterPidOption);
+        const Probe found = probe(localChannelEndpoints());
+        if (found.outcome == ProbeOutcome::Found)
+            Logger::info(QStringLiteral("[LocalChannel] this install's server already runs%1")
+                             .arg(found.service ? QStringLiteral(", as a service") : QString()));
+        const LaunchDecision decision = launchDecision(found, serviceLaunch, restart);
+        switch (decision.step) {
+        case LaunchStep::Start: break;
+        case LaunchStep::Stop:
+            Logger::warning(
+                QStringLiteral("[LocalChannel] this install's server already runs: not started"));
+            return kLaunchRefusedExitCode;
+        case LaunchStep::Surface:
+            return surfaceRunningServer(app, parser.isSet(autostartOption),
+                                        appSettings.httpsPort(mw::edition::defaultHttpsPort()),
+                                        found.service);
+        case LaunchStep::Refuse:
+            if (decision.refusal == Refusal::Refused)
+                Logger::warning(QStringLiteral("[LocalChannel] a program that is not this "
+                                               "install's server holds its channel: not started "
+                                               "(%1)")
+                                    .arg(refusedProbeReason(found)));
+            return refuseLaunch(app, decision.refusal, !restart);
+        }
+    }
 
     // ── Single instance ──────────────────────────────────────────────────────
     // The app has no window: launching it again (Desktop shortcut / Apps /
@@ -2249,20 +2912,6 @@ int main(int argc, char* argv[])
     // installed application, and a second launch has to surface the first.
     if (!mw::edition::devFlag() && !instanceLock.tryLock(100)) {
         Logger::info("Another instance is already running");
-        if (!hasGuiSession()) return 0;
-        if (!parser.isSet(autostartOption)) {
-            quint16 p = appSettings.httpsPort(
-                mw::edition::defaultHttpsPort()); // running instance persisted its port
-            const QString base = p == 443 ? QStringLiteral("https://localhost")
-                                          : QStringLiteral("https://localhost:%1").arg(p);
-            // Prefer redirecting an already-open tab (no duplicate). Only when the
-            // running instance can't be reached do we open the admin page here.
-            Logger::info("Asking the running instance to surface the admin page: " + base);
-            if (!requestFocusAdmin()) {
-                Logger::info("Running instance unreachable — opening the admin page directly");
-                openInBrowser(base + QStringLiteral("/admin"));
-            }
-        }
         // The server we just found may be a service with no desktop to draw on
         // (Windows session 0, systemd). Then this process stays as its tray.
 #ifdef Q_OS_WIN
@@ -2270,10 +2919,68 @@ int main(int argc, char* argv[])
 #else
         const bool ownerHidden = false;
 #endif
-        return runTrayClient(app, ownerHidden);
+        return surfaceRunningServer(app, parser.isSet(autostartOption),
+                                    appSettings.httpsPort(mw::edition::defaultHttpsPort()),
+                                    ownerHidden);
+    }
+
+    // ── The local channel, opened now (SVCFIND) ──────────────────────────────
+    // Before anything else of the server, so that a launch at the same moment
+    // (the login item beside a service at logon) finds this server rather than
+    // nothing. Until every route it may ask for exists, it answers through the
+    // same gate, 503 "starting" to whoever is let in (earlyReply), on its own
+    // thread: this one turns no event loop until the server runs. It is
+    // closed on every way out of here, a start that fails included: its
+    // owners go out of scope.
+    auto localChannelRoute = std::make_shared<mw::localchannel::Server::Handler>();
+    mw::localchannel::Server localChannel;
+    mw::localchannel::Server machineChannel;
+    localChannel.holdUntilRouted();
+    machineChannel.holdUntilRouted();
+    {
+        const mw::localchannel::Server::Handler handler =
+            [localChannelRoute](const mw::localchannel::Request& request,
+                                mw::localchannel::Server::Respond respond) {
+                if (*localChannelRoute) {
+                    (*localChannelRoute)(request, std::move(respond));
+                    return;
+                }
+                respond(mw::localchannel::earlyReply(request));
+            };
+        // Its own account alone, unless it runs as a service: nobody signs in
+        // with a service's account, and the tray icon that stands for it runs
+        // in the session of whoever is at the PC.
+        const bool serviceVar = !qEnvironmentVariableIsEmpty("MW_SERVICE");
+        const mw::localchannel::Audience audience =
+            mw::localchannel::audienceFor(serviceVar, mw::localchannel::runsInSessionZero());
+        QString why;
+        if (localChannel.listenKeepTrying(localChannelEndpoint(), handler, &why, audience))
+            Logger::info(QStringLiteral("[LocalChannel] open"));
+        else if (!localChannel.isRetrying())
+            Logger::error(QStringLiteral("[LocalChannel] not open: %1").arg(why));
+        // Linux, macOS: a service's account is not the desktop's, and its own
+        // socket is out of their reach; the machine's one is where they ask.
+        const QString machine =
+            mw::localchannel::machineEndpoint(mw::edition::isDevBuild(), mw::edition::devFlag());
+        if (serviceVar && !machine.isEmpty()) {
+            if (machineChannel.listenKeepTrying(machine, handler, &why,
+                                                mw::localchannel::Audience::SignedIn))
+                Logger::info(QStringLiteral("[LocalChannel] the machine's channel open"));
+            else if (!machineChannel.isRetrying())
+                Logger::error(
+                    QStringLiteral("[LocalChannel] the machine's channel not open: %1").arg(why));
+        }
     }
 
     HttpServer server(httpPort);
+    // The channel's route to this server goes before the server does: from
+    // then on, until the channel closes, it answers as it did while starting.
+    const auto localChannelUnroute =
+        qScopeGuard([localChannelRoute, &localChannel, &machineChannel]() {
+            localChannel.holdUntilRouted();
+            machineChannel.holdUntilRouted();
+            *localChannelRoute = {};
+        });
 
     // Pass domain and cert settings to HttpServer so loadCert() can find
     // the correct certificate by CN matching (or load from env var / file).
@@ -2307,6 +3014,7 @@ int main(int argc, char* argv[])
 
     // Read remaining persistent settings
     quint16 httpsPort = appSettings.httpsPort(devMode ? kDevHttpsPort : 443);
+    if (cliHttpsPort) httpsPort = cliHttpsPort;
     VideoCodec preferredCodec = appSettings.videoCodec();
     bool upnpEnabled = appSettings.upnpEnabled();
     QString stunServer =
@@ -2334,6 +3042,9 @@ int main(int argc, char* argv[])
     Logger::info("[Auth] Access the admin page at https://localhost/");
     Logger::info("[Auth] Remote access requires a generated PIN");
     server.setAuthManager(&authManager);
+    // A host's pairing is its session's; a session gone leaves it to others.
+    computerManager.setSessionAlivePredicate(
+        [&authManager](const QString& id) { return authManager.hasLiveSession(id); });
     const bool adminLocked = parser.isSet(noAdminOption);
     server.setAdminLocked(adminLocked);
     if (adminLocked)
@@ -2343,6 +3054,16 @@ int main(int argc, char* argv[])
     server.setBoothShare(boothShare);
     if (boothShare)
         Logger::info("[Auth] Booth mode: sharing during a stream stays on (share_in_booth_mode)");
+    const bool boothPin = adminLocked && appSettings.boothStreamPin();
+    server.setBoothPin(boothPin);
+    if (boothPin)
+        Logger::info(
+            QStringLiteral("[Auth] Booth mode: a stream is joined or taken over with its "
+                           "own PIN (booth_stream_pin; joiners as %1, idle escape %2)")
+                .arg(appSettings.boothJoinLevel(),
+                     appSettings.boothTakeoverIdleMinutes() > 0
+                         ? QStringLiteral("%1 min").arg(appSettings.boothTakeoverIdleMinutes())
+                         : QStringLiteral("off")));
     // The machine's name for a signed-in session only: the entry link alone
     // does not say whose machine is behind it (HomeScreenShell.h).
     server.setHomeScreenIdentity([&appSettings, &authManager, &server](const HttpRequest& req) {
@@ -2402,15 +3123,15 @@ int main(int argc, char* argv[])
     // `--stream-worker` child process, which is what allows concurrent
     // sessions (moonlight-common-c is process-global). Slot 0 is the owner's
     // primary stream (/ws, 48001/48002); slot 1 the standby used by the
-    // frontend's seamless quality switching (/ws1, 48011/48012); slots 2..4
-    // belong to invited players (/ws2../ws4, 48013.. onwards), one each.
+    // frontend's seamless quality switching (/ws1, 48011/48012); slots 2..5
+    // belong to invited players (/ws2../ws5, from the second base onwards), one each.
     //
     // Slot 0 keeps the historical pair; every other slot takes two consecutive
     // ports from a second base, signaling then relay (see planSlotPorts).
     static constexpr int kOwnerSlots = 2; // 0 = primary, 1 = standby
     static constexpr int kTotalSlots = kOwnerSlots + ShareManager::kSlotCount;
     // Slots up to kTotalSlots are addressed directly by index: 0/1 by the owner
-    // paths, 2..4 by ShareManager when a player joins. Above that, acquire()
+    // paths, 2..5 by ShareManager when a player joins. Above that, acquire()
     // hands out slots to devices streaming a DIFFERENT host, which is what lets
     // independent sessions coexist instead of evicting each other.
     //
@@ -2420,13 +3141,65 @@ int main(int argc, char* argv[])
     // them — so a household that streams twice reserves two routes, not the
     // whole plan. What a single host may actually use is a separate, smaller
     // question, answered per backend by concurrentSessionCap().
-    const quint16 mediaBasePort = appSettings.mediaBasePort();
-    const SlotPortPlan kSlotPlan = planSlotPorts(signalingPort, mediaBasePort, kSlotHardCeiling);
+    const SlotPortPlan kSlotPlan = planSlotPorts(signalingPort, kSlotHardCeiling);
     const int kMaxSlots = qMax(kTotalSlots, kSlotPlan.maxSlots);
     SessionPool g_Pool(signalingPort, kSlotPlan.extraBase, kTotalSlots, kMaxSlots);
+
+    // The UDP ports every stream shares (settings.json ice_udp_mux; a
+    // prototype, off unless asked for, or unless the build is the DEV
+    // edition and the file says nothing). Made here, ahead of the router's
+    // allocator, which reaches it from a thread of its own and must go first;
+    // started further down, with the allocator (IceMuxPorts).
+    IceMux g_IceMux;
     qInfo() << "[Session] Stream slots: reserved" << kTotalSlots << "max" << kMaxSlots
-            << "— slot 0 signaling" << signalingPort << ", slots 1.. from" << kSlotPlan.extraBase
-            << ", media from" << mediaBasePort;
+            << "— slot 0 signaling" << signalingPort << ", slots 1.. from" << kSlotPlan.extraBase;
+
+    // ── A booth's stream PINs (booth_stream_pin, issue #68) ───────────────────
+    // One PIN per owner stream, kept under a key naming its host, its app and
+    // who started it: the standby leg of a quality switch is the same stream and
+    // keeps it, a stream someone else starts gets one of its own. The PINs of
+    // streams that ended go whenever a slot is let go.
+    BoothPin boothPins;
+    const auto isOwnerSlot = [](int i) { return i < kOwnerSlots || i >= kTotalSlots; };
+    const auto boothStreamKey = [](const SessionPool::Slot& sl) -> QString {
+        // Who, as a digest: a session's token, nothing for this machine, and
+        // the browser's id for an owner nobody knows (two such are two keys).
+        const QByteArray who = sl.owner.kind == StreamOwner::Kind::Session ? sl.owner.token.toUtf8()
+                               : sl.owner.kind == StreamOwner::Kind::Unknown
+                                   ? sl.clientUniqueId.toUtf8()
+                                   : QByteArray();
+        return QStringLiteral("%1|%2|%3:%4")
+            .arg(sl.hostUuid)
+            .arg(sl.appId)
+            .arg(QLatin1String(StreamOwner::kindName(sl.owner.kind)),
+                 QString::fromLatin1(
+                     QCryptographicHash::hash(who, QCryptographicHash::Sha256).toHex()));
+    };
+    const auto liveBoothKeys = [&g_Pool, isOwnerSlot, boothStreamKey]() {
+        QSet<QString> keys;
+        for (int i = 0; i < g_Pool.size(); ++i)
+            if (isOwnerSlot(i) && g_Pool.at(i).worker && !g_Pool.at(i).hostUuid.isEmpty())
+                keys.insert(boothStreamKey(g_Pool.at(i)));
+        return keys;
+    };
+    // Starts the gate let through whose worker is not in its slot yet (a launch
+    // takes seconds): the next start finds them in reach as if they were up,
+    // until they answer, or for kBoothPendingMs at most.
+    struct BoothPendingStart
+    {
+        QString hostUuid;
+        int appId = 0;
+        QString clientUniqueId;
+        StreamOwner owner;
+        qint64 sinceMs = 0;
+    };
+    QHash<quint64, BoothPendingStart> boothPendingStarts;
+    quint64 boothPendingSeq = 0;
+    // The PIN check of a start or a stop that would take someone else's stream
+    // over (boothTakeoverRefusal), set below once what it needs exists.
+    std::function<std::optional<HttpResponse>(const HttpRequest&, const QJsonObject&,
+                                              const BoothTakeover&)>
+        boothTakeover;
 
     // Thin names kept over the pool: they read better at the call sites and
     // leave the slot arithmetic in one place.
@@ -2508,7 +3281,7 @@ int main(int argc, char* argv[])
         }
         return false;
     });
-    // Slots 2..4 are the invited players'; every other one is a signed-in device.
+    // Slots 2..5 are the invited players'; every other one is a signed-in device.
     const auto streamsVirtualDisplay = [&g_Pool](bool guests) {
         for (int i = 0; i < g_Pool.size(); ++i) {
             const SessionPool::Slot& sl = g_Pool.at(i);
@@ -2534,6 +3307,68 @@ int main(int argc, char* argv[])
         g_HostAppCloseOnRelease.clear();
         return true;
     });
+    // A real display's stream with the others off (VDEXCLALL): whether any
+    // other stream runs or is launching on this PC — any slot but
+    // @p exceptSlot, guests and our virtual display included.
+    g_OtherStreamOn = [&g_Pool](int exceptSlot) {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        for (int i = 0; i < g_Pool.size(); ++i) {
+            if (i == exceptSlot) continue;
+            if (!g_Pool.at(i).worker.isNull()) return true;
+            const qint64 since = g_SlotLaunchingSinceMs.value(i, 0);
+            if (since > 0 && now - since < kLaunchingCountsMs) return true;
+        }
+        return VirtualDisplayJob::instance().running() ||
+               AppSettings().virtualDisplay().value(QLatin1String("active")).toBool(false);
+    };
+    // The others back once no stream is left on the display kept, after a
+    // grace (@p graceMs): a reload or a take-over of the same display comes
+    // back to the screens as they were, a crash's page in kCrashGraceMs.
+    // Whether a stream shows the display kept (@p kept); @p launching, whether
+    // any stream is still on its way, on whichever display (VDGRACE).
+    g_KeptStreamed = [&g_Pool](const QString& kept, bool* launching) {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        bool streamed = false;
+        bool onItsWay = false;
+        for (int i = 0; i < g_Pool.size(); ++i) {
+            const SessionPool::Slot& sl = g_Pool.at(i);
+            if (!sl.worker.isNull() && sl.hostUuid == NativeHostBackend::hostUuid() &&
+                screenKeyForApp(sl.appId) == kept)
+                streamed = true;
+            const qint64 since = g_SlotLaunchingSinceMs.value(i, 0);
+            if (since > 0 && now - since < kLaunchingCountsMs) onItsWay = true;
+        }
+        if (launching) *launching = onItsWay;
+        return streamed;
+    };
+    // The others back once no stream is left on the display kept, after a
+    // grace (@p graceMs): a reload or a take-over of the same display comes
+    // back to the screens as they were, a crash's page in kCrashGraceMs. A
+    // stream still launching waits one more grace; a grace armed before a
+    // later KeepOnly or RestoreLayout does nothing (VDGRACE).
+    g_RestoreKeptSoon = [](int graceMs) {
+        const quint64 armedAt = VirtualDisplayJob::instance().layoutGeneration();
+        QTimer::singleShot(graceMs, qApp, [armedAt, graceMs]() {
+            const QString kept = VirtualDisplayJob::keptDisplay();
+            bool launching = false;
+            const bool streamed = !kept.isEmpty() && g_KeptStreamed(kept, &launching);
+            switch (VirtualDisplay::keptGraceEnd(armedAt,
+                                                 VirtualDisplayJob::instance().layoutGeneration(),
+                                                 !kept.isEmpty(), streamed, launching)) {
+            case VirtualDisplay::KeptGraceEnd::Nothing: return;
+            case VirtualDisplay::KeptGraceEnd::Again: g_RestoreKeptSoon(graceMs); return;
+            case VirtualDisplay::KeptGraceEnd::Restore: break;
+            }
+            qInfo() << "[Session] no stream left on the display kept — the other displays "
+                       "back on";
+            VirtualDisplayJob::instance().restoreLayout(nullptr);
+        });
+    };
+#ifdef Q_OS_WIN
+    // A server that died with the other displays off for a real display's
+    // stream: its guard has brought them back, or this does.
+    VirtualDisplayJob::instance().restoreLeftLayout();
+#endif
     // Per-host result of the dual-stream capability probe (first standby
     // launch): missing = unknown (assume yes), false = host rejected a second
     // concurrent session → frontend falls back to the legacy relaunch.
@@ -2571,9 +3406,89 @@ int main(int argc, char* argv[])
         g_PendingHostCancels.erase(it);
         return true;
     };
+    // A stream is started or ended only by the browser its session was paired
+    // with (LaunchGate): off the tunnel and off a TV's plain HTTP, a session
+    // with a key signs its launches and Stops. Its routes are registered with
+    // /start's, its guard wraps /start, /quit and stop-session whole. Made
+    // before g_StreamEnds, which tells it of every end: it outlives the calls.
+    LaunchGate launchGate({
+        [](const HttpRequest& req) { return HttpServer::sessionTokenFromRequest(req); },
+        [&authManager](const HttpRequest& req) {
+            if (req.viaTunnel || req.lanHttp) return QByteArray();
+            return authManager.sessionPairingKey(HttpServer::sessionTokenFromRequest(req));
+        },
+        [&appSettings]() { return PairingCrypto::keyId(appSettings.hostSigningPublicKey()); },
+        [&server](const QString& address) { server.reportAuthFailure(address); },
+        // Only a worker's stream has an id to tie a quit ticket to: with
+        // stream_worker_enabled=false none is issued, and a closing page's bare
+        // Stop is refused — the app runs on, the Stop button still ends it.
+        [&g_Pool](const QString& hostUuid, int slot, const QString& session) {
+            if (session.isEmpty() || slot < 0 || slot >= g_Pool.size()) return QString();
+            const SessionPool::Slot& sl = g_Pool.at(slot);
+            const StreamWorkerHost* worker = g_Pool.workerAs<StreamWorkerHost>(slot);
+            if (!worker || sl.hostUuid != hostUuid || sl.sessionToken != session) return QString();
+            return worker->streamId();
+        },
+        []() { return QDateTime::currentMSecsSinceEpoch(); },
+    });
     // How each recent stream ended, for the page that lost its link: a worker
     // that crashed under it is started again, anything else ends as before.
     StreamEnds g_StreamEnds;
+    g_StreamEnds.onEnd = [&launchGate](const QString& id) { launchGate.streamEnded(id); };
+
+    // ── The connection history (issue #42) ─────────────────────────────────
+    //
+    // A line per stream of this machine's screen, written when it ends and
+    // downloaded from the admin page (ConnectionHistory.h). What it says of
+    // the viewer is taken when the picture starts, from the request that
+    // started it: a guest has no session to ask later. How the stream ended
+    // is noted by whoever ends it, just before (noteEndedBy); one nobody noted
+    // ended by its client, or by the server when its worker crashed. Worker
+    // streams of this machine only, as the tray's (streamActivity below).
+    ConnectionHistory connectionHistory(ConnectionHistory::pathIn(
+        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)));
+    connectionHistory.purge(QDateTime::currentDateTime());
+    QTimer connectionHistoryPurge;
+    connectionHistoryPurge.setInterval(24 * 60 * 60 * 1000);
+    QObject::connect(&connectionHistoryPurge, &QTimer::timeout, qApp, [&connectionHistory]() {
+        connectionHistory.purge(QDateTime::currentDateTime());
+    });
+    connectionHistoryPurge.start();
+    QHash<QString, ConnectionHistory::Entry> g_HistoryOpen;      // by stream id
+    QHash<QString, ConnectionHistory::EndedBy> g_HistoryEndedBy; // by stream id
+    // @p line holds the address and the kind of link. The device's name and
+    // whether it is a TV on plain HTTP are its session's, or a guest's row's.
+    auto historyBegin = [&g_HistoryOpen,
+                         &authManager](const QString& streamId, ConnectionHistory::Entry line,
+                                       const QString& token, const QString& guestName) {
+        if (streamId.isEmpty()) return;
+        const SessionInfo session = authManager.sessionForToken(token);
+        line.device = token.isEmpty() ? guestName : session.machineName;
+        line.plainHttp = session.lanHttp;
+        line.start = QDateTime::currentDateTime();
+        g_HistoryOpen.insert(streamId, line);
+    };
+    // How the stream of @p slot is about to end. The first word said stays.
+    auto noteEndedBy = [&g_Pool, &g_HistoryOpen,
+                        &g_HistoryEndedBy](int slot, ConnectionHistory::EndedBy why) {
+        const auto* worker = g_Pool.workerAs<StreamWorkerHost>(slot);
+        if (!worker || !g_HistoryOpen.contains(worker->streamId())) return;
+        if (!g_HistoryEndedBy.contains(worker->streamId()))
+            g_HistoryEndedBy.insert(worker->streamId(), why);
+    };
+    // The stream's line, written once: @p otherwise unless its end was noted.
+    auto historyEnd = [&connectionHistory, &g_HistoryOpen, &g_HistoryEndedBy](
+                          const QString& streamId, ConnectionHistory::EndedBy otherwise) {
+        const bool noted = g_HistoryEndedBy.contains(streamId);
+        const ConnectionHistory::EndedBy why = noted ? g_HistoryEndedBy.take(streamId) : otherwise;
+        if (!g_HistoryOpen.contains(streamId)) return;
+        ConnectionHistory::Entry line = g_HistoryOpen.take(streamId);
+        line.end = QDateTime::currentDateTime();
+        line.endedBy = why;
+        if (!connectionHistory.append(line))
+            Logger::warning(
+                QStringLiteral("[ConnectionHistory] A stream's line could not be written"));
+    };
 
     // Close a co-op backend's session host-side once its stream is over.
     //
@@ -2613,8 +3528,11 @@ int main(int argc, char* argv[])
     // down. Suppresses the slot's normal ended-cleanup (no Sunshine /cancel:
     // take-over and standby-restart both want the Sunshine session kept alive
     // for the /resume that follows). The host object self-deletes on exit.
-    auto detachWorkerSlot = [&g_Pool, &authManager, &g_StreamEnds](int i, bool takenOver,
-                                                                   bool sessionEnded = false) {
+    // @p takeoverDetail: what a take-over notice says beyond itself, in a booth
+    // whose streams have PINs (TakeoverNotice); empty everywhere else.
+    auto detachWorkerSlot = [&g_Pool, &authManager, &g_StreamEnds, &historyEnd, &boothPins,
+                             liveBoothKeys](int i, bool takenOver, bool sessionEnded = false,
+                                            const QJsonObject& takeoverDetail = QJsonObject()) {
         SessionPool::Slot& sl = g_Pool.at(i);
         StreamWorkerHost* old = g_Pool.workerAs<StreamWorkerHost>(i);
         const QString token = sl.sessionToken;
@@ -2632,23 +3550,34 @@ int main(int argc, char* argv[])
         sl.clientUniqueId.clear();
         sl.hostUuid.clear();
         sl.sessionToken.clear();
+        sl.owner = StreamOwner{};
         sl.appId = 0;
+        // A stream gone takes its PIN along; the standby leg of the same one keeps it.
+        boothPins.retainOnly(liveBoothKeys());
         if (onVirtualDisplay) VirtualDisplayJob::instance().releaseSoon();
+        if (g_RestoreKeptSoon && !VirtualDisplayJob::keptDisplay().isEmpty())
+            g_RestoreKeptSoon(kKeptReleaseGraceMs);
         if (!old) return static_cast<StreamWorkerHost*>(nullptr);
         // Whatever its worker does next, this stream was stopped here.
-        g_StreamEnds.end(old->streamId(), StreamEnds::State::Stopped,
-                         QDateTime::currentMSecsSinceEpoch());
+        const qint64 stoppedAt = QDateTime::currentMSecsSinceEpoch();
+        noteLanHttpStreamEnd(authManager, g_StreamEnds, old->streamId(), token, stoppedAt);
+        // A guest whose share the owner ended went by the owner's doing. Any
+        // other stop by this door is the viewer's own (quit, take-over, Leave),
+        // unless its caller said otherwise (noteEndedBy).
+        historyEnd(old->streamId(), sessionEnded ? ConnectionHistory::EndedBy::Admin
+                                                 : ConnectionHistory::EndedBy::Client);
+        g_StreamEnds.end(old->streamId(), StreamEnds::State::Stopped, stoppedAt);
         QObject::disconnect(old, &StreamWorkerHost::ended, nullptr, nullptr);
         QObject::connect(old, &StreamWorkerHost::ended, qApp, [token, &authManager]() {
             authManager.setSessionStreaming(token, false);
         });
-        // An invited player whose session the owner ended gets its own notice,
-        // so their page can explain what happened instead of showing a
-        // connection error.
+        // An invited player whose session the owner ended, or any viewer the
+        // tray disconnected, gets its own notice, so their page can explain
+        // what happened instead of showing a connection error.
         if (sessionEnded)
             old->notifySessionEnded();
         else if (takenOver)
-            old->notifyTakenOver();
+            old->notifyTakenOver(takeoverDetail);
         else
             old->requestQuit();
         return old;
@@ -2684,7 +3613,16 @@ int main(int argc, char* argv[])
     // The legacy in-process path (stream_worker_enabled off) is deliberately
     // not consulted: its globals are not cleared on every exit, and a stuck
     // "Streaming (1)" that no longer matches anything is worse than silence.
-    auto streamActivity = [&g_Pool, &authManager, &shareManager, &appSettings]() {
+    // The salt of the tray's stream ids (StreamActivity::instanceId): drawn once
+    // per run, so that an id of one run never names a stream of the next.
+    const QByteArray streamInstanceSalt = []() {
+        QByteArray salt(32, '\0');
+        for (char& c : salt)
+            c = static_cast<char>(QRandomGenerator::system()->bounded(256));
+        return salt;
+    }();
+    auto streamActivity = [&g_Pool, &authManager, &shareManager, &appSettings,
+                           &streamInstanceSalt]() {
         StreamActivity activity;
         activity.notify = appSettings.streamNotifications();
         QList<StreamSlotFacts> live;
@@ -2697,10 +3635,66 @@ int main(int argc, char* argv[])
             const SessionInfo session = authManager.sessionForToken(sl.sessionToken);
             QString name = session.machineName;
             if (name.isEmpty() && ShareManager::isPlayerSlot(i)) name = shareManager.name(i);
-            live.append({i, sl.sessionToken, name, session.isHost});
+            // Where it stands, for the tray: a TV by the address it is bound to.
+            const auto* worker = g_Pool.workerAs<StreamWorkerHost>(i);
+            live.append({i, sl.sessionToken, name, session.isHost,
+                         worker ? worker->streamId() : QString(),
+                         session.lanHttp ? session.boundIp : session.ip, session.lanHttp});
         }
-        activity.viewers = StreamActivity::viewersOf(live, kOwnerSlots);
+        activity.viewers = StreamActivity::viewersOf(live, kOwnerSlots, streamInstanceSalt);
+        // The TVs let in for a short while by a paired device, for the tray to
+        // tell once each (issue #42).
+        for (const AuthManager::ShortNotice& n : authManager.shortNotices())
+            activity.letIn.append({n.at, n.seq, n.tvAddress, n.approverName, n.endsAt});
         return activity;
+    };
+
+    // The tray's Disconnect (issue #42): the stream a line of its menu stands
+    // for, named by the id it was given for that one stream. A stale id (that
+    // stream ended, another took its slot) ends nothing. Both legs of an
+    // owner's stream go together, being one viewer; the session is not
+    // revoked, and the device may come back. Returns the slots stopped.
+    auto disconnectStream = [&g_Pool, &authManager, &detachWorkerSlot, &noteEndedBy,
+                             &streamInstanceSalt](const QString& instance) -> int {
+        if (instance.isEmpty()) return 0;
+        int target = -1;
+        for (int i = 0; i < g_Pool.size() && target < 0; ++i) {
+            const SessionPool::Slot& sl = g_Pool.at(i);
+            if (sl.worker.isNull() || sl.hostUuid != NativeHostBackend::hostUuid()) continue;
+            const auto* worker = g_Pool.workerAs<StreamWorkerHost>(i);
+            if (worker &&
+                StreamActivity::instanceId(streamInstanceSalt, i, worker->streamId()) == instance)
+                target = i;
+        }
+        if (target < 0) return 0;
+        const QString token = g_Pool.at(target).sessionToken;
+        const QString host = g_Pool.at(target).hostUuid;
+        const SessionInfo session = authManager.sessionForToken(token);
+        const QString kind = session.lanHttp ? QStringLiteral("LAN HTTP")
+                             : !session.isHost && StreamActivity::shownAddress(session.ip) ==
+                                                      QLatin1String("Internet")
+                                 ? QStringLiteral("Internet")
+                                 : QStringLiteral("HTTPS");
+        QVector<int> stopped{target};
+        if (!token.isEmpty())
+            for (int i = 0; i < g_Pool.size(); ++i)
+                if (i != target && !g_Pool.at(i).worker.isNull() && g_Pool.at(i).hostUuid == host &&
+                    g_Pool.at(i).sessionToken == token)
+                    stopped.append(i);
+        for (int i : std::as_const(stopped)) {
+            // The slot and the kind of link, never a name: who it was is the
+            // tray's to say.
+            Logger::info(QString("[TrayManager] Stream of slot %1 (%2) stopped from the tray")
+                             .arg(i)
+                             .arg(kind));
+            noteEndedBy(i, ConnectionHistory::EndedBy::Tray);
+            // An owner's viewer (a TV, a browser) is told before its channels
+            // close: its page says the stream was stopped on the host, not that
+            // the connection failed. A guest leaves as before, its join page
+            // the way back. The history keeps "tray", noted above.
+            detachWorkerSlot(i, false, i < kOwnerSlots);
+        }
+        return static_cast<int>(stopped.size());
     };
 
     // Tear the player workers of @p hostUuid down and revoke their shares.
@@ -2720,11 +3714,13 @@ int main(int argc, char* argv[])
     // The feed died three times running: its guests leave, and rejoin on
     // encoders of their own (their page's Join).
     QObject::connect(&sharedFeed, &SharedFeed::failedForGood, qApp,
-                     [&g_Pool, &detachWorkerSlot](const QSet<int>& guestSlots) {
+                     [&g_Pool, &detachWorkerSlot, &noteEndedBy](const QSet<int>& guestSlots) {
                          for (int slot : guestSlots)
                              if (slot >= kOwnerSlots && slot < kTotalSlots &&
-                                 g_Pool.at(slot).worker)
+                                 g_Pool.at(slot).worker) {
+                                 noteEndedBy(slot, ConnectionHistory::EndedBy::Server);
                                  detachWorkerSlot(slot, false, false);
+                             }
                      });
 
     // The owner picked another height for the guests' picture: the feed they
@@ -2751,6 +3747,17 @@ int main(int argc, char* argv[])
                          if (auto* worker = g_Pool.workerAs<StreamWorkerHost>(slot))
                              worker->setInputPolicy(gamepad, keyboardMouse, hid);
                      });
+
+    // The host's word on viewers' microphones (issue #69): this process's
+    // from the file, and each change given to every stream worker, which
+    // closes its own when refused. A worker joining the pool is given the
+    // state as it joins (below). Cleared before the pool goes away.
+    MicUplink::applyHostState(appSettings.viewerMicAllowed());
+    MicUplink::setHostStateElsewhere([&g_Pool](bool allowed) {
+        for (int slot = 0; slot < kTotalSlots; ++slot)
+            if (auto* worker = g_Pool.workerAs<StreamWorkerHost>(slot))
+                worker->setMicAllowed(allowed);
+    });
 
     // Suspend host polling whenever a relay is active, so we stop hammering
     // Sunshine's HTTP server while a stream is running (avoids wedging it and
@@ -2786,8 +3793,8 @@ int main(int argc, char* argv[])
     // a double Sunshine /cancel is harmless.
     const auto endStreamsOf = [&computerManager, &g_ActiveRelay, &g_ActiveMediaTrackRelay,
                                &g_ActiveStreamRelay, &g_ActiveSession, &g_ActiveClientUniqueId,
-                               &g_ActiveSessionToken, &g_ActiveHostUuid,
-                               &g_Pool](const QString& id) {
+                               &g_ActiveSessionToken, &g_ActiveHostUuid, &g_Pool,
+                               &noteEndedBy](const QString& id) {
         const bool everyone = id.isEmpty();
         const auto ofThatSession = [&id](const QString& token) {
             return AuthManager::isTokenOf(token, id);
@@ -2809,6 +3816,10 @@ int main(int argc, char* argv[])
             if (!w) continue;
             qInfo() << "[main] Revoke teardown: stopping stream worker (slot" << i
                     << ", uid=" << g_Pool.at(i).clientUniqueId << ")";
+            // The history says "Admin" for every stream ended this way: a
+            // revocation, and also a session that reached a fixed bound in the
+            // hourly purge. The log line of that purge says which it was.
+            noteEndedBy(i, ConnectionHistory::EndedBy::Admin);
             w->notifyRevoked();
         }
 
@@ -2873,14 +3884,205 @@ int main(int argc, char* argv[])
     };
     QObject::connect(&authManager, &AuthManager::streamingSessionRevoked, qApp, endStreamsOf);
 
+    // Whose ports this run walks (network/PortIdentity.h): settled here, before
+    // anything asks for one, and never again.
+    if (const QString said =
+            mw::portidentity::said(mw::portidentity::settle(appSettings.debugDevStandardPorts()));
+        !said.isEmpty())
+        qWarning().noquote() << "[Ports]" << said;
+    {
+        const quint16 base = mw::routerports::mediaBasePort(mw::portidentity::devPorts());
+        qInfo().noquote() << QStringLiteral("[Ports] Stream block: %1-%2")
+                                 .arg(base)
+                                 .arg(base + mw::routerports::kMediaPortCount - 1);
+    }
+    // The ports the router may forward, when the owner lists them
+    // (settings.json router_ports_allowed, network/AllowedPorts.h): read once,
+    // here, before anything asks a router or binds a shared port, against the
+    // ports this server really listens on. Refused whole on any doubt, said
+    // once with the rule it breaks; never mended.
+    {
+        using mw::routerports::Forbidden;
+        const QList<Forbidden> local = {
+            {httpPort, httpPort, QStringLiteral("this server's HTTP port")},
+            {httpsPort, httpsPort, QStringLiteral("this server's HTTPS port")},
+            {signalingPort, static_cast<quint16>(qMin(65535, signalingPort + 2)),
+             QStringLiteral("this server's signaling ports")},
+            {kSlotPlan.extraBase,
+             static_cast<quint16>(qMin(65535, kSlotPlan.extraBase + 2 * kSlotPlan.maxSlots - 1)),
+             QStringLiteral("this server's signaling ports")},
+        };
+        const mw::routerports::AllowedPorts allowed = mw::routerports::parseAllowedPorts(
+            appSettings.readAll().value(QLatin1String(mw::routerports::kAllowedKey)), local);
+        mw::routerports::setAllowedPorts(allowed);
+        if (allowed.state == mw::routerports::AllowedPorts::State::Invalid)
+            qWarning().noquote() << "[Ports]" << allowed.why
+                                 << "— the whole list is refused: nothing is asked of the router "
+                                    "until it is mended";
+        else if (allowed.valid())
+            qInfo().noquote() << "[Ports] The router may forward only the ports of"
+                              << mw::routerports::kAllowedKey << "(" << allowed.ports().size()
+                              << "ports); TCP 443 is never asked for";
+        // What an earlier list gave, which the settings still remember: this
+        // host's to take back from the router (RouterHoles' allowed())
+        QSet<uint16_t> remembered;
+        for (const quint16 p : appSettings.rememberedTunnelPorts())
+            remembered.insert(p);
+        for (const auto& slotPort : appSettings.rememberedMediaPorts())
+            remembered.insert(slotPort.second);
+        for (const int which : {RouterPortCore::kMuxStandard, RouterPortCore::kMuxBlock})
+            if (const quint16 p = appSettings.rememberedMuxPort(which)) remembered.insert(p);
+        mw::routerports::setRememberedForRemoval(remembered);
+    }
+
     InternetAccessManager internetAccess(&appSettings);
+    // What dials for the guard of TCP 443 (network/Tcp443Guard): it knows a
+    // connection of its own by asking the listener of the shared ports.
+    // Declared before the allocator, whose thread uses it until it stops.
+    mw::tcp443::Probe tcp443Probe(g_IceMux.tcp());
     // Every hole in the router, from one place: the tunnel's and each stream
     // slot's. Inert until a rendezvous line-up or a stream start asks for one,
     // and then only with UPnP on and Internet Access consented.
     RouterPortAllocator routerPorts(&appSettings);
+    // TCP 443 on the router, for a browser on a network that lets out nothing
+    // else (settings.json ice_tcp_443): asked for by the allocator once the
+    // streams' shared port has its TCP hole, at the address browsers reach
+    // this host at. What it leads to is told to the streams that start after.
+    routerPorts.setTcp443(&tcp443Probe, [&internetAccess]() { return internetAccess.publicIp(); });
+    QObject::connect(&routerPorts, &RouterPortAllocator::tcp443Changed, &app,
+                     [](quint16 leadsTo) { g_Tcp443LeadsTo = leadsTo; });
+    // Asked for only when a browser needs it: a stream whose browser's STUN
+    // probe got no answer (dropUdpRungsWhenBlocked), the tunnel's browser
+    // (ControlTunnel); kept while one is on it, a stream included.
+    g_RouterPorts443 = &routerPorts;
+    StreamWorkerHost::setOn443([](bool arrived) {
+        if (g_RouterPorts443) g_RouterPorts443->peer443(arrived);
+    });
     // The one UPnP discovery of the process: Internet Access reads the
     // gateway from the allocator rather than looking for it a second time.
     internetAccess.setRouterPorts(&routerPorts);
+
+    // The ports the streams share and their holes in the router
+    // (IceMuxPorts.h): the stream block's port is bound now, the conferencing
+    // port and the holes as the router answers. Not started: every stream
+    // binds a port of its own, as without the mux. Declared after the
+    // allocator, so that both are gone before it stops.
+    IceMuxRouter muxRouter(&routerPorts);
+    IceMuxPorts muxPorts(
+        g_IceMux, muxRouter,
+        IceMuxPorts::Policy{[&appSettings](int which) {
+                                QList<uint16_t> remembered;
+                                if (const quint16 port = appSettings.rememberedMuxPort(which))
+                                    remembered.append(port);
+                                const RouterPortCore::Request request = RouterPortCore::muxRequest(
+                                    mw::portidentity::devPorts(), which, remembered);
+                                return request.remembered + request.preferred;
+                            },
+                            // A conferencing port is for browsers on the Internet, and never a
+                            // DEV identity's (RouterPortPools.h).
+                            [&appSettings]() {
+                                return !mw::portidentity::devPorts() && !mw::edition::lanOnly() &&
+                                       appSettings.internetAccessEnabled();
+                            }});
+    // Declared after it, gone before it: nothing asks an object that is no more.
+    struct MuxPortsForgotten
+    {
+        ~MuxPortsForgotten() { g_StreamMuxPorts = nullptr; }
+    } muxPortsForgotten;
+    if (appSettings.iceUdpMux()) {
+        g_IceMux.setReporter([](const std::string& what) {
+            qWarning().noquote() << "[IceMux]" << QString::fromStdString(what);
+        });
+        g_IceMux.tcp().setReporter(
+            [](const std::string& what) {
+                qWarning().noquote() << "[IceMux]" << QString::fromStdString(what);
+            },
+            [](const std::string& what) {
+                qInfo().noquote() << "[IceMux]" << QString::fromStdString(what);
+            });
+        // A TCP connection for a stream's agent, from the thread that listens:
+        // handed to that stream's worker on this one. The mux and its threads
+        // are gone before the application is.
+        g_IceMux.tcp().setDeliver([](uint32_t feed, uint32_t number) {
+            QCoreApplication* here = QCoreApplication::instance();
+            if (!here) return;
+            QMetaObject::invokeMethod(
+                here, [feed, number]() { StreamWorkerHost::handMuxConnection(feed, number); },
+                Qt::QueuedConnection);
+        });
+        // The same, for one that names an agent of the entry link's tunnel,
+        // which lives in this process and takes it itself. No tunnel to take
+        // it: closed.
+        g_IceMux.tcp().setDeliverHere([](uint32_t feed, uint32_t number) {
+            QCoreApplication* here = QCoreApplication::instance();
+            if (!here) return;
+            QMetaObject::invokeMethod(
+                here,
+                [feed, number]() {
+                    if (g_ControlTunnel)
+                        g_ControlTunnel->takeSharedConnection(feed, number);
+                    else if (IceMux* mux = IceMux::shared())
+                        mux->tcp().letGo(number);
+                },
+                Qt::QueuedConnection);
+        });
+        QString why;
+        if (muxPorts.start(&why)) {
+            g_StreamMuxInUse = true;
+            g_StreamMuxPorts = &muxPorts;
+            IceMux::setShared(&g_IceMux);
+            routerPorts.setStreamMux([&g_IceMux](uint16_t port) { return g_IceMux.holds(port); });
+            muxRouter.attach(&muxPorts);
+            // On by default since 0.5.0: said once, with the port and the way
+            // to turn it off.
+            qInfo().noquote() << QStringLiteral(
+                                     "[IceMux] on: streams share UDP port %1; \"ice_udp_mux\": "
+                                     "false in settings.json turns it off")
+                                     .arg(g_IceMux.port(IceMux::kBlock));
+            // The bench key of a stream that refuses its shared ports
+            // (streaming/MuxRefuse.h): never on unnoticed.
+            if (appSettings.debugIceMuxRefuse())
+                qWarning().noquote()
+                    << "debug_ice_mux_refuse is on: every stream refuses the shared ports";
+            // A switch of the latency bench, in the environment, never for a
+            // user: MW_ICEMUX_STATS=1 logs what the mux did and what the
+            // process cost, every ten seconds (the workers, which inherit it,
+            // log the hop's delay).
+            if (qEnvironmentVariableIntValue("MW_ICEMUX_STATS") > 0) {
+                auto* every = new QTimer(&app);
+                QObject::connect(every, &QTimer::timeout, &app, [&g_IceMux] {
+                    const IceMux::Counters c = g_IceMux.counters();
+                    qint64 cpuMs = -1;
+#ifdef Q_OS_WIN
+                    FILETIME made, ended, kernel, user;
+                    if (GetProcessTimes(GetCurrentProcess(), &made, &ended, &kernel, &user)) {
+                        const auto ticks = [](const FILETIME& t) {
+                            return (static_cast<quint64>(t.dwHighDateTime) << 32) | t.dwLowDateTime;
+                        };
+                        cpuMs = static_cast<qint64>((ticks(kernel) + ticks(user)) / 10000);
+                    }
+#else
+                    // The processor time of this process, as POSIX counts it
+                    if (const std::clock_t used = std::clock(); used != std::clock_t(-1))
+                        cpuMs = static_cast<qint64>(used / (CLOCKS_PER_SEC / 1000));
+#endif
+                    qInfo().noquote()
+                        << QStringLiteral("[IceMux] stats read=%1 passed=%2 dropped=%3 lost=%4 "
+                                          "faults=%5 cpu=%6ms")
+                               .arg(c.read)
+                               .arg(c.passed)
+                               .arg(c.dropped)
+                               .arg(c.lost)
+                               .arg(c.faults)
+                               .arg(cpuMs);
+                });
+                every->start(10'000);
+            }
+        } else {
+            qWarning().noquote() << "[IceMux] the streams share no port:" << why
+                                 << "— each stream binds its own";
+        }
+    }
     GeoIpService geoIpService(&appSettings);
     UpdateChecker updateChecker(QCoreApplication::applicationVersion(),
                                 appSettings.updateRelayAllowed());
@@ -2891,6 +4093,73 @@ int main(int argc, char* argv[])
     // leave this machine.
     SessionMetrics sessionMetrics(QCoreApplication::applicationVersion(),
                                   appSettings.sessionMetricsAllowed());
+
+    // The names every scrubbed log replaces (LogScrubber): the hosts, this PC,
+    // the instance and the account the server runs as. Shared by the "Download
+    // logs" archive and the error reports, which add the hosts' app titles.
+    auto scrubNames = [&computerManager, &appSettings]() {
+        LogScrubber::Names names;
+        // This PC: its names, and every interface's address, so its own LAN,
+        // Tailscale and virtual adapters read as {A}.
+        names.thisMachine.names << AppSettings::machineName() << QSysInfo::machineHostName();
+        for (const QHostAddress& a : QNetworkInterface::allAddresses())
+            names.thisMachine.addresses << a.toString();
+        for (const QJsonValue& h : computerManager.getHostsJson()) {
+            const NvComputer* c =
+                computerManager.getHost(h.toObject().value(QStringLiteral("uuid")).toString());
+            if (!c) continue;
+            LogScrubber::Machine m;
+            m.names << c->name << c->customName;
+            for (const NvAddress* a :
+                 {&c->activeAddress, &c->localAddress, &c->remoteAddress, &c->manualAddress})
+                if (!a->isNull()) m.addresses << a->address();
+            // The host that is this PC is {A} too.
+            if (c->isLocalMachine()) {
+                names.thisMachine.names << m.names;
+                names.thisMachine.addresses << m.addresses;
+            } else {
+                names.hosts << m;
+            }
+        }
+        names.instance = appSettings.instanceName();
+        names.user = qEnvironmentVariable("USERNAME", qEnvironmentVariable("USER"));
+        return names;
+    };
+    // Error reports (0.5.0): the error lines of a stream that went wrong, sent
+    // once it has ended, scrubbed as the archive is. Same switch and same rule
+    // as the census above — see ErrorReports.h for what leaves and when.
+    // The archive's names, plus what leaves without anyone reading it first:
+    // the hosts' app titles, the paired devices' names and the guests' names.
+    auto reportNames = [scrubNames, &computerManager, &authManager, &shareManager]() {
+        LogScrubber::Names names = scrubNames();
+        for (const QJsonValue& h : computerManager.getHostsJson()) {
+            const NvComputer* c =
+                computerManager.getHost(h.toObject().value(QStringLiteral("uuid")).toString());
+            if (!c) continue;
+            for (const NvApp& app : c->appList)
+                names.apps << app.name();
+        }
+        for (const SessionInfo& s : authManager.sessions()) {
+            names.devices << s.machineName;
+            names.cities << s.city;
+        }
+        for (const ShareManager::SlotStatus& st : shareManager.status())
+            names.guests << st.name;
+        return names;
+    };
+    ErrorReports errorReports(QCoreApplication::applicationVersion(),
+                              appSettings.errorReportsAllowed(), reportNames);
+    errorReports.attach(Logger::instance());
+
+    // "Send feedback" (server settings): the owner's message to the moderators,
+    // through our relay on the rendezvous' host. Nothing leaves until the owner
+    // presses Send; see Feedback.h for what leaves then.
+    Feedback feedback(QCoreApplication::applicationVersion(), mw::edition::isDev());
+
+    QObject::connect(&sessionMetrics, &SessionMetrics::sessionEnded, &errorReports,
+                     &ErrorReports::streamEnded);
+    QObject::connect(&sessionMetrics, &SessionMetrics::sessionFailed, &errorReports,
+                     &ErrorReports::streamFailed);
 
     // Keep the release cache warm on our own clock instead of on client traffic.
     // statusJson() is stale-while-revalidate: the caller that finds the cache
@@ -3058,8 +4327,8 @@ int main(int argc, char* argv[])
         return HttpResponse::json(obj);
     });
 
-    server.router()->post("/api/metrics/reporting", [&appSettings, &updateChecker,
-                                                     &sessionMetrics](const HttpRequest& req) {
+    server.router()->post("/api/metrics/reporting", [&appSettings, &updateChecker, &sessionMetrics,
+                                                     &errorReports](const HttpRequest& req) {
         if (!req.isLocal) return HttpResponse::error(403, "Host-local decision");
 
         const QJsonObject body = QJsonDocument::fromJson(req.body).object();
@@ -3071,6 +4340,7 @@ int main(int argc, char* argv[])
         // counted, and must not have to restart to be sure of it.
         updateChecker.setRelayEnabled(appSettings.updateRelayAllowed());
         sessionMetrics.setEnabled(appSettings.sessionMetricsAllowed());
+        errorReports.setEnabled(appSettings.errorReportsAllowed());
         qInfo() << "[metrics] statistics reporting" << (enabled ? "on" : "off");
 
         QJsonObject obj;
@@ -3100,8 +4370,8 @@ int main(int argc, char* argv[])
         return HttpResponse::json(obj);
     });
 
-    server.router()->post("/api/metrics/consent", [&appSettings, &updateChecker,
-                                                   &sessionMetrics](const HttpRequest& req) {
+    server.router()->post("/api/metrics/consent", [&appSettings, &updateChecker, &sessionMetrics,
+                                                   &errorReports](const HttpRequest& req) {
         if (!req.isLocal) return HttpResponse::error(403, "Host-local decision");
 
         const QJsonObject body = QJsonDocument::fromJson(req.body).object();
@@ -3126,6 +4396,7 @@ int main(int argc, char* argv[])
         // counted, and someone who said yes should not have to restart to be.
         updateChecker.setRelayEnabled(appSettings.updateRelayAllowed());
         sessionMetrics.setEnabled(appSettings.sessionMetricsAllowed());
+        errorReports.setEnabled(appSettings.errorReportsAllowed());
         qInfo() << "[metrics] statistics consent" << (granted ? "granted" : "denied") << "via"
                 << source;
 
@@ -3169,6 +4440,31 @@ int main(int argc, char* argv[])
 
     registerHostRoutes(server, computerManager);
     registerHostAppRoutes(server, appSettings);
+
+    // Links straight to one app of one host (issue #63): kept beside
+    // settings.json, so a --dev instance keeps its own.
+    AppLinkStore appLinks(QFileInfo(appSettings.filePath()).absolutePath() + QLatin1Char('/') +
+                          AppLinkStore::fileName());
+    appLinks.load();
+    registerAppLinkRoutes(*server.router(), appLinks,
+                          {[&computerManager](const QString& uuid) {
+                               std::optional<QVector<NvApp>> apps;
+                               if (NvComputer* host = computerManager.getHost(uuid))
+                                   apps = host->appList;
+                               return apps;
+                           },
+                           [&computerManager](const QString& uuid) {
+                               const std::unique_ptr<IStreamBackend> backend =
+                                   computerManager.backendForHost(uuid);
+                               return !backend || backend->capabilities().multiUser;
+                           }});
+    QObject::connect(&computerManager, &ComputerManager::appListRefreshed, &app,
+                     [&appLinks](const QString& uuid, const QVector<NvApp>& previous,
+                                 const QVector<NvApp>& current) {
+                         appLinks.reconcile(uuid, previous, current);
+                     });
+    QObject::connect(&computerManager, &ComputerManager::hostForgotten, &app,
+                     [&appLinks](const QString& uuid) { appLinks.purgeHost(uuid); });
     // The game launchers installed on this PC get a card each, the first start
     // after an install or an update (as Sunshine's installer gives Steam one).
     seedDetectedLaunchers(appSettings);
@@ -3180,9 +4476,11 @@ int main(int argc, char* argv[])
     server.router()->get("/api/hosts/:id/stream-state", [&g_StreamEnds](const HttpRequest& req) {
         const StreamEnds::Entry e =
             g_StreamEnds.find(req.queryParams.value("stream"), QDateTime::currentMSecsSinceEpoch());
-        const bool asker = e.hostUuid == req.pathParams.value("id") &&
-                           !ShareManager::isPlayerSlot(e.slot) &&
-                           e.sessionToken == HttpServer::sessionTokenFromRequest(req);
+        // A TV on plain HTTP is told apart by its own key, and an empty one is
+        // nobody's there: never the stream of a page on this machine.
+        const bool asker = StreamEnds::askedByItsPage(
+            e, req.pathParams.value("id"), ShareManager::isPlayerSlot(e.slot),
+            HttpServer::streamTokenFromRequest(req), req.lanHttp);
         // The sign-in screen's: whether its user signed in through it is read
         // now (StreamEnds::nameFor).
         return HttpResponse::json(QJsonObject{
@@ -3190,6 +4488,137 @@ int main(int argc, char* argv[])
                                                          RemoteDesktopReturn::backOnScreenNow())
                             : StreamEnds::name(StreamEnds::State::Unknown)}});
     });
+
+    // ── A booth's take-over gate (booth_stream_pin, issue #68) ───────────────
+    // The machine a stream's owner streams from, as a prompt or a notice names
+    // it. Never the session's token.
+    const auto boothOwnerName = [&authManager](const StreamOwner& owner) -> QString {
+        switch (owner.kind) {
+        case StreamOwner::Kind::Session: return authManager.sessionMachineName(owner.token);
+        case StreamOwner::Kind::ThisMachine: return QSysInfo::machineHostName();
+        case StreamOwner::Kind::Unknown: break;
+        }
+        return QString();
+    };
+    // When somebody last used the streams of @p keys on @p hostUuid: their own
+    // input, or their start until there is some, and the input of the guests
+    // on that host, which only counts once their level let it through (their
+    // arrival does not). 0 when none of them is there.
+    const auto boothLastActivity =
+        [&g_Pool, isOwnerSlot, boothStreamKey](const QString& hostUuid, const QSet<QString>& keys) {
+            qint64 last = 0;
+            for (int i = 0; i < g_Pool.size(); ++i) {
+                const SessionPool::Slot& sl = g_Pool.at(i);
+                if (!g_Pool.live(i) || sl.hostUuid != hostUuid) continue;
+                const auto* w = g_Pool.workerAs<StreamWorkerHost>(i);
+                if (!w) continue;
+                if (!isOwnerSlot(i))
+                    last = qMax(last, w->lastInputMs());
+                else if (keys.contains(boothStreamKey(sl)))
+                    last = qMax(last, qMax(w->createdMs(), w->lastInputMs()));
+            }
+            return last;
+        };
+    // What the gate says of a request on @p hostUuid, and whose stream is in
+    // the way when it is someone else's.
+    struct BoothCall
+    {
+        BoothGate::Decision decision;
+        StreamOwner requester;
+        BoothTakeover target; ///< the first stream of someone else's in reach
+    };
+    // The streams of @p hostUuid a request reaches are every owner stream up
+    // there, a start let through a moment ago that is not up yet, and the
+    // stream this process runs itself when streams do not run in workers;
+    // @p reaches leaves out one the request cannot touch (a slot as a start
+    // would leave it, an index of -1 for the two not in a slot).
+    const auto boothGate =
+        [&g_Pool, &appSettings, &boothPendingStarts, &g_ActiveRelay, &g_ActiveMediaTrackRelay,
+         &g_ActiveStreamRelay, &g_ActiveHostUuid, &g_ActiveSessionToken, &g_ActiveClientUniqueId,
+         isOwnerSlot, boothStreamKey, boothOwnerName, boothLastActivity](
+            const HttpRequest& req, const QString& hostUuid, BoothGate::Action action,
+            const std::function<bool(const SessionPool::Slot&, int)>& reaches) {
+            BoothCall call;
+            call.requester =
+                StreamOwner::of(req.isThisMachine, HttpServer::streamTokenFromRequest(req));
+            BoothGate::Input in;
+            in.keyOn = req.boothPin;
+            in.requester = call.requester;
+            in.action = action;
+            in.nowMs = QDateTime::currentMSecsSinceEpoch();
+            in.idleMinutes = appSettings.boothTakeoverIdleMinutes();
+            QList<int> apps;
+            const auto add = [&in, &apps, &boothStreamKey](const SessionPool::Slot& sl, int slot) {
+                in.inReach.append({sl.owner, boothStreamKey(sl), slot});
+                apps.append(sl.appId);
+            };
+            for (int i = 0; in.keyOn && i < g_Pool.size(); ++i) {
+                const SessionPool::Slot& sl = g_Pool.at(i);
+                if (isOwnerSlot(i) && g_Pool.live(i) && sl.hostUuid == hostUuid && reaches(sl, i))
+                    add(sl, i);
+            }
+            for (const BoothPendingStart& p : boothPendingStarts) {
+                if (!in.keyOn || p.hostUuid != hostUuid || in.nowMs - p.sinceMs > kBoothPendingMs)
+                    continue;
+                SessionPool::Slot pending;
+                pending.hostUuid = p.hostUuid;
+                pending.appId = p.appId;
+                pending.clientUniqueId = p.clientUniqueId;
+                pending.owner = p.owner;
+                if (reaches(pending, -1)) add(pending, -1);
+            }
+            if (in.keyOn && g_ActiveHostUuid == hostUuid &&
+                (g_ActiveRelay || g_ActiveMediaTrackRelay || g_ActiveStreamRelay)) {
+                // Who started it was never kept: its session, or nobody known.
+                SessionPool::Slot inProcess;
+                inProcess.hostUuid = hostUuid;
+                inProcess.clientUniqueId = g_ActiveClientUniqueId;
+                inProcess.sessionToken = g_ActiveSessionToken;
+                inProcess.owner = StreamOwner::of(false, g_ActiveSessionToken);
+                if (reaches(inProcess, -1)) add(inProcess, -1);
+            }
+
+            QSet<QString> others;
+            for (int k = 0; k < in.inReach.size(); ++k) {
+                if (in.inReach.at(k).owner.sameAs(call.requester)) continue;
+                if (others.isEmpty()) {
+                    call.target.hostUuid = hostUuid;
+                    call.target.streamKey = in.inReach.at(k).key;
+                    call.target.ownerName = boothOwnerName(in.inReach.at(k).owner);
+                    call.target.appId = apps.at(k);
+                }
+                others.insert(in.inReach.at(k).key);
+            }
+            in.lastActivityMs = boothLastActivity(hostUuid, others);
+            call.decision = BoothGate::decide(in);
+            if (!others.isEmpty())
+                qInfo() << "[Booth] A request on host" << hostUuid
+                        << "reaching another's stream:" << BoothGate::whyName(call.decision.why);
+            return call;
+        };
+    // The answer to give when the gate does not let a request through as it
+    // is: nullopt when it goes on, the PIN it needed having held (and moved).
+    const auto boothRefusal =
+        [&boothTakeover](const HttpRequest& req, const QJsonObject& body, const BoothCall& call,
+                         BoothGate::Action action) -> std::optional<HttpResponse> {
+        if (call.decision.allowed()) return std::nullopt;
+        if (call.decision.verdict == BoothGate::Verdict::NeedPin && boothTakeover)
+            return boothTakeover(req, body, call.target);
+        return HttpResponse::json(QJsonObject{{QStringLiteral("error"), call.decision.code()}},
+                                  call.decision.status(action));
+    };
+
+    // What the owner of a stream the gate let go is told beyond "taken over":
+    // with its PIN, or after the idle time, and by which machine. Nothing when
+    // it was not someone else's, or this machine took it.
+    const auto boothNoticeFor = [&appSettings, boothOwnerName](const BoothCall& call) {
+        const QString by = boothOwnerName(call.requester);
+        if (call.decision.verdict == BoothGate::Verdict::NeedPin)
+            return TakeoverNotice::withPin(by);
+        if (call.decision.verdict == BoothGate::Verdict::AllowIdle)
+            return TakeoverNotice::afterIdle(by, appSettings.boothTakeoverIdleMinutes());
+        return QJsonObject();
+    };
 
     // Phase 5: Start streaming — launch app + RTSP handshake
     const auto startHost = [&computerManager, signalingPort, &g_ActiveRelay, &g_ActiveStreamRelay,
@@ -3200,8 +4629,10 @@ int main(int argc, char* argv[])
                             &g_StreamEnds, &dropPendingHostCancel, &detachWorkerSlot,
                             &quitsPerDevice, &quitDeviceApp, &releaseSeatIfIdle, &slotSignalingPort,
                             &slotWsPath, &anyOtherSlotLive, &reapCoopSession, &server, &appSettings,
-                            &authManager, &sessionMetrics, &routerPorts,
-                            stunServer](const HttpRequest& req, ResponseCallback respond) {
+                            &authManager, &sessionMetrics, &routerPorts, stunServer, &historyBegin,
+                            &historyEnd, &boothGate, &boothRefusal, &boothNoticeFor,
+                            &boothPendingStarts,
+                            &boothPendingSeq](const HttpRequest& req, ResponseCallback respond) {
         QString uuid = req.pathParams.value("id");
         if (uuid.isEmpty()) {
             respond(HttpResponse::error(400, "Missing host ID"));
@@ -3215,7 +4646,67 @@ int main(int argc, char* argv[])
         }
 
         QJsonDocument doc = QJsonDocument::fromJson(req.body);
-        QJsonObject body = doc.object();
+        // Read, never changed: a non-const operator[] would add a key that is
+        // absent, and the next contains() would see a choice nobody made.
+        const QJsonObject body = doc.object();
+
+        // A TV on plain HTTP (issue #42, server/LanHttp.h). Its token is its
+        // slot's session from here on: what a revocation cuts and what its
+        // stream socket is opened with. It streams this machine's own host
+        // only, on Windows; once, never the sign-in screen, never as a second
+        // leg, and never in place of another device: a key that travels in
+        // clear must not end someone else's stream (Q1). The owner's own
+        // devices still take over a TV's.
+        const QString lanHttpToken =
+            req.lanHttp ? HttpServer::streamTokenFromRequest(req) : QString();
+        if (req.lanHttp) {
+            QString refusal;
+            int status = 403;
+            if (lanHttpToken.isEmpty()) {
+                refusal = QStringLiteral("authentication_required");
+                status = 401;
+            } else if (!LanHttp::hostAllowed(
+                           host->uuid, host->backendType, NativeHostBackend::hostUuid(),
+                           NativeHostBackend::typeName(), LanHttp::kStreamsThisPc)) {
+                // This machine's own host, on Windows, and no other: the gate
+                // already said so (HttpServer::serveLanHttp), and it is said
+                // again where the stream starts.
+                refusal = QStringLiteral("plain_http_this_pc_only");
+            } else if (host->backendType == NativeHostBackend::typeName() &&
+                       body["appId"].toInt(0) == NativeHostBackend::signInScreenAppId()) {
+                refusal = QStringLiteral("sign_in_screen_not_over_plain_http");
+            } else if (body["standby"].toBool(false)) {
+                refusal = QStringLiteral("standby_not_over_plain_http");
+            } else if (!appSettings.streamWorkerEnabled()) {
+                // Its limits are the worker's to keep (plainHttp): no stream
+                // of it runs in this process.
+                refusal = QStringLiteral("needs_stream_worker");
+            } else {
+                for (int i = 0; i < g_Pool.size() && refusal.isEmpty(); ++i) {
+                    if (!g_Pool.live(i)) continue;
+                    const SessionPool::Slot& sl = g_Pool.at(i);
+                    const bool mine = sl.sessionToken == lanHttpToken;
+                    // Its stream of another host: one stream per TV.
+                    if (mine && sl.hostUuid != host->uuid) {
+                        refusal = QStringLiteral("one_stream_per_device");
+                        status = 409;
+                    }
+                    // Another device of the owner on this host (an invited
+                    // player's slot is never taken over by a launch).
+                    const bool ownerSlot = i < kOwnerSlots || i >= kTotalSlots;
+                    if (!mine && ownerSlot && sl.hostUuid == host->uuid) {
+                        refusal = QStringLiteral("in_use_elsewhere");
+                        status = 409;
+                    }
+                }
+            }
+            if (!refusal.isEmpty()) {
+                Logger::info(QString("[LanHttp] Stream refused for %1: %2")
+                                 .arg(LanHttp::normalizePeer(req.clientAddress), refusal));
+                respond(HttpResponse::json(QJsonObject{{"error", refusal}}, status));
+                return;
+            }
+        }
 
         // The console's sign-in screen (RemoteDesktopReturnPolicy), asked here
         // again since this is where its stream starts: offered by this
@@ -3224,19 +4715,58 @@ int main(int argc, char* argv[])
         // launcher runs one sign-in screen worker at a time).
         const bool signInStream = host->backendType == NativeHostBackend::typeName() &&
                                   body["appId"].toInt(0) == NativeHostBackend::signInScreenAppId();
+        quint64 signInReservationId = 0; // set once the gate below lets it through
         if (signInStream) {
             // Only a worker the launcher starts in sign-in screen mode streams
             // it: never a session in this process.
             QString refusal = RemoteDesktopReturn::instance().signInRefusal(req.adminLocked);
             if (refusal.isEmpty() && !appSettings.streamWorkerEnabled())
                 refusal = QStringLiteral("streams run in this process (stream_worker_enabled)");
+            // One stream of it at a time, and only its own device takes it
+            // over (a reload, a second tab): asked here, before anything of
+            // the live one is touched. The device is the authenticated
+            // session the server holds, never the page's word.
+            bool signInTakeOver = false;
+            const QString requester = HttpServer::streamTokenFromRequest(req);
+            if (refusal.isEmpty()) {
+                for (int i = 0; i < g_Pool.size() && refusal.isEmpty(); ++i) {
+                    const SessionPool::Slot& sl = g_Pool.at(i);
+                    if (!g_Pool.live(i) || sl.hostUuid != host->uuid ||
+                        sl.appId != NativeHostBackend::signInScreenAppId())
+                        continue;
+                    refusal = RemoteDesktopReturnPolicy::signInTakeOverRefusal(
+                        true, sl.sessionToken, requester);
+                    signInTakeOver = refusal.isEmpty();
+                }
+            }
+            // One let through a moment ago whose worker is not in its slot
+            // yet holds it the same way: the live check above cannot see it.
+            if (refusal.isEmpty())
+                refusal = RemoteDesktopReturnPolicy::signInReservedRefusal(
+                    g_SignInReservation, host->uuid, QDateTime::currentMSecsSinceEpoch(),
+                    requester);
             if (!refusal.isEmpty()) {
                 qInfo().noquote() << "[signin] a stream of this PC's sign-in screen refused:"
                                   << refusal;
+                // Somebody signed in on the PC: the page says it in its own
+                // words, and nothing more (who, or which session, stays here).
+                if (refusal == QLatin1String(RemoteDesktopReturnPolicy::kSomebodySignedIn) &&
+                    !req.adminLocked) {
+                    respond(HttpResponse::error(
+                        409,
+                        QString::fromLatin1(RemoteDesktopReturnPolicy::kSomebodySignedInCode)));
+                    return;
+                }
                 respond(HttpResponse::error(
                     req.adminLocked ? 403 : 409,
                     QStringLiteral("This PC's sign-in screen cannot be streamed: ") + refusal));
                 return;
+            }
+            if (signInTakeOver) {
+                // The id is the short one the audit lines already carry.
+                qInfo().noquote()
+                    << "[signin] taken over by the same device (device"
+                    << sanitizeClientUniqueId(body["client_uniqueid"].toString()).left(8) + ")";
             }
             if (body["standby"].toBool(false)) {
                 respond(HttpResponse::json(
@@ -3245,6 +4775,11 @@ int main(int argc, char* argv[])
                     200));
                 return;
             }
+            // Held for this device from here until its worker is in its slot
+            // or failed to start (startWorker below), or it lapses.
+            g_SignInReservation = {host->uuid, requester, QDateTime::currentMSecsSinceEpoch(),
+                                   ++g_SignInReservationSeq};
+            signInReservationId = g_SignInReservation.id;
         }
 
         // ── Worker mode + slot selection ───────────────────────────────────────
@@ -3317,6 +4852,48 @@ int main(int argc, char* argv[])
             return backendConcurrentApps && g_Pool.live(i) && g_Pool.at(i).hostUuid == uuid &&
                    g_Pool.at(i).appId != 0 && g_Pool.at(i).appId != reqAppId;
         };
+
+        // ── A booth's stream PINs (booth_stream_pin, issue #68) ────────────────
+        // Someone else's stream on this host stays theirs: a start that would
+        // end, replace or share it needs its PIN, unless the gate says
+        // otherwise (BoothGate). Asked before anything is counted, claimed or
+        // torn down; the start then holds its place until it answers.
+        QJsonObject boothNotice; // what the owners of the streams let go are told
+        StreamOwner boothRequester;
+        QList<int> boothTakes; // their slots the gate counted, all ended below
+        if (req.boothPin) {
+            const BoothGate::Action action =
+                standby                                            ? BoothGate::Action::Standby
+                : !body.value("reconnect_of").toString().isEmpty() ? BoothGate::Action::Reconnect
+                : body.value("transport_index").toInt(0) > 0       ? BoothGate::Action::Fallback
+                                                                   : BoothGate::Action::Fresh;
+            // Every owner stream of this host, but one this start leaves beside
+            // it: another device's own session upstream, or another app where
+            // apps run side by side.
+            const QString device = sanitizeClientUniqueId(reqDevice);
+            const BoothCall call =
+                boothGate(req, uuid, action, [&](const SessionPool::Slot& sl, int) {
+                    if (backendIsMultiUser && !sl.clientUniqueId.isEmpty() &&
+                        sl.clientUniqueId != device)
+                        return false;
+                    return !(backendConcurrentApps && sl.appId != 0 && sl.appId != reqAppId);
+                });
+            if (auto refused = boothRefusal(req, body, call, action)) {
+                respond(*refused);
+                return;
+            }
+            boothNotice = boothNoticeFor(call);
+            boothRequester = call.requester;
+            boothTakes = call.decision.othersSlots;
+            // In reach of the next start from here until this one answers.
+            const quint64 pendingId = ++boothPendingSeq;
+            boothPendingStarts.insert(pendingId, {uuid, reqAppId, device, call.requester,
+                                                  QDateTime::currentMSecsSinceEpoch()});
+            respond = [respond, pendingId, &boothPendingStarts](HttpResponse r) {
+                boothPendingStarts.remove(pendingId);
+                respond(std::move(r));
+            };
+        }
 
         // How many devices this host already carries, counted by device rather
         // than by slot: the owner's standby slot is the same viewer as its
@@ -3407,8 +4984,9 @@ int main(int argc, char* argv[])
             if (lost.state != StreamEnds::State::Crashed)
                 refused = QStringLiteral("that stream did not crash (%1)")
                               .arg(StreamEnds::name(lost.state));
-            else if (lost.hostUuid != uuid || ShareManager::isPlayerSlot(lost.slot) ||
-                     lost.sessionToken != HttpServer::sessionTokenFromRequest(req))
+            else if (!StreamEnds::askedByItsPage(lost, uuid, ShareManager::isPlayerSlot(lost.slot),
+                                                 HttpServer::streamTokenFromRequest(req),
+                                                 req.lanHttp))
                 refused = QStringLiteral("that stream was not this page's");
             for (int i = 0; refused.isEmpty() && i < kOwnerSlots; ++i) {
                 if (!g_Pool.live(i) || g_Pool.at(i).hostUuid != uuid) continue;
@@ -3459,7 +5037,7 @@ int main(int argc, char* argv[])
         // newcomer /resumes). A STANDBY launch tears down only its own slot's
         // remnant and leaves the live stream untouched.
         //
-        // Player slots (2..4) are never touched here: an owner relaunch — a
+        // Player slots (2..5) are never touched here: an owner relaunch — a
         // quality switch, a transport fallback — must leave invited players
         // streaming. Only an explicit Stop ends their session.
         StreamWorkerHost* previousWorker = nullptr;
@@ -3481,14 +5059,27 @@ int main(int argc, char* argv[])
                 // Reclaiming it would end a stream the user is still watching in
                 // another tab, which is exactly what the take-over must not do.
                 if (slotStreamsAnotherApp(i)) continue;
-                StreamWorkerHost* w = detachWorkerSlot(i, true);
+                // Its owner told why, when the booth's gate let it go.
+                const QJsonObject detail =
+                    g_Pool.at(i).owner.sameAs(boothRequester) ? QJsonObject() : boothNotice;
+                StreamWorkerHost* w = detachWorkerSlot(i, true, false, detail);
                 // Serialize the new worker behind whichever child still holds
                 // the ports for the slot we are about to use.
                 if (i == reqSlot) previousWorker = w;
             }
             // Slot claimed above kOwnerSlots (a second host): only its own
             // remnant is in the way.
-            if (reqSlot >= kOwnerSlots) previousWorker = detachWorkerSlot(reqSlot, true);
+            if (reqSlot >= kOwnerSlots)
+                previousWorker = detachWorkerSlot(
+                    reqSlot, true, false,
+                    g_Pool.at(reqSlot).owner.sameAs(boothRequester) ? QJsonObject() : boothNotice);
+            // A booth: whatever of someone else's the gate let this start
+            // through on ends with it, a stream of theirs beside slots 0 and 1
+            // too, its owner told why. What was protected is what is taken.
+            for (const int i : boothTakes) {
+                if (!g_Pool.live(i) || g_Pool.at(i).hostUuid != uuid) continue;
+                detachWorkerSlot(i, true, false, boothNotice);
+            }
         }
         if (!standby && g_ActiveRelay) {
             DataChannelRelay* old = g_ActiveRelay;
@@ -3535,18 +5126,12 @@ int main(int argc, char* argv[])
 
         // Identify the authenticated session behind this stream. Remote clients
         // send the mw_session cookie; empty for localhost (no session row to flag).
-        QString sessionToken;
-        {
-            const QString cookie = req.headers.value("cookie");
-            const auto cookies = cookie.split(';');
-            for (const QString& c : cookies) {
-                const QString t = c.trimmed();
-                if (t.startsWith("mw_session=", Qt::CaseInsensitive)) {
-                    sessionToken = t.mid(QStringLiteral("mw_session=").length());
-                    break;
-                }
-            }
-        }
+        // A TV on plain HTTP: its own key, never a mw_session (HttpServer kept
+        // nothing else on its request).
+        const QString sessionToken = HttpServer::streamTokenFromRequest(req);
+        // And who that is, for the slot to keep: this machine, that session, or
+        // Unknown — never "this machine" read off an empty token.
+        const StreamOwner streamOwner = StreamOwner::of(req.isThisMachine, sessionToken);
 
         // ── Per-request streaming settings ─────────────────────────────────────
         // The browser sends its per-browser preferences (from localStorage)
@@ -3797,6 +5382,10 @@ int main(int argc, char* argv[])
         const NetClassify::Kind clientKind = streamClientKind(req);
         const bool clientSameNetwork =
             streamClientSameNetwork(req, clientKind, {routerPorts.publicIp()});
+        // Its line in the connection history, once its picture starts.
+        ConnectionHistory::Entry historyLine;
+        historyLine.address = AuthManager::cleanClientAddress(req.clientAddress);
+        historyLine.internet = streamFromInternet(req, clientKind);
 
         // ── Session census ─────────────────────────────────────────────────────
         // The shape of this session, for the aggregate counts (SessionMetrics.h:
@@ -3900,6 +5489,15 @@ int main(int argc, char* argv[])
             }
         }
         dropUdpRungsWhenBlocked(transportChain, body, clientKind, req.viaTunnel);
+        const bool wants443 = streamWants443(body, clientKind, req.viaTunnel);
+        // A TV on plain HTTP (issue #42): its page has no WebCodecs, so the
+        // picture goes to a <video> element, and its input travels on that
+        // stream's data channel. Never the WebSocket relay, which would carry
+        // input on another socket, and never a DataChannel video it cannot
+        // decode.
+        if (req.lanHttp)
+            transportChain.removeIf(
+                [](const QString& m) { return !m.startsWith(QLatin1String("webrtc-media-")); });
 
         qInfo() << "[Session] Transport chain:" << transportChain
                 << "requested index=" << reqTransportIndex;
@@ -4121,8 +5719,7 @@ int main(int argc, char* argv[])
             // nothing to a browser that reached us through the rendezvous.
             s->setTunnelArrival(req.viaTunnel);
             s->setStreamRelayPort(signalingPort + 1);
-            s->setMediaPort(appSettings.mediaBasePort());
-            s->setMediaBasePort(appSettings.mediaBasePort());
+            s->setMediaPort(slotMediaPort(0));
             s->setTransportMode(transportMode); // Full mode for response
             s->setEnableIceTcp(iceTcp);
             s->setIceTcpPassive(AppSettings().iceTcpPassive());
@@ -4131,6 +5728,7 @@ int main(int argc, char* argv[])
             s->setMuteHostAudio(reqMuteHost);
             s->setAudioSource(reqAudioSource);
             s->setMicRequested(reqMic);
+            s->setMicAllowed(appSettings.viewerMicAllowed());
             s->setMicDevice(appSettings.micDevice());
             s->setClientUniqueId(reqClientUniqueId);
             // The browser opts in: it decodes through a gap rather than asking
@@ -4168,6 +5766,9 @@ int main(int argc, char* argv[])
             s->setFollowDisplayShape(body["follow_display_shape"].toBool(false));
             // The viewer's codec is "Auto", whatever codec the browser named.
             s->setCodecAuto(body["codec_auto"].toBool(false));
+            // The viewer's bitrate is "Auto": it follows a frame streamed
+            // smaller than asked. One set by hand stays the one set.
+            s->setBitrateFollowsFrame(reqBitrateAuto);
             s->setFrameFit(reqFitBox, reqAllowUpscale, reqMatchDisplay, reqFallbackW, reqFallbackH);
             s->setClientKind(clientKind);
             s->setClientSameNetwork(clientSameNetwork);
@@ -4313,6 +5914,9 @@ int main(int argc, char* argv[])
             // The viewer's microphone; the device it plays into travels with
             // the other settings a SYSTEM worker cannot read (StreamWorkerHost).
             cfg["mic"] = reqMic;
+            // The administrator's word on it (issue #69): a SYSTEM worker reads
+            // another account's settings.json, so it travels here too.
+            cfg["micAllowed"] = appSettings.viewerMicAllowed();
             // The browser's opt-in to decode through a gap instead of demanding
             // a keyframe. The worker owns the media engine, so the flag has to
             // travel with the config — setting it on the in-process session
@@ -4334,6 +5938,7 @@ int main(int argc, char* argv[])
             cfg["clientTearingReal"] = body["client_tearing_real"].toBool(false);
             cfg["followDisplayShape"] = body["follow_display_shape"].toBool(false);
             cfg["codecAuto"] = body["codec_auto"].toBool(false);
+            cfg["bitrateFollowsFrame"] = reqBitrateAuto;
             cfg["fitRequestedBox"] = reqFitBox;
             cfg["allowUpscale"] = reqAllowUpscale;
             cfg["matchClientDisplay"] = reqMatchDisplay;
@@ -4346,7 +5951,17 @@ int main(int argc, char* argv[])
             // is trusted wherever they sign in from — an iPhone on 4G included,
             // which the old test (admin privilege: loopback, host key or LAN
             // admin password) left staring at the "minimize" warning.
-            cfg["viewerAdmin"] = true;
+            cfg["viewerAdmin"] = !req.lanHttp;
+            // A TV on plain HTTP (issue #42): gamepad, keyboard and mouse
+            // (decision 40 = B), no HID device, no administrator window, and
+            // plainHttp, by which the worker keeps it to a whitelist of
+            // messages, to its data channel and to the user's own desktop,
+            // whatever the policy says.
+            if (req.lanHttp) {
+                cfg["inputPolicy"] =
+                    QJsonObject{{"gamepad", true}, {"keyboardMouse", true}, {"hid", false}};
+                cfg["plainHttp"] = true;
+            }
             // The consent the desktop portal already gave this installation.
             // Empty on every machine that reads its own scanout — which is all
             // of them but a Linux host with no capability (an AppImage).
@@ -4411,17 +6026,17 @@ int main(int argc, char* argv[])
             cfg["serverHost"] = serverHost;
             cfg["serverHttpsPort"] = static_cast<int>(server.activeHttpsPort());
             // Every slot owns a port pair so all children can listen at once
-            // (HttpServer proxies /ws1../ws4 to them).
+            // (HttpServer proxies /ws1../ws5 to them).
             cfg["signalingPort"] = static_cast<int>(slotSignalingPort(reqSlot));
             cfg["loopbackKey"] = QString::fromLatin1(mw::loopback::key());
             cfg["streamRelayPort"] = static_cast<int>(slotSignalingPort(reqSlot) + 1);
-            cfg["mediaPort"] = static_cast<int>(appSettings.mediaBasePort() + reqSlot);
-            cfg["mediaBasePort"] = static_cast<int>(appSettings.mediaBasePort());
+            cfg["mediaPort"] = static_cast<int>(slotMediaPort(reqSlot));
             cfg["wsPath"] = slotWsPath(reqSlot);
             QJsonArray chainArr;
             for (const QString& m : transportChain)
                 chainArr.append(m);
             cfg["transportChain"] = chainArr;
+            cfg["wants443"] = wants443;
             cfg["transportIndex"] = reqTransportIndex;
 
             auto* worker = new StreamWorkerHost(qApp);
@@ -4552,7 +6167,7 @@ int main(int argc, char* argv[])
                  &g_LiveSunshineUids, &g_StreamEnds, &authManager, &sessionMetrics, sessionFacts,
                  sessionStartedAt, reqSlot, standby, hostUuidCopy, uid, sessionToken, streamId,
                  hostAppCommand, hostAppOnVirtual, hostAppCloseCommand, hostAppStillOpen,
-                 signInStream](int code, QJsonObject bodyObj) {
+                 signInStream, historyLine, &historyBegin](int code, QJsonObject bodyObj) {
                     const bool ok =
                         code == 200 && bodyObj["status"].toString() == QLatin1String("streaming");
                     // Count a session once it actually carries a picture, and
@@ -4577,6 +6192,13 @@ int main(int argc, char* argv[])
                         g_StreamEnds.begin(streamId, hostUuidCopy, reqSlot, uid, sessionToken,
                                            QDateTime::currentMSecsSinceEpoch(), signInStream);
                         authManager.setSessionStreaming(sessionToken, true);
+                        if (hostUuidCopy == NativeHostBackend::hostUuid())
+                            historyBegin(streamId, historyLine, sessionToken, QString());
+                        // A TV on plain HTTP: its address, once its picture runs.
+                        if (const SessionInfo tv = authManager.sessionForToken(sessionToken);
+                            tv.lanHttp)
+                            Logger::info(QString("[LanHttp] Stream started for %1 over plain HTTP")
+                                             .arg(tv.boundIp));
                         g_LiveSunshineUids.insert(uid);
                         // A successful standby launch IS the capability probe.
                         if (standby) g_DualSupport[hostUuidCopy] = true;
@@ -4614,6 +6236,7 @@ int main(int argc, char* argv[])
                             sl.clientUniqueId.clear();
                             sl.hostUuid.clear();
                             sl.sessionToken.clear();
+                            sl.owner = StreamOwner{};
                         }
                         respond(HttpResponse::json(r, 200));
                         return;
@@ -4628,7 +6251,7 @@ int main(int argc, char* argv[])
                  &computerManager, &authManager, &reapCoopSession, &sessionMetrics, sessionFacts,
                  sessionStartedAt, reqSlot, host, hostUuidCopy, uid, sessionToken, streamId,
                  coopSessionId, backendResumable, quitAppOnEnd, &quitsPerDevice, &quitDeviceApp,
-                 &releaseSeatIfIdle]() {
+                 &releaseSeatIfIdle, &historyEnd]() {
                     qInfo() << "[main] Stream worker ended (slot" << reqSlot << ", uid=" << uid
                             << ")";
                     // A crash under a stream that was flowing brings its page
@@ -4639,6 +6262,10 @@ int main(int argc, char* argv[])
                     const bool comesBack =
                         worker->crashed() &&
                         g_StreamEnds.find(streamId, endedAt).state == StreamEnds::State::Live;
+                    noteLanHttpStreamEnd(authManager, g_StreamEnds, streamId, sessionToken,
+                                         endedAt);
+                    historyEnd(streamId, worker->crashed() ? ConnectionHistory::EndedBy::Server
+                                                           : ConnectionHistory::EndedBy::Client);
                     g_StreamEnds.end(streamId,
                                      worker->crashed() ? StreamEnds::State::Crashed
                                                        : StreamEnds::State::Ended,
@@ -4792,6 +6419,7 @@ int main(int argc, char* argv[])
                         sl.clientUniqueId.clear();
                         sl.hostUuid.clear();
                         sl.sessionToken.clear();
+                        sl.owner = StreamOwner{};
                         sl.coopSessionId.clear();
                         sl.appId = 0;
                     }
@@ -4805,18 +6433,31 @@ int main(int argc, char* argv[])
                     // on behind every stream that ran beside Display 1.
                     if (onVirtualDisplay)
                         VirtualDisplayJob::instance().releaseSoon(comesBack ? kCrashGraceMs : 0);
+                    // A real display kept with the others off: back on once
+                    // no stream is left on it (VDEXCLALL).
+                    if (g_RestoreKeptSoon && !VirtualDisplayJob::keptDisplay().isEmpty())
+                        g_RestoreKeptSoon(comesBack ? kCrashGraceMs : kKeptReleaseGraceMs);
                 });
 
             const bool virtualStream = host->backendType == NativeHostBackend::typeName() &&
                                        NativeHostBackend::usesVirtualDisplay(appId);
             auto startWorker = [worker, respond, standby, reqSlot, appId, &g_Pool,
-                                &g_LastStandbyStartMs, hostUuidCopy, uid, sessionToken,
-                                virtualStream](QJsonObject cfg) {
+                                &g_LastStandbyStartMs, hostUuidCopy, uid, sessionToken, streamOwner,
+                                virtualStream, signInReservationId](QJsonObject cfg) {
+                // Quitting: no new worker (common/QuitSignals.h).
+                if (mw::quitting()) return;
                 // On our virtual display: the display it took the primary role
                 // from, which turning it on (below) has just recorded in this
                 // settings file — a SYSTEM worker does not read it.
                 if (virtualStream) cfg["previousPrimary"] = NativeHostBackend::previousPrimary();
-                if (!worker->start(cfg)) {
+                const bool started = worker->start(cfg);
+                // The sign-in screen's reservation ends here: its worker is in
+                // its slot just below, where the live check sees it, or it
+                // failed to start. Only this request's own (a later one keeps
+                // what it set).
+                if (signInReservationId != 0 && g_SignInReservation.id == signInReservationId)
+                    g_SignInReservation = {};
+                if (!started) {
                     worker->deleteLater();
                     // Spawn failure. For a standby attempt just report
                     // dual_unavailable; a primary launch has already torn the
@@ -4828,6 +6469,15 @@ int main(int argc, char* argv[])
                         r["status"] = QStringLiteral("dual_unavailable");
                         r["reason"] = QStringLiteral("worker spawn failed");
                         respond(HttpResponse::json(r, 200));
+                    } else if (cfg["signInScreen"].toBool(false) &&
+                               RemoteDesktopReturnPolicy::consoleTaken(
+                                   RemoteDesktopReturn::consoleUserNow())) {
+                        // Somebody signed in on the PC since the gate asked:
+                        // the launcher refused the worker (its log says
+                        // why), and the page says it as the gate would.
+                        respond(HttpResponse::error(
+                            409,
+                            QString::fromLatin1(RemoteDesktopReturnPolicy::kSomebodySignedInCode)));
                     } else {
                         respond(HttpResponse::error(500, "Failed to spawn stream worker"));
                     }
@@ -4835,9 +6485,14 @@ int main(int argc, char* argv[])
                 }
                 SessionPool::Slot& sl = g_Pool.at(reqSlot);
                 sl.worker = worker;
+                g_SlotLaunchingSinceMs.remove(reqSlot);
+                // The host's word now, which may have changed since its config
+                // was written (issue #69): every change after reaches it too.
+                worker->setMicAllowed(MicUplink::hostAllows());
                 sl.clientUniqueId = uid;
                 sl.hostUuid = hostUuidCopy;
                 sl.sessionToken = sessionToken;
+                sl.owner = streamOwner;
                 sl.appId = appId;
                 // Outlives the slot — see the declaration.
                 g_LastOwnerHostUuid = hostUuidCopy;
@@ -4855,12 +6510,85 @@ int main(int argc, char* argv[])
             // asked — a quality switch, a reload. It never saw this worker in
             // the pool, so it could not tear it down; this one stands down
             // instead, before spawning anything.
-            const quint16 mediaBase = appSettings.mediaBasePort();
+            // A real display's stream has the other displays off: only that
+            // display may be launched until it ends — ours or another one
+            // would be shown black, or take its place (VDEXCLALL).
+            const QString launchScreenKey = host->backendType == NativeHostBackend::typeName()
+                                                ? screenKeyForApp(appId)
+                                                : QString();
+            const QString keptKey = host->backendType == NativeHostBackend::typeName()
+                                        ? VirtualDisplayJob::keptDisplay()
+                                        : QString();
+            // The owner's card of a display that stream turned off, every
+            // refusal above passed (VDGRACE, 16/11/2026): once no stream is
+            // left on the display kept — its grace running, or a crash's —
+            // and none is launching, the others come back first, through the
+            // display job (two /start share one). The launch then starts
+            // again from the top, once the card's display is active by the
+            // same device path. A standby leg asks nothing of the displays.
+            if (!keptKey.isEmpty() && !standby && launchScreenKey.isEmpty() &&
+                NativeHostBackend::isDisplayCard(appId) && g_KeptStreamed && g_StartHostAgain) {
+                bool launching = false;
+                const bool streamed = g_KeptStreamed(keptKey, &launching);
+                const QString darkKey = NativeHostBackend::darkDisplayKey(appId);
+                if (VirtualDisplay::launchWhileKept(
+                        VirtualDisplay::Asker::Owner, keptKey, launchScreenKey, darkKey,
+                        streamed || launching) == VirtualDisplay::KeptLaunch::RestoreThenLaunch) {
+                    worker->deleteLater();
+                    qInfo() << "[Session] display card" << appId
+                            << "was turned off by a stream that is gone — the other displays "
+                               "back on first";
+                    VirtualDisplayJob::instance().restoreLayout([req, respond, appId, darkKey](
+                                                                    bool ok, const QString& error) {
+                        if (!ok || !VirtualDisplayJob::keptDisplay().isEmpty()) {
+                            qWarning().noquote()
+                                << "[Session] the other displays did not come back:" << error;
+                            respond(HttpResponse::error(
+                                409, QStringLiteral(
+                                         "The PC's other screens could not be turned back on")));
+                            return;
+                        }
+                        QString why;
+                        if (NativeHostBackend::displayKeyForApp(appId, &why) != darkKey) {
+                            respond(HttpResponse::error(
+                                409, QStringLiteral("That display is no longer connected")));
+                            return;
+                        }
+                        // The server began to quit while the displays came
+                        // back: no stream starts (QuitRefusal.h).
+                        if (mw::quitting()) {
+                            respond(mw::quittingRefusal());
+                            return;
+                        }
+                        g_StartHostAgain(req, respond);
+                    });
+                    return;
+                }
+                // Refused while the kept display is streamed, or not one that
+                // stream turned off: the refusal below, as before.
+            }
+            if (host->backendType == NativeHostBackend::typeName() &&
+                VirtualDisplay::launchBlockedByKeep(keptKey, launchScreenKey,
+                                                    NativeHostBackend::usesVirtualDisplay(appId))) {
+                worker->deleteLater();
+                respond(HttpResponse::error(
+                    409, "The PC's other screens are off for another stream until it ends"));
+                return;
+            }
+            g_SlotLaunchingSinceMs[reqSlot] = QDateTime::currentMSecsSinceEpoch();
             const quint64 generation = ++g_SlotLaunchGeneration[reqSlot];
             auto claimThenStart = [&routerPorts, startWorker, cfg, reqSlot, generation, worker,
-                                   respond, standby, mediaBase]() {
+                                   respond, standby]() {
+                // On the server's shared ports the stream has no port of its
+                // own to be forwarded to: the shared ports have their holes.
+                // Unless its worker ends up on one of its own all the same.
+                if (streamSharesPorts(cfg)) {
+                    claimOwnHoleWhenAsked(routerPorts, worker, reqSlot, generation, {});
+                    startWorker(withSharedPortsAnnounced(cfg));
+                    return;
+                }
                 routerPorts.claimMediaPort(
-                    reqSlot, static_cast<uint16_t>(mediaBase + reqSlot), qApp,
+                    reqSlot, slotMediaPort(reqSlot), qApp,
                     [&routerPorts, startWorker, cfg, reqSlot, generation, worker, respond,
                      standby](const RouterPortAllocator::Claim& claim, const QString& why) {
                         if (g_SlotLaunchGeneration.value(reqSlot) != generation) {
@@ -4912,8 +6640,9 @@ int main(int argc, char* argv[])
             const bool vdOthersOff = [&body]() {
                 AppSettings settings;
                 return VirtualDisplay::ownerWantsOthersOff(
-                    settings.virtualDisplayExclusive(), body.contains("others_off"),
-                    body["others_off"].toBool(false), settings.virtualDisplayExclusiveInherited());
+                    settings.virtualDisplayExclusive(), body,
+                    settings.virtualDisplayExclusiveInherited(),
+                    settings.virtualDisplayExclusiveEnforced());
             }();
             // Its refresh rate, on Windows, is 240 Hz whatever the stream's
             // (decision A of plan framerate-hote, 30/09/2026), or a whole
@@ -5044,6 +6773,51 @@ int main(int argc, char* argv[])
                         });
                 };
             }
+#ifdef Q_OS_WIN
+            if (host->backendType == NativeHostBackend::typeName() &&
+                !NativeHostBackend::usesVirtualDisplay(appId)) {
+                // Why the other displays go off or stay on, said once per
+                // launch: a stream that leaves them on says nothing otherwise.
+                const std::optional<bool> said = VirtualDisplay::othersOffChoice(body);
+                const QString choice = !said   ? QStringLiteral("none")
+                                       : *said ? QStringLiteral("on")
+                                               : QStringLiteral("off");
+                qInfo().noquote() << "[Session] the other displays: app" << appId << "screen"
+                                  << (launchScreenKey.isEmpty() ? QStringLiteral("unknown")
+                                                                : QStringLiteral("known"))
+                                  << "choice" << choice << "wanted" << vdOthersOff << "standby"
+                                  << standby;
+            }
+            // One of the PC's real displays, the owner's: the other displays
+            // off while it streams, when the admin allows it and this browser
+            // has not said no — and no other stream runs or is launching,
+            // which would lose its picture (VDEXCLALL, 16/11/2026). A standby
+            // leg rides its main stream's choice and asks nothing.
+            if (host->backendType == NativeHostBackend::typeName() && !standby &&
+                !launchScreenKey.isEmpty() && vdOthersOff) {
+                const bool otherStream = g_OtherStreamOn && g_OtherStreamOn(reqSlot);
+                if (VirtualDisplay::screenOthersGoOff(VirtualDisplay::Asker::Owner, vdOthersOff,
+                                                      otherStream)) {
+                    readyThenStart = [claimThenStart, launchScreenKey]() {
+                        VirtualDisplayJob::instance().keepOnly(
+                            launchScreenKey, [claimThenStart](bool ok, const QString& error) {
+                                // The stream goes ahead either way: the
+                                // displays staying on takes nothing from it.
+                                if (!ok)
+                                    qWarning().noquote()
+                                        << "[Session] the other displays stay on:" << error;
+                                // Armed again under this layout: a launch that
+                                // ends with no stream still brings them back.
+                                if (ok && g_RestoreKeptSoon) g_RestoreKeptSoon(kKeptReleaseGraceMs);
+                                claimThenStart();
+                            });
+                    };
+                } else {
+                    qInfo() << "[Session] the other displays stay on: another stream runs on "
+                               "this PC";
+                }
+            }
+#endif
 
             // Serialize with whatever still holds this slot's ports: a previous
             // worker child (wait for its process to die) or a legacy in-process
@@ -5112,12 +6886,11 @@ int main(int argc, char* argv[])
             // path, generation guard included. The session is looked up through
             // a QPointer: a take-over can have destroyed it while the router
             // was being asked.
-            const quint16 mediaBase = appSettings.mediaBasePort();
             const QPointer<StreamSession> guarded(session);
             const quint64 generation = ++g_SlotLaunchGeneration[0];
-            auto claimThenStart = [&routerPorts, guarded, generation, mediaBase]() {
+            auto claimThenStart = [&routerPorts, guarded, generation]() {
                 routerPorts.claimMediaPort(
-                    0, mediaBase, qApp,
+                    0, slotMediaPort(0), qApp,
                     [&routerPorts, guarded, generation](const RouterPortAllocator::Claim& claim,
                                                         const QString& why) {
                         if (!guarded) return;
@@ -5143,6 +6916,11 @@ int main(int argc, char* argv[])
             }
         }
     };
+    // The challenges a launch, a Stop and a closing page's ticket are signed
+    // over (LaunchGate). Not with the sharing board's: a launch never depends
+    // on sharing being built.
+    launchGate.registerRoutes(*server.router());
+
     // "This PC's screen", the card of a session Remote Desktop left without a
     // screen (Windows): opening it brings the session back to the PC's screen,
     // locked, and the stream then starts on its primary display — the lock
@@ -5152,94 +6930,117 @@ int main(int argc, char* argv[])
     // "This PC's sign-in screen", the card offered in its place, streams the
     // console's sign-in screen instead; once the user has signed in through
     // it, the same card streams the PC's screen the same way.
-    server.router()->postAsync("/api/hosts/:id/start", [&computerManager,
-                                                        startHost](const HttpRequest& req,
-                                                                   ResponseCallback respond) {
-        NvComputer* host = computerManager.getHost(req.pathParams.value("id"));
-        const QJsonObject body = QJsonDocument::fromJson(req.body).object();
-        const bool native = host && host->backendType == NativeHostBackend::typeName();
-        const int appId = body["appId"].toInt(0);
-        const bool signInCard = native && appId == NativeHostBackend::signInScreenAppId();
-        if (!native || (appId != NativeHostBackend::remoteDesktopReturnAppId() && !signInCard)) {
-            startHost(req, std::move(respond));
-            return;
-        }
-        // "This PC's sign-in screen" (RemoteDesktopReturnPolicy): never in a
-        // version that does not offer it, never from a kiosk. startHost asks
-        // the rest again where the stream starts.
-        if (signInCard && (!RemoteDesktopReturnPolicy::kSignInOffered || req.adminLocked)) {
-            respond(HttpResponse::error(
-                req.adminLocked ? 403 : 409,
-                QStringLiteral("This PC's sign-in screen cannot be streamed: ") +
-                    (req.adminLocked ? QStringLiteral("not from a kiosk")
-                                     : QStringLiteral("this version does not offer it"))));
-            return;
-        }
-        // The displays come with the session, a moment after it reaches the
-        // console: asked again every 100 ms, for up to 3 s.
-        const auto streamPrimary = [startHost, req, body, respond]() {
-            auto attempt = std::make_shared<std::function<void(int)>>();
-            const std::weak_ptr<std::function<void(int)>> weak = attempt;
-            *attempt = [startHost, req, body, respond, weak](int triesLeft) {
-                QString why;
-                const int appId = NativeHostBackend::primaryDisplayAppId(&why);
-                if (appId > 0) {
-                    QJsonObject onScreen = body;
-                    onScreen["appId"] = appId;
-                    HttpRequest again = req;
-                    again.body = QJsonDocument(onScreen).toJson(QJsonDocument::Compact);
-                    qInfo().noquote()
-                        << "[rdp] streaming this PC's screen (display card" << appId << ")";
-                    startHost(again, respond);
-                    return;
-                }
-                const auto self = weak.lock();
-                if (triesLeft <= 0 || !self) {
-                    respond(HttpResponse::error(
-                        503, QStringLiteral("This PC's session is back on its screen, locked, but "
-                                            "no display showed up: ") +
-                                 why));
-                    return;
-                }
-                QTimer::singleShot(100, qApp, [self, triesLeft]() { (*self)(triesLeft - 1); });
-            };
-            (*attempt)(30);
+    // A launch that brought the other displays back first starts again
+    // from the top (VDGRACE): see where startHost refuses a launch while a
+    // real display is kept.
+    g_StartHostAgain = startHost;
+    // Quitting: no stream starts, nothing is touched on the host (QuitRefusal.h).
+    // Asked before LaunchGate: a launch that cannot succeed spends no challenge
+    // and counts no refusal.
+    const auto refusedWhileQuitting = [](AsyncRouteHandler inner) -> AsyncRouteHandler {
+        return [inner = std::move(inner)](const HttpRequest& req, ResponseCallback respond) {
+            if (mw::quitting()) {
+                respond(mw::quittingRefusal());
+                return;
+            }
+            inner(req, std::move(respond));
         };
-        if (signInCard) {
-            // The session as it is now, not as the last tick saw it: a launch
-            // right after the user signed in through the sign-in screen (the
-            // page starts the card again, StreamEnds::nameFor) streams the
-            // PC's screen, which the session is back on.
-            RemoteDesktopReturn::instance().refreshNow();
-            if (RemoteDesktopReturn::instance().leftByRemoteDesktop())
-                startHost(req, respond);
-            else
-                streamPrimary();
-            return;
-        }
-        if (!RemoteDesktopReturn::instance().leftByRemoteDesktop()) {
-            streamPrimary();
-            return;
-        }
-        RemoteDesktopReturn::instance().bringBack(
-            [streamPrimary, respond](bool ok, const QString& error) {
-                if (!ok) {
-                    respond(HttpResponse::error(409, error));
+    };
+    server.router()->postAsync(
+        "/api/hosts/:id/start",
+        refusedWhileQuitting(launchGate.guardStart(
+            [&computerManager, startHost](const HttpRequest& req, ResponseCallback respond) {
+                NvComputer* host = computerManager.getHost(req.pathParams.value("id"));
+                const QJsonObject body = QJsonDocument::fromJson(req.body).object();
+                const bool native = host && host->backendType == NativeHostBackend::typeName();
+                const int appId = body["appId"].toInt(0);
+                const bool signInCard = native && appId == NativeHostBackend::signInScreenAppId();
+                if (!native ||
+                    (appId != NativeHostBackend::remoteDesktopReturnAppId() && !signInCard)) {
+                    startHost(req, std::move(respond));
                     return;
                 }
-                streamPrimary();
-            });
-    });
+                // "This PC's sign-in screen" (RemoteDesktopReturnPolicy): never in a
+                // version that does not offer it, never from a kiosk. startHost asks
+                // the rest again where the stream starts.
+                if (signInCard && (!RemoteDesktopReturnPolicy::kSignInOffered || req.adminLocked)) {
+                    respond(HttpResponse::error(
+                        req.adminLocked ? 403 : 409,
+                        QStringLiteral("This PC's sign-in screen cannot be streamed: ") +
+                            (req.adminLocked ? QStringLiteral("not from a kiosk")
+                                             : QStringLiteral("this version does not offer it"))));
+                    return;
+                }
+                // The displays come with the session, a moment after it reaches the
+                // console: asked again every 100 ms, for up to 3 s.
+                const auto streamPrimary = [startHost, req, body, respond]() {
+                    auto attempt = std::make_shared<std::function<void(int)>>();
+                    const std::weak_ptr<std::function<void(int)>> weak = attempt;
+                    *attempt = [startHost, req, body, respond, weak](int triesLeft) {
+                        QString why;
+                        const int appId = NativeHostBackend::primaryDisplayAppId(&why);
+                        if (appId > 0) {
+                            QJsonObject onScreen = body;
+                            onScreen["appId"] = appId;
+                            HttpRequest again = req;
+                            again.body = QJsonDocument(onScreen).toJson(QJsonDocument::Compact);
+                            qInfo().noquote()
+                                << "[rdp] streaming this PC's screen (display card" << appId << ")";
+                            startHost(again, respond);
+                            return;
+                        }
+                        const auto self = weak.lock();
+                        if (triesLeft <= 0 || !self) {
+                            respond(HttpResponse::error(
+                                503, QStringLiteral(
+                                         "This PC's session is back on its screen, locked, but "
+                                         "no display showed up: ") +
+                                         why));
+                            return;
+                        }
+                        QTimer::singleShot(100, qApp,
+                                           [self, triesLeft]() { (*self)(triesLeft - 1); });
+                    };
+                    (*attempt)(30);
+                };
+                if (signInCard) {
+                    // The session as it is now, not as the last tick saw it: a launch
+                    // right after the user signed in through the sign-in screen (the
+                    // page starts the card again, StreamEnds::nameFor) streams the
+                    // PC's screen, which the session is back on.
+                    RemoteDesktopReturn::instance().refreshNow();
+                    if (RemoteDesktopReturn::instance().leftByRemoteDesktop())
+                        startHost(req, respond);
+                    else
+                        streamPrimary();
+                    return;
+                }
+                if (!RemoteDesktopReturn::instance().leftByRemoteDesktop()) {
+                    streamPrimary();
+                    return;
+                }
+                RemoteDesktopReturn::instance().bringBack(
+                    [streamPrimary, respond](bool ok, const QString& error) {
+                        if (!ok) {
+                            respond(HttpResponse::error(409, error));
+                            return;
+                        }
+                        streamPrimary();
+                    });
+            })));
 
     // Phase 5: Quit running app
     server.router()->postAsync(
         "/api/hosts/:id/quit",
-        [&computerManager, &g_ActiveRelay, &g_ActiveStreamRelay, &g_ActiveMediaTrackRelay,
-         &g_ActiveSession, &g_ActiveClientUniqueId, &g_ActiveSessionToken, &g_ActiveHostUuid,
-         &g_Pool, &g_LiveSunshineUids, &g_DualSupport, &g_SingleSessionHosts,
-         &dropPendingHostCancel, &detachWorkerSlot, &appOutlivesStream, &anyOtherSlotLive,
-         &endPlayerSessions, &quitsPerDevice, &quitDeviceApp, &releaseSeatIfIdle,
-         &reapCoopSession](const HttpRequest& req, const ResponseCallback& respond) {
+        launchGate.guardQuit([&computerManager, &g_ActiveRelay, &g_ActiveStreamRelay,
+                              &g_ActiveMediaTrackRelay, &g_ActiveSession, &g_ActiveClientUniqueId,
+                              &g_ActiveSessionToken, &g_ActiveHostUuid, &g_Pool,
+                              &g_LiveSunshineUids, &g_DualSupport, &g_SingleSessionHosts,
+                              &dropPendingHostCancel, &detachWorkerSlot, &appOutlivesStream,
+                              &anyOtherSlotLive, &endPlayerSessions, &quitsPerDevice,
+                              &quitDeviceApp, &releaseSeatIfIdle, &reapCoopSession, &boothGate,
+                              &boothRefusal](const HttpRequest& req,
+                                             const ResponseCallback& respond) {
             QString uuid = req.pathParams.value("id");
             qInfo() << "[quit] ENTER — uuid=" << uuid << "relay=" << g_ActiveRelay.data()
                     << "relay valid=" << (!g_ActiveRelay.isNull());
@@ -5265,16 +7066,6 @@ int main(int argc, char* argv[])
             const QString quitUniqueId =
                 sanitizeClientUniqueId(qbody["client_uniqueid"].toString());
 
-            // The page retiring a standby that was answered as streaming and
-            // never showed a picture (issue #36): this host is kept to one
-            // session from now on, across restarts.
-            if (qbody["dual_failed"].toBool(false)) {
-                g_DualSupport[host->uuid] = false;
-                if (g_SingleSessionHosts.add(host->uuid))
-                    qWarning() << "[quit] Standby never showed a picture — host" << host->name
-                               << "kept to one session from now on";
-            }
-
             // ── Worker-mode sessions ───────────────────────────────────────
             // session_slot present → tear down ONLY that slot's child (the
             // frontend's seamless switcher retires one leg of the dual stream
@@ -5291,22 +7082,47 @@ int main(int argc, char* argv[])
             // resume, and every guest keeps playing. quit_app — the viewer's
             // "Quit the app when the stream stops" setting — asks for the old
             // Stop, which ends the app for everyone.
-            const bool quitApp = qbody["quit_app"].toBool(false);
+            // A TV on plain HTTP stops its own stream and nothing else: never
+            // the app under another device or a guest (issue #42).
+            const bool quitApp = !req.lanHttp && qbody["quit_app"].toBool(false);
             const bool keepHostSession = qbody["keep_host_session"].toBool(false) ||
                                          (appOutlivesStream(host->uuid) && !quitApp);
 
             // The authenticated device asking to quit, read the same way /start
             // records it. Empty for localhost.
-            QString quitSessionToken;
-            {
-                const QString cookie = req.headers.value("cookie");
-                for (const QString& c : cookie.split(';')) {
-                    const QString t = c.trimmed();
-                    if (t.startsWith("mw_session=", Qt::CaseInsensitive)) {
-                        quitSessionToken = t.mid(QStringLiteral("mw_session=").length());
-                        break;
-                    }
+            const QString quitSessionToken = HttpServer::streamTokenFromRequest(req);
+
+            // A booth whose streams have PINs: a Stop ends the caller's own
+            // streams only, unless it comes from this machine (BoothGate). The
+            // browser's id is the page's word, so it never names a stream to
+            // end on its own: one it reaches that is someone else's refuses
+            // the whole Stop, its /cancel included. And a Stop that ends the
+            // host's app for everyone (the host-wide /cancel below) reaches
+            // every stream there, whatever id it names. Asked before anything
+            // of the host is touched or remembered.
+            if (req.boothPin) {
+                const bool endsTheApp =
+                    !keepHostSession && host->takesHostCancel() && !quitsPerDevice(host->uuid);
+                const BoothCall call = boothGate(
+                    req, host->uuid, BoothGate::Action::Quit,
+                    [endsTheApp, &quitUniqueId](const SessionPool::Slot& sl, int) {
+                        return BoothGate::quitReaches(endsTheApp, quitUniqueId, sl.clientUniqueId);
+                    });
+                if (auto refused = boothRefusal(req, qbody, call, BoothGate::Action::Quit)) {
+                    qInfo() << "[quit] Refused: it reaches another's stream in a booth";
+                    respond(*refused);
+                    return;
                 }
+            }
+
+            // The page retiring a standby that was answered as streaming and
+            // never showed a picture (issue #36): this host is kept to one
+            // session from now on, across restarts.
+            if (qbody["dual_failed"].toBool(false)) {
+                g_DualSupport[host->uuid] = false;
+                if (g_SingleSessionHosts.add(host->uuid))
+                    qWarning() << "[quit] Standby never showed a picture — host" << host->name
+                               << "kept to one session from now on";
             }
 
             // Anything that is not a retire ends with a Sunshine /cancel, which
@@ -5329,8 +7145,8 @@ int main(int argc, char* argv[])
             if (hostHeldByAnother)
                 qInfo() << "[quit] Host" << host->name
                         << "streams for another device — its guests stay";
-            const bool guestsEnd =
-                !keepHostSession && !hostHeldByAnother && (host->takesHostCancel() || quitApp);
+            const bool guestsEnd = !req.lanHttp && !keepHostSession && !hostHeldByAnother &&
+                                   (host->takesHostCancel() || quitApp);
             if (guestsEnd) endPlayerSessions(host->uuid, ShareManager::EndReason::OwnerStop);
 
             bool workerStopped = false;
@@ -5363,6 +7179,12 @@ int main(int argc, char* argv[])
                 if (!quitSessionToken.isEmpty() && !sl.sessionToken.isEmpty() &&
                     quitSessionToken != sl.sessionToken) {
                     qInfo() << "[quit] Slot" << i << "belongs to another device session — skipping";
+                    continue;
+                }
+                // A TV: its own slot only, its token on both sides.
+                if (req.lanHttp &&
+                    (quitSessionToken.isEmpty() || sl.sessionToken != quitSessionToken)) {
+                    qInfo() << "[quit] Slot" << i << "is not this TV's — skipping";
                     continue;
                 }
                 qInfo() << "[quit] Stopping stream worker slot" << i
@@ -5399,6 +7221,9 @@ int main(int argc, char* argv[])
             for (int i = kOwnerSlots; i < g_Pool.size(); ++i) {
                 if (!g_Pool.quitReachesAppSlot(i, host->uuid, quitUniqueId, quitSessionToken,
                                                rawSlot))
+                    continue;
+                if (req.lanHttp &&
+                    (quitSessionToken.isEmpty() || g_Pool.at(i).sessionToken != quitSessionToken))
                     continue;
                 SessionPool::Slot& sl = g_Pool.at(i);
                 qInfo() << "[quit] Stopping stream worker slot" << i << "(app slot of this device)";
@@ -5565,7 +7390,7 @@ int main(int argc, char* argv[])
                         respond(HttpResponse::json(result));
                     }
                 });
-        });
+        }));
 
     // GET /api/hosts/:id/running-app — which app the host runs right now.
     //
@@ -5609,14 +7434,49 @@ int main(int argc, char* argv[])
     // running while a Sunshine session on the same PC is closed must survive.
     server.router()->postAsync(
         "/api/hosts/:id/stop-session",
-        [&computerManager, &g_Pool, &g_LiveSunshineUids, &detachWorkerSlot, &endPlayerSessions,
-         &quitsPerDevice, &quitDeviceApp,
-         &releaseSeatIfIdle](const HttpRequest& req, const ResponseCallback& respond) {
+        launchGate.guardStop([&computerManager, &g_Pool, &g_LiveSunshineUids, &detachWorkerSlot,
+                              &endPlayerSessions, &quitsPerDevice, &quitDeviceApp,
+                              &releaseSeatIfIdle, &boothGate, &boothRefusal, &boothNoticeFor](
+                                 const HttpRequest& req, const ResponseCallback& respond) {
             NvComputer* host = computerManager.getHost(req.pathParams.value("id"));
             if (!host) {
                 respond(HttpResponse::error(404, "Host not found"));
                 return;
             }
+
+            // A booth whose streams have PINs: someone else's streams on this
+            // host end with their PIN, from this machine, or once nobody used
+            // them for the idle time (BoothGate). Where each device has a seat
+            // of its own, the asking device's seat only.
+            QJsonObject boothNotice;
+            StreamOwner boothRequester;
+            QList<int> boothTakes;
+            if (req.boothPin) {
+                const QJsonObject body = QJsonDocument::fromJson(req.body).object();
+                const QString seat =
+                    quitsPerDevice(host->uuid)
+                        ? sanitizeClientUniqueId(body["client_uniqueid"].toString())
+                        : QString();
+                const BoothCall call =
+                    boothGate(req, host->uuid, BoothGate::Action::StopSession,
+                              [&seat](const SessionPool::Slot& sl, int) {
+                                  return seat.isEmpty() || sl.clientUniqueId == seat;
+                              });
+                if (auto refused = boothRefusal(req, body, call, BoothGate::Action::StopSession)) {
+                    respond(*refused);
+                    return;
+                }
+                boothNotice = boothNoticeFor(call);
+                boothRequester = call.requester;
+                boothTakes = call.decision.othersSlots;
+            }
+            // A stream of someone else's the gate let go: its owner is told why.
+            const auto endSlot = [&](int i) {
+                if (!boothNotice.isEmpty() && !g_Pool.at(i).owner.sameAs(boothRequester))
+                    detachWorkerSlot(i, true, false, boothNotice);
+                else
+                    detachWorkerSlot(i, false);
+            };
 
             // A host where each device has its own seat: "Quit" is the asking
             // device's, on its seat. Its streams end, its seat's app is quit
@@ -5634,7 +7494,7 @@ int main(int argc, char* argv[])
                 for (int i = 0; i < g_Pool.size(); ++i) {
                     const SessionPool::Slot& sl = g_Pool.at(i);
                     if (sl.worker && sl.hostUuid == host->uuid && sl.clientUniqueId == uid)
-                        detachWorkerSlot(i, false);
+                        endSlot(i);
                 }
                 g_LiveSunshineUids.remove(uid);
                 const QString hostUuid = host->uuid;
@@ -5660,7 +7520,11 @@ int main(int argc, char* argv[])
             // This host's guests: the cancels below end their app too.
             endPlayerSessions(host->uuid, ShareManager::EndReason::OwnerStop);
             for (int i : g_Pool.slotsOnHost(host->uuid, kOwnerSlots))
-                detachWorkerSlot(i, false);
+                endSlot(i);
+            // And every other slot of someone else's the gate counted: a stream
+            // of theirs beside slots 0 and 1 ends here too, told why.
+            for (const int i : boothTakes)
+                if (g_Pool.live(i) && g_Pool.at(i).hostUuid == host->uuid) endSlot(i);
 
             // Sunshine's /cancel is keyed by the uniqueid that launched the
             // session, so every live one has to be named. The set is emptied
@@ -5710,7 +7574,7 @@ int main(int argc, char* argv[])
                 });
             };
             (*sendNext)();
-        });
+        }));
 
     // ── Rendezvous line ──────────────────────────────────────────────────────
     //
@@ -5810,8 +7674,11 @@ int main(int argc, char* argv[])
         ShareRoutesDeps::GuestPicture picture;
         NvComputer* host = computerManager.getHost(hostUuid);
         if (host && host->backendType == NativeHostBackend::typeName()) {
-            picture.ownerHeight = true;
             picture.shared = SharedFeed::enabled(appSettings.sharedFeedEnabled());
+            // One feed, one height: the owner's. Without it each guest has an
+            // encoder of their own and picks, as on every other host (issue
+            // #67); the engine never upscales a guest's rung past its display.
+            picture.ownerHeight = picture.shared;
         }
         return picture;
     };
@@ -5869,7 +7736,7 @@ int main(int argc, char* argv[])
     // handover for the same reason, and hands it to the application there.
     //
     // Not gated on the line being up at this instant, deliberately, and this is
-    // where it differs from remoteAdminLink() further down. That link is spent
+    // where it differs from remoteLink() further down. That link is spent
     // the moment it is used, so handing out one that cannot work loses it. An
     // invitation is opened later — tonight, tomorrow — and refusing to mint one
     // over a thirty-second blip would be absurd. The board says when the machine
@@ -6012,8 +7879,8 @@ int main(int argc, char* argv[])
                                    signalingPort, stunServer, &g_HostAspect, &routerPorts,
                                    &g_PlayerUids, &g_PlayerJoiners, &cancelGuestHostSessionSoon,
                                    &dropPendingHostCancel, &releaseGuestHoleSoon, &keepGuestHole,
-                                   &g_PlayerRetiring, &g_StreamEnds,
-                                   &sharedFeed](int slot, int height, QString aspect,
+                                   &g_PlayerRetiring, &g_StreamEnds, &sharedFeed, &historyBegin,
+                                   &historyEnd](int slot, int height, QString aspect,
                                                 ShareManager::Permissions perms, QString serverHost,
                                                 int transportIndex, const HttpRequest& req,
                                                 ResponseCallback respond) {
@@ -6096,9 +7963,11 @@ int main(int argc, char* argv[])
         // Fixed profile: 60 fps, SDR, 4:2:0, HEVC→H.264 (Auto never resolves
         // to AV1). The width follows the HOST's screen aspect ("W:H", 16:9
         // fallback), which the owner's session already worked out for this
-        // host — a guest has no way to know it and its own monitor is beside
-        // the point. The bitrate is the standard auto estimate for the
-        // height, halved — a guest should not eat the whole uplink.
+        // host — a guest has no way to know it, and the stream is the host's
+        // picture: a guest's own shape would only add bars inside it. Auto's
+        // height (0 from the join route) is the guest's screen at that shape
+        // (GuestProfile, issue #67). The bitrate, the owner's Auto rule on the
+        // guest's network, is set below with that network.
         if (!aspect.contains(':')) aspect = g_HostAspect.value(hostUuid);
         double aspectRatio = 16.0 / 9.0;
         if (aspect.contains(':')) {
@@ -6106,10 +7975,30 @@ int main(int argc, char* argv[])
             int aw = parts.value(0).toInt(), ah = parts.value(1).toInt();
             if (aw > 0 && ah > 0) aspectRatio = static_cast<double>(aw) / ah;
         }
-        const int width = static_cast<int>(height * aspectRatio + 0.5) & ~1;
-        const int autoKbps =
-            qRound(20000.0 * (static_cast<double>(height) * height) / (1080.0 * 1080.0));
-        const int bitrateKbps = qMax(1000, autoKbps / 2);
+        // Auto's height for this guest, never taller than the host's own
+        // screen where the host says which it is: a picture scaled up there
+        // is only more of the same pixels to carry (issue #67, G3). This
+        // machine's native host names the very display the app streams (its
+        // probe; it lists no modes); another host, its tallest mode. Worked
+        // out on a rung too: a shared feed the owner later leaves to Auto
+        // weighs it (SharedFeed::Spec::wantHeight).
+        const QJsonObject joinBody = QJsonDocument::fromJson(req.body).object();
+        QList<int> modeHeights;
+        for (const NvDisplayMode& mode : host->displayModes)
+            modeHeights.append(mode.height);
+        const int hostScreenHeight =
+            mw::guestprofile::shownScreenHeight(host->backendType == NativeHostBackend::typeName()
+                                                    ? NativeHostBackend::displayHeightForApp(appId)
+                                                    : 0,
+                                                modeHeights);
+        const int guestAutoHeight = mw::guestprofile::capToHost(
+            mw::guestprofile::autoHeight(mw::guestprofile::parseScreen(joinBody), aspectRatio,
+                                         mw::guestprofile::requestFromTv(joinBody)),
+            hostScreenHeight);
+        if (height <= 0) {
+            height = guestAutoHeight;
+            qInfo() << "[Session] Player slot" << slot << "Auto:" << height << "lines";
+        }
 
         // H.264 when the guest's browser could not decode what Auto picked —
         // their codec fallback, the only codec choice a guest has.
@@ -6128,6 +8017,8 @@ int main(int argc, char* argv[])
         if (req.viaTunnel) chain.removeAll(QStringLiteral("wss"));
         dropUdpRungsWhenBlocked(chain, QJsonDocument::fromJson(req.body).object(),
                                 streamClientKind(req), req.viaTunnel);
+        const bool wants443 = streamWants443(QJsonDocument::fromJson(req.body).object(),
+                                             streamClientKind(req), req.viaTunnel);
         if (chain.isEmpty()) {
             respond(HttpResponse::error(502, "No usable transport"));
             return;
@@ -6154,12 +8045,14 @@ int main(int argc, char* argv[])
         // guest on a row the owner closed and reopened, or another device of
         // the invitation, joining within the grace, would otherwise call off
         // the last guest's /cancel and pick up their app.
-        const bool reconnect =
-            !QJsonDocument::fromJson(req.body).object().value("reconnect_of").toString().isEmpty();
+        // A step of the guest's congestion ladder is a fourth (issue #67, step
+        // 2): the same stream one step lower or higher.
+        const bool reconnect = !joinBody.value("reconnect_of").toString().isEmpty();
+        const bool ladderStep = mw::guestprofile::asksLadderStep(joinBody);
         const QString joiner = shareManager.joinIdentity(
             slot, HttpServer::cookieFromRequest(req, QLatin1String(ShareManager::kPlayerCookie)));
         const bool sameJoiner = !joiner.isEmpty() && g_PlayerJoiners.value(slot) == joiner;
-        QString uid = (transportIndex > 0 || h264 || reconnect) && sameJoiner
+        QString uid = (transportIndex > 0 || h264 || reconnect || ladderStep) && sameJoiner
                           ? g_PlayerUids.value(slot)
                           : QString();
         const bool chainRelaunch = !uid.isEmpty();
@@ -6176,6 +8069,57 @@ int main(int argc, char* argv[])
         const NetClassify::Kind clientKind = streamClientKind(req);
         const bool clientSameNetwork =
             streamClientSameNetwork(req, clientKind, {routerPorts.publicIp()});
+        // The owner's Auto bitrate, whole (issue #67, I67-part A): the LAN rule
+        // for a guest on this machine's network — as /api/settings/streaming's
+        // viewer_lan reads it for the owner's page — the Internet one for
+        // everyone else: 10 Mbps at 1080p, what the halved estimate gave every
+        // guest before, and less above it. The native host's shared feed is
+        // one picture for guests on any network, so its first guest's network
+        // cannot set it: it keeps the estimate it had, the standard one for
+        // the height, halved — on a rung the owner picked. In Auto the feed
+        // takes the owner's Auto rule too, on its guests' networks together
+        // (SharedFeed, issue #67 step 2): this is this guest's part of it.
+        const bool guestOnLan = clientKind == NetClassify::Kind::Loopback ||
+                                clientKind == NetClassify::Kind::Private || clientSameNetwork;
+        const bool onSharedFeed = host->backendType == NativeHostBackend::typeName() &&
+                                  SharedFeed::enabled(appSettings.sharedFeedEnabled());
+        const bool feedAuto = onSharedFeed && shareManager.feedHeight() == ShareManager::kFeedAuto;
+        const int halvedKbps =
+            qRound(20000.0 * (static_cast<double>(height) * height) / (1080.0 * 1080.0)) / 2;
+        int bitrateKbps = onSharedFeed && !feedAuto
+                              ? qMax(1000, halvedKbps)
+                              : mw::guestprofile::autoBitrateKbps(height, aspectRatio, guestOnLan);
+        // The guest's congestion ladder (issue #67, step 2): the picture at
+        // each step from this one, worked out here and sent to the page, which
+        // only ever names a step back. Not on the shared feed: one picture for
+        // every guest, which the host's governor already holds to the slowest.
+        QJsonArray ladderSteps;
+        if (!onSharedFeed) {
+            const mw::guestprofile::Picture base{height, bitrateKbps};
+            const int degrade = mw::guestprofile::readDegrade(joinBody);
+            for (int n = 0; n <= mw::guestprofile::kDegradeMax; ++n) {
+                const mw::guestprofile::Picture p =
+                    mw::guestprofile::degraded(base, aspectRatio, guestOnLan, n);
+                ladderSteps.append(QJsonObject{{QStringLiteral("height"), p.height},
+                                               {QStringLiteral("bitrate_kbps"), p.bitrateKbps}});
+            }
+            if (degrade > 0) {
+                const mw::guestprofile::Picture p =
+                    mw::guestprofile::degraded(base, aspectRatio, guestOnLan, degrade);
+                qInfo() << "[Session] Player slot" << slot << "ladder step" << degrade << ":"
+                        << p.height << "lines," << p.bitrateKbps << "kbps";
+                height = p.height;
+                bitrateKbps = p.bitrateKbps;
+            }
+        }
+        const QJsonObject guestLadder{
+            {QStringLiteral("degrade"), onSharedFeed ? 0 : mw::guestprofile::readDegrade(joinBody)},
+            {QStringLiteral("steps"), ladderSteps}};
+        const int width = static_cast<int>(height * aspectRatio + 0.5) & ~1;
+        // As the owner's: its line in the connection history.
+        ConnectionHistory::Entry historyLine;
+        historyLine.address = AuthManager::cleanClientAddress(req.clientAddress);
+        historyLine.internet = streamFromInternet(req, clientKind);
         auto sessionFacts = std::make_shared<SessionMetrics::Facts>();
         sessionFacts->height = height;
         sessionFacts->fps = 60;
@@ -6227,6 +8171,8 @@ int main(int argc, char* argv[])
         cfg["width"] = width;
         cfg["fps"] = 60;
         cfg["bitrateKbps"] = bitrateKbps;
+        // A guest's rate is the server's estimate for its height, never a hand's.
+        cfg["bitrateFollowsFrame"] = true;
         cfg["yuv444"] = false;
         cfg["hdr"] = false;
         cfg["iceTcp"] = mode.endsWith(QStringLiteral("-tcp"));
@@ -6273,8 +8219,7 @@ int main(int argc, char* argv[])
         cfg["signalingPort"] = static_cast<int>(slotSignalingPort(slot));
         cfg["loopbackKey"] = QString::fromLatin1(mw::loopback::key());
         cfg["streamRelayPort"] = static_cast<int>(slotSignalingPort(slot) + 1);
-        cfg["mediaPort"] = static_cast<int>(appSettings.mediaBasePort() + slot);
-        cfg["mediaBasePort"] = static_cast<int>(appSettings.mediaBasePort());
+        cfg["mediaPort"] = static_cast<int>(slotMediaPort(slot));
         cfg["wsPath"] = slotWsPath(slot);
         // What this player may send. Enforced in the worker, where a forged
         // datachannel message cannot get around it.
@@ -6328,6 +8273,7 @@ int main(int argc, char* argv[])
         for (const QString& m : chain)
             chainArr.append(m);
         cfg["transportChain"] = chainArr;
+        cfg["wants443"] = wants443;
         cfg["transportIndex"] = transportIndex;
 
         // The guests' shared feed (plan « flux commun des invités »): on this
@@ -6348,6 +8294,13 @@ int main(int argc, char* argv[])
             feedSpec.height = height;
             feedSpec.width = width;
             feedSpec.bitrateKbps = bitrateKbps;
+            // Auto (issue #67, step 2): this guest's height is what it would
+            // like, and the feed follows its guests (SharedFeed::acquire).
+            feedSpec.autoHeight = feedAuto;
+            feedSpec.wantHeight = guestAutoHeight;
+            feedSpec.aspectRatio = aspectRatio;
+            feedSpec.lan = guestOnLan;
+            feedSpec.hostScreenHeight = hostScreenHeight;
             feedSpec.h264 = h264;
             feedSpec.videoPipeline = appSettings.nativeVideoPipeline();
             feedSpec.tuning = appSettings.nativeTuning();
@@ -6364,6 +8317,17 @@ int main(int argc, char* argv[])
         // As the owner's: what the guest's page asks about once its link goes.
         const QString streamId = StreamEnds::newId();
         worker->setStreamId(streamId);
+
+        // The guest's browser has its picture's channels open: on a feed in
+        // Auto, only now does this guest's screen count (issue #67, G1) — a
+        // join that never connects raises nothing.
+        // Only for the leg the slot holds: a worker the next join replaced
+        // speaks for nobody.
+        QObject::connect(worker, &StreamWorkerHost::viewerConnected, &sharedFeed,
+                         [&sharedFeed, &g_Pool, onFeed, slot, worker]() {
+                             if (*onFeed && g_Pool.at(slot).worker == worker)
+                                 sharedFeed.guestConnected(slot);
+                         });
 
         auto coopSessionId = std::make_shared<QString>();
         QObject::connect(worker, &StreamWorkerHost::coopSessionResolved, qApp,
@@ -6389,36 +8353,46 @@ int main(int argc, char* argv[])
                                         "machine will not ask again";
                          });
 
-        QObject::connect(worker, &StreamWorkerHost::responseReady, qApp,
-                         [respond, &g_LiveSunshineUids, &g_StreamEnds, &shareManager,
-                          &sessionMetrics, sessionFacts, sessionStartedAt, slot, uid, hostUuid,
-                          streamId](int code, QJsonObject bodyObj) {
-                             const bool ok = code == 200 && bodyObj["status"].toString() ==
-                                                                QLatin1String("streaming");
-                             sessionFacts->codec = bodyObj["videoCodec"].toString();
-                             sessionFacts->transport = bodyObj["transport_mode"].toString();
-                             if (ok) {
-                                 *sessionStartedAt = QDateTime::currentMSecsSinceEpoch();
-                                 sessionMetrics.reportStart(*sessionFacts);
-                             } else {
-                                 sessionMetrics.reportFailure(*sessionFacts, code);
-                             }
-                             if (ok) {
-                                 bodyObj["slot"] = slot;
-                                 bodyObj["stream_id"] = streamId;
-                                 g_StreamEnds.begin(streamId, hostUuid, slot, uid, QString(),
-                                                    QDateTime::currentMSecsSinceEpoch());
-                                 g_LiveSunshineUids.insert(uid);
-                                 shareManager.setStreaming(slot, true);
-                             }
-                             respond(HttpResponse::json(bodyObj, ok ? 200 : code));
-                         });
+        QObject::connect(
+            worker, &StreamWorkerHost::responseReady, qApp,
+            [respond, &g_LiveSunshineUids, &g_StreamEnds, &shareManager, &sessionMetrics,
+             sessionFacts, sessionStartedAt, slot, uid, hostUuid, streamId, historyLine,
+             &historyBegin, guestLadder](int code, QJsonObject bodyObj) {
+                const bool ok =
+                    code == 200 && bodyObj["status"].toString() == QLatin1String("streaming");
+                sessionFacts->codec = bodyObj["videoCodec"].toString();
+                sessionFacts->transport = bodyObj["transport_mode"].toString();
+                if (ok) {
+                    *sessionStartedAt = QDateTime::currentMSecsSinceEpoch();
+                    sessionMetrics.reportStart(*sessionFacts);
+                } else {
+                    sessionMetrics.reportFailure(*sessionFacts, code);
+                }
+                if (ok) {
+                    bodyObj["slot"] = slot;
+                    bodyObj["stream_id"] = streamId;
+                    // The guest's ladder and the step it is on (issue #67,
+                    // step 2); no steps on the shared feed, which has none.
+                    bodyObj["guest_ladder"] = guestLadder;
+                    g_StreamEnds.begin(streamId, hostUuid, slot, uid, QString(),
+                                       QDateTime::currentMSecsSinceEpoch());
+                    g_LiveSunshineUids.insert(uid);
+                    shareManager.setStreaming(slot, true);
+                    if (hostUuid == NativeHostBackend::hostUuid())
+                        historyBegin(streamId, historyLine, QString(), shareManager.name(slot));
+                }
+                // A guest — invitation or booth — is not told why a Mac's
+                // display is away (that it is locked says its owner is away):
+                // a neutral sentence instead, the reason left to the log.
+                if (!ok) DisplayAwayAnswer::forGuest(bodyObj);
+                respond(HttpResponse::json(bodyObj, ok ? 200 : code));
+            });
 
         QObject::connect(
             worker, &StreamWorkerHost::ended, qApp,
             [worker, &g_Pool, &shareManager, &reapCoopSession, &sessionMetrics, &g_StreamEnds,
              &cancelGuestHostSessionSoon, &sharedFeed, sessionFacts, sessionStartedAt, slot, host,
-             uid, coopSessionId, streamId]() {
+             uid, coopSessionId, streamId, &historyEnd]() {
                 qInfo() << "[main] Player worker ended (slot" << slot << ")";
                 // As the owner's: a crash under a flowing stream brings the
                 // guest's page back, and what the stream held waits longer.
@@ -6426,6 +8400,8 @@ int main(int argc, char* argv[])
                 const bool comesBack =
                     worker->crashed() &&
                     g_StreamEnds.find(streamId, endedAt).state == StreamEnds::State::Live;
+                historyEnd(streamId, worker->crashed() ? ConnectionHistory::EndedBy::Server
+                                                       : ConnectionHistory::EndedBy::Client);
                 g_StreamEnds.end(streamId,
                                  worker->crashed() ? StreamEnds::State::Crashed
                                                    : StreamEnds::State::Ended,
@@ -6454,6 +8430,7 @@ int main(int argc, char* argv[])
                     sl.clientUniqueId.clear();
                     sl.hostUuid.clear();
                     sl.sessionToken.clear();
+                    sl.owner = StreamOwner{};
                     sl.coopSessionId.clear();
                     sl.appId = 0;
                     // Off the shared feed — this slot's, not a newer join's
@@ -6466,6 +8443,10 @@ int main(int argc, char* argv[])
                 // guest turned on stayed on under the owner's.
                 if (onVirtualDisplay)
                     VirtualDisplayJob::instance().releaseSoon(comesBack ? kCrashGraceMs : 0);
+                // A real display kept with the others off: back on once no
+                // stream is left on it (VDEXCLALL).
+                if (g_RestoreKeptSoon && !VirtualDisplayJob::keptDisplay().isEmpty())
+                    g_RestoreKeptSoon(comesBack ? kCrashGraceMs : kKeptReleaseGraceMs);
             });
 
         // However this worker goes — ended, left, ended by the owner — its
@@ -6478,6 +8459,8 @@ int main(int argc, char* argv[])
                                    NativeHostBackend::usesVirtualDisplay(appId);
         auto startWorker = [worker, respond, slot, appId, &g_Pool, hostUuidCopy, uid, onFeed,
                             feedTicket, &sharedFeed, virtualStream](QJsonObject withHole) {
+            // Quitting: no new worker (common/QuitSignals.h).
+            if (mw::quitting()) return;
             // On our virtual display: the display it took the primary role
             // from, as the owner path.
             if (virtualStream) withHole["previousPrimary"] = NativeHostBackend::previousPrimary();
@@ -6508,6 +8491,9 @@ int main(int argc, char* argv[])
             }
             SessionPool::Slot& sl = g_Pool.at(slot);
             sl.worker = worker;
+            g_SlotLaunchingSinceMs.remove(slot);
+            // The host's word now, as for the owner's slots (issue #69).
+            worker->setMicAllowed(MicUplink::hostAllows());
             sl.clientUniqueId = uid;
             sl.hostUuid = hostUuidCopy;
             sl.appId = appId;
@@ -6517,14 +8503,35 @@ int main(int argc, char* argv[])
         // told which external port the browser will aim at — the owner path's
         // sequence, generation guard included: a newer join on the slot while
         // the router is being asked stands this one down.
-        const quint16 mediaBase = appSettings.mediaBasePort();
+        // A real display's stream has the other displays off: a guest may
+        // join that display only (VDEXCLALL).
+        if (host->backendType == NativeHostBackend::typeName() &&
+            VirtualDisplay::launchBlockedByKeep(VirtualDisplayJob::keptDisplay(),
+                                                screenKeyForApp(appId),
+                                                NativeHostBackend::usesVirtualDisplay(appId))) {
+            worker->deleteLater();
+            respond(HttpResponse::error(
+                409, "The PC's other screens are off for another stream until it ends"));
+            return;
+        }
+        g_SlotLaunchingSinceMs[slot] = QDateTime::currentMSecsSinceEpoch();
         const quint64 generation = ++g_SlotLaunchGeneration[slot];
-        auto claimThenStart = [&routerPorts, &keepGuestHole, joinFeed, startWorker, cfg, slot,
-                               generation, worker, respond, mediaBase]() {
+        auto claimThenStart = [&routerPorts, &keepGuestHole, &releaseGuestHoleSoon, joinFeed,
+                               startWorker, cfg, slot, generation, worker, respond]() {
             joinFeed();
             keepGuestHole(slot);
+            // As the owner path: on the shared ports, no hole of its own,
+            // unless its worker ends up on a socket of its own all the same.
+            if (streamSharesPorts(cfg)) {
+                // A guest's hole goes as a guest's does
+                claimOwnHoleWhenAsked(
+                    routerPorts, worker, slot, generation,
+                    [&releaseGuestHoleSoon, slot]() { releaseGuestHoleSoon(slot); });
+                startWorker(withSharedPortsAnnounced(cfg));
+                return;
+            }
             routerPorts.claimMediaPort(
-                slot, static_cast<uint16_t>(mediaBase + slot), qApp,
+                slot, slotMediaPort(slot), qApp,
                 [&routerPorts, startWorker, cfg, slot, generation, worker,
                  respond](const RouterPortAllocator::Claim& claim, const QString& why) {
                     if (g_SlotLaunchGeneration.value(slot) != generation) {
@@ -6596,44 +8603,106 @@ int main(int argc, char* argv[])
             readyThenStart();
     };
 
+    // ── A booth's stream PIN (booth_stream_pin, issue #68) ────────────────────
+    // The owner stream of a host, as the PIN routes need it: on a named app when
+    // one is (two people may stream two apps of a native host side by side).
+    const auto boothStreamOf = [&g_Pool, &computerManager, isOwnerSlot,
+                                boothStreamKey](const QString& hostUuid, int appId) {
+        BoothRoutesDeps::Stream s;
+        if (NvComputer* host = computerManager.getHost(hostUuid)) {
+            const QString backend = host->backendType;
+            // Each device has its own session there: nothing is taken over.
+            s.supported = backend != QLatin1String("wolf") && backend != QLatin1String("multiseat");
+        }
+        for (int i = 0; i < g_Pool.size(); ++i) {
+            const SessionPool::Slot& sl = g_Pool.at(i);
+            if (!isOwnerSlot(i) || !sl.worker || sl.hostUuid != hostUuid) continue;
+            if (appId > 0 && sl.appId != appId) continue;
+            s.live = true;
+            s.key = boothStreamKey(sl);
+            s.appId = sl.appId;
+            s.owner = sl.owner;
+            break;
+        }
+        return s;
+    };
+    auto ownerProofs = std::make_shared<OwnerProof>();
+    shareDeps.proofs = ownerProofs;
+    shareDeps.boothPinFor = [&shareManager, &boothPins, boothStreamOf,
+                             liveBoothKeys](int slot) -> std::pair<QString, qint64> {
+        const BoothRoutesDeps::Stream s =
+            boothStreamOf(shareManager.hostForSlot(slot), shareManager.appForSlot(slot));
+        if (!s.live || !s.supported) return {};
+        boothPins.retainOnly(liveBoothKeys());
+        if (!boothPins.has(s.key)) boothPins.mint(s.key);
+        return {boothPins.read(s.key), static_cast<qint64>(boothPins.generation(s.key))};
+    };
+    shareDeps.boothManages = [&shareManager, boothStreamOf](const HttpRequest& req, int slot) {
+        const BoothRoutesDeps::Stream s =
+            boothStreamOf(shareManager.hostForSlot(slot), shareManager.appForSlot(slot));
+        return s.live && s.owner.sameAs(StreamOwner::of(req.isThisMachine,
+                                                        HttpServer::sessionTokenFromRequest(req)));
+    };
+    shareDeps.boothGuestGone = [&boothPins, boothStreamOf](const QString& hostUuid, int appId) {
+        const BoothRoutesDeps::Stream s = boothStreamOf(hostUuid, appId);
+        if (s.live && boothPins.has(s.key)) boothPins.rotate(s.key, BoothPin::Reason::Departed);
+    };
+    QObject::connect(&shareManager, &ShareManager::boothGuestStreamEnded, qApp,
+                     [&shareManager, guestGone = shareDeps.boothGuestGone](int slot) {
+                         guestGone(shareManager.hostForSlot(slot), shareManager.appForSlot(slot));
+                     });
+
     registerShareRoutes(server, shareManager, shareDeps);
+
+    BoothRoutesDeps boothDeps;
+    boothDeps.sessionToken = [](const HttpRequest& req) {
+        return HttpServer::sessionTokenFromRequest(req);
+    };
+    boothDeps.pairingKey = [&authManager](const QString& token) {
+        return authManager.sessionPairingKey(token);
+    };
+    boothDeps.machineName = [&authManager](const QString& token) {
+        return authManager.sessionMachineName(token);
+    };
+    boothDeps.hostKeyId = [&appSettings]() {
+        return PairingCrypto::keyId(appSettings.hostSigningPublicKey());
+    };
+    // The caller the server trusts: through a proxy on this machine, the
+    // visitor it names; through the tunnel, the address ICE settled on.
+    boothDeps.addressKey = [](const HttpRequest& req) {
+        return AuthManager::rateLimitKey(
+            AuthManager::attemptAddress(req.clientAddress, req.headers));
+    };
+    boothDeps.reportAuthFailure = [&server](const QString& address) {
+        server.reportAuthFailure(address);
+    };
+    boothDeps.ownerStream = boothStreamOf;
+    boothDeps.liveStreamKeys = liveBoothKeys;
+    boothDeps.joinLevel = [&appSettings]() { return appSettings.boothJoinLevel(); };
+    boothDeps.nowMs = []() { return QDateTime::currentMSecsSinceEpoch(); };
+    registerBoothRoutes(*server.router(), shareManager, boothPins, *ownerProofs, boothDeps);
+    boothTakeover = [&boothPins, ownerProofs, boothDeps](const HttpRequest& req,
+                                                         const QJsonObject& body,
+                                                         const BoothTakeover& target) {
+        return boothTakeoverRefusal(boothPins, *ownerProofs, boothDeps, req, body, target);
+    };
 
     // Diagnostics: the browsers' console (debug mode) and the "Download logs"
     // archive. Static: its thread must be joined after the event loop, and
     // before the Logger it reads the path of goes away.
     static LogArchive logArchive;
     // The names the archive replaces (LogScrubber): the hosts, this PC, the
-    // instance and the account the server runs as.
-    registerLogRoutes(server, logArchive, [&computerManager, &appSettings]() {
-        LogScrubber::Names names;
-        // This PC: its names, and every interface's address, so its own LAN,
-        // Tailscale and virtual adapters read as {A}.
-        names.thisMachine.names << AppSettings::machineName() << QSysInfo::machineHostName();
-        for (const QHostAddress& a : QNetworkInterface::allAddresses())
-            names.thisMachine.addresses << a.toString();
-        for (const QJsonValue& h : computerManager.getHostsJson()) {
-            const NvComputer* c =
-                computerManager.getHost(h.toObject().value(QStringLiteral("uuid")).toString());
-            if (!c) continue;
-            LogScrubber::Machine m;
-            m.names << c->name << c->customName;
-            for (const NvAddress* a :
-                 {&c->activeAddress, &c->localAddress, &c->remoteAddress, &c->manualAddress})
-                if (!a->isNull()) m.addresses << a->address();
-            // The host that is this PC is {A} too.
-            if (c->isLocalMachine()) {
-                names.thisMachine.names << m.names;
-                names.thisMachine.addresses << m.addresses;
-            } else {
-                names.hosts << m;
-            }
-        }
-        names.instance = appSettings.instanceName();
-        names.user = qEnvironmentVariable("USERNAME", qEnvironmentVariable("USER"));
-        return names;
+    // instance and the account the server runs as (scrubNames, above).
+    registerLogRoutes(server, logArchive, scrubNames);
+    // The owner's "Send feedback" (Feedback.h).
+    registerFeedbackRoutes(server, feedback);
+    // A page's error lines at a stream's end; a guest's by its slot's cookie.
+    registerErrorRoutes(server, errorReports, [&shareManager](const HttpRequest& req) {
+        return shareManager.slotForCookie(
+            HttpServer::cookieFromRequest(req, ShareManager::kPlayerCookie));
     });
 
-    // /ws2../ws4 carry a player's video and input. Only the mw_player cookie
+    // /ws2../ws5 carry a player's video and input. Only the mw_player cookie
     // that matches THAT slot's live activation opens them — the session-cookie
     // check the owner's slots go through would reject every player.
     server.setPlayerSlotAuthorizer([&shareManager](const HttpRequest& req, int slot) {
@@ -6651,6 +8720,27 @@ int main(int argc, char* argv[])
 
         quint16 activeHttp = server.httpPort();
         if (appSettings.httpPort(0) != activeHttp) appSettings.setHttpPort(activeHttp);
+
+        // A port taken in place of the one asked for may be one of the
+        // owner's list of router ports (router_ports_allowed): the list is
+        // refused from here on, as it would have been at the start. No hole
+        // already held can lead to this listener: a TCP forward of X to X
+        // exists only while the mux holds X, and then HTTPS cannot bind X.
+        const mw::routerports::AllowedPorts& allowed = mw::routerports::allowedPorts();
+        for (const quint16 active : {activeHttp, activeHttps}) {
+            if (active == 0 || !allowed.contains(active)) continue;
+            mw::routerports::AllowedPorts refused;
+            refused.state = mw::routerports::AllowedPorts::State::Invalid;
+            refused.why = QStringLiteral("%1: %2 is this server's own port, taken in place of the "
+                                         "one asked for")
+                              .arg(QLatin1String(mw::routerports::kAllowedKey))
+                              .arg(active);
+            mw::routerports::setAllowedPorts(refused);
+            qWarning().noquote() << "[Ports]" << refused.why
+                                 << "— the whole list is refused: nothing more is asked of the "
+                                    "router until it is mended";
+            break;
+        }
     }
 
     // Tell the manager which ports the server actually listens on, so its
@@ -6841,6 +8931,15 @@ int main(int argc, char* argv[])
     HostKeyVault hostKeys;
     appSettings.forgetLocalKey();
 
+    // Whether the internet link would work right now. Asked on its own by a
+    // caller that only waits for it (--wait-link): no key is made for the answer.
+    auto remoteReady = [&]() -> bool {
+        if (!rendezvousShouldRun() || !rendezvous.isOnline()) return false;
+        // Refreshes the verdict for next time; this call reads the last one.
+        probeEntry();
+        return entryAnswers && !rendezvous.entryUrl().isEmpty();
+    };
+
     // The way into this machine's own pages under a certificate the browser
     // already trusts.
     //
@@ -6862,38 +8961,83 @@ int main(int argc, char* argv[])
     // Empty whenever any part is missing or the internet is not an option here,
     // because a link that cannot work is worse than no link: it is single-use
     // and the user would have spent it. Every caller falls back to loopback.
-    auto remoteLink = [&](const QString& path) -> QString {
-        if (!rendezvousShouldRun() || !rendezvous.isOnline()) return {};
-        // Refreshes the verdict for next time; this call reads the last one.
-        probeEntry();
-        if (!entryAnswers) return {};
+    //
+    // The target alone, without its key: the link is OwnerHandoff::linkWith()
+    // of it and of a key made at that moment.
+    using MaybeTarget = std::optional<OwnerHandoff::Target>;
+    auto remoteTarget = [&, remoteReady](const QString& path) -> MaybeTarget {
+        if (!remoteReady()) return std::nullopt;
         const QString entry = rendezvous.entryUrl();
-        if (entry.isEmpty()) return {};
+        if (entry.isEmpty()) return std::nullopt;
+        return OwnerHandoff::Target{entry,
+                                    path.isEmpty() ? QString() : QStringLiteral("&p=") + path};
+    };
+    auto remoteLink = [&hostKeys, remoteTarget](const QString& path) -> QString {
+        const std::optional<OwnerHandoff::Target> target = remoteTarget(path);
         // Made here, for this link, once every other reason to hand out none
         // has been ruled out: a key waits ten minutes for the click it was
         // made for, and is in no file.
-        const QString key = hostKeys.mint();
-        return entry + QStringLiteral("#k=") + QString::fromLatin1(QUrl::toPercentEncoding(key)) +
-               (path.isEmpty() ? QString() : QStringLiteral("&p=") + path);
-    };
-    auto remoteAdminLink = [remoteLink]() -> QString {
-        return remoteLink(QStringLiteral("/admin"));
+        return target ? OwnerHandoff::linkWith(*target, hostKeys.mint()) : QString();
     };
 
     // The same page under this machine's own address, with a key of its own:
     // what an entry point opens when the internet link would not work. The key
     // is what tells the page it was opened by this machine's owner, here.
-    auto localLink = [&hostKeys, entryUrl](const QString& path) -> QString {
-        return entryUrl(path) + QStringLiteral("#k=") +
-               QString::fromLatin1(QUrl::toPercentEncoding(hostKeys.mint()));
+    auto localTarget = [entryUrl](const QString& path) -> OwnerHandoff::Target {
+        return OwnerHandoff::Target{entryUrl(path), QString()};
     };
-    // The link an entry point opens: the internet one when there is one that
+    auto localLink = [&hostKeys, localTarget](const QString& path) -> QString {
+        return OwnerHandoff::linkWith(localTarget(path), hostKeys.mint());
+    };
+    // The link an entry point opens is the internet one when there is one that
     // works, this machine's own otherwise. Each carries a key made for it, so
     // it is asked for at the click and never kept: not in a file, not in a
     // shortcut, not in a log.
-    auto ownerLink = [remoteLink, localLink](const QString& path) -> QString {
-        const QString remote = remoteLink(path);
-        return remote.isEmpty() ? localLink(path) : remote;
+
+    // What a browser this machine starts is given for the owner's link: this
+    // machine's handoff page, with a nonce made for that link's target and for
+    // @p account, the account the browser runs as (server/OwnerHandoff.h). The
+    // page trades the nonce for the link on its own loopback connection,
+    // POST /api/auth/owner-handoff, answered here.
+    //
+    // Empty when no page can be made for that account (never root, never one
+    // of the system's own) or no listener is up: the caller then opens what it
+    // opened when no link could be made, this machine's address without a key.
+    // On macOS a browser is given its link with no command line
+    // (OpenInBrowser.h), and it is the owner's link itself.
+    OwnerHandoff ownerHandoff;
+    server.setOwnerHandoffTrade([&ownerHandoff, &hostKeys](const HttpRequest& req, bool direct) {
+        return ownerHandoff.answer(
+            req, direct, [&req]() { return OwnerHandoff::connectionAccount(req); },
+            [&hostKeys]() { return hostKeys.mint(); });
+    });
+    auto openTarget = [&server, &ownerHandoff, &hostKeys,
+                       localTarget](const std::optional<OwnerHandoff::Target>& remote,
+                                    const QString& path, const MachineAccount& account) -> QString {
+        const OwnerHandoff::Target target = remote ? *remote : localTarget(path);
+#if defined(Q_OS_MACOS)
+        Q_UNUSED(ownerHandoff);
+        Q_UNUSED(server);
+        Q_UNUSED(account);
+        return OwnerHandoff::linkWith(target, hostKeys.mint());
+#else
+        Q_UNUSED(hostKeys);
+        const quint16 httpPort = server.activeHttpPort();
+        const quint16 httpsPort = server.activeHttpsPort();
+        if (httpPort == 0 && httpsPort == 0) return {};
+        const QString nonce = ownerHandoff.issue(target, account);
+        if (nonce.isEmpty()) {
+            Logger::warning(QStringLiteral("[OwnerHandoff] No page is made for the account that "
+                                           "asked: what opens is this machine's address, "
+                                           "without a key"));
+            return {};
+        }
+        return OwnerHandoff::pageUrl(httpPort, httpsPort, nonce);
+#endif
+    };
+    auto openLink = [openTarget, remoteTarget](const QString& path,
+                                               const MachineAccount& account) -> QString {
+        return openTarget(remoteTarget(path), path, account);
     };
 
     // An empty link that is only "not yet": the internet way in is wanted, but
@@ -6928,15 +9072,45 @@ int main(int argc, char* argv[])
     // `pending` is true while the internet link is only "not yet"
     // (remoteLinkPending): the url is then empty, for a caller that can wait to
     // ask again rather than settle for this machine's own address.
-    server.router()->get("/api/server/remote-link", [remoteLink, remoteLinkPending,
-                                                     localLink](const HttpRequest& req) {
+    //
+    // `?probe=1` asks that one thing and no link: the answer is `pending` alone,
+    // and no key is made, for a caller that is still waiting (--wait-link) and
+    // will ask for the link itself when it is opened.
+    //
+    // `?open=1` asks for what a browser is given instead (openTarget): the
+    // handoff page, with a nonce made for the account of the program that asks,
+    // read from the local channel. Asked over that channel and nowhere else:
+    // the tray client and --open-link, which start the browser themselves.
+    server.router()->get("/api/server/remote-link", [remoteLink, remoteReady, remoteLinkPending,
+                                                     localLink, remoteTarget,
+                                                     openTarget](const HttpRequest& req) {
         if (!req.isHostMachine)
             return HttpResponse::error(403, "Only available to the host "
                                             "machine");
+        if (req.queryParams.value(QStringLiteral("probe")) == QLatin1String("1")) {
+            HttpResponse resp = HttpResponse::json(
+                QJsonObject{{QStringLiteral("pending"), !remoteReady() && remoteLinkPending()}});
+            resp.headers["Cache-Control"] = "no-store";
+            return resp;
+        }
+        const bool open = req.queryParams.value(QStringLiteral("open")) == QLatin1String("1");
+        if (open && !req.localChannel)
+            return HttpResponse::error(403, "Only asked by a program of this machine");
         const QString path = req.queryParams.value(QStringLiteral("p"));
         static const QRegularExpression shape(QStringLiteral("^/[A-Za-z0-9_-]{1,32}$"));
         if (!path.isEmpty() && !shape.match(path).hasMatch())
             return HttpResponse::error(400, "Bad page");
+        if (open) {
+            const std::optional<OwnerHandoff::Target> remote = remoteTarget(path);
+            const bool pending = !remote && remoteLinkPending();
+            const QString url =
+                pending ? QString()
+                        : openTarget(remote, path, OwnerHandoff::accountOf(req.localCaller));
+            HttpResponse resp = HttpResponse::json(
+                QJsonObject{{QStringLiteral("url"), url}, {QStringLiteral("pending"), pending}});
+            resp.headers["Cache-Control"] = "no-store";
+            return resp;
+        }
         const QString remote = remoteLink(path);
         const bool pending = remote.isEmpty() && remoteLinkPending();
         const QString url = !remote.isEmpty() ? remote : pending ? QString() : localLink(path);
@@ -6958,6 +9132,48 @@ int main(int argc, char* argv[])
                                  return HttpResponse::error(403, "Only available from localhost");
                              return HttpResponse::json(streamActivity().toJson());
                          });
+
+    // POST /api/server/stream-disconnect {"id"} — the tray's Disconnect (issue
+    // #42). From the local channel (the tray of a server that runs as a
+    // service), or from a host or administrator session with its key; for
+    // anyone else it does not exist, a page on this machine without a session
+    // included. Never a script's (LocalRequest).
+    server.router()->post(
+        "/api/server/stream-disconnect",
+        [&authManager, disconnectStream](const HttpRequest& req) -> HttpResponse {
+            const QString token = HttpServer::sessionTokenFromRequest(req);
+            if (!StreamActivity::mayDisconnect(req.localChannel, req.isLocal, req.lanHttp,
+                                               authManager.isHostSession(token),
+                                               authManager.isAdminSession(token), req.adminLocked))
+                return HttpResponse::error(404, "Not Found");
+            const QString id =
+                QJsonDocument::fromJson(req.body).object().value(QStringLiteral("id")).toString();
+            if (disconnectStream(id) == 0)
+                return HttpResponse::json(QJsonObject{{"error", "gone"}}, 404);
+            return HttpResponse::json(QJsonObject{{"stopped", true}});
+        });
+
+    // POST /api/admin/connection-history — the connection history as a file
+    // (issue #42), the administrator's alone (ConnectionHistory::mayDownload):
+    // a POST, so that the admin key comes with it. Personal data, never kept
+    // in a cache. A byte-order mark first, or a spreadsheet reads the names in
+    // its own code page.
+    server.router()->post(
+        "/api/admin/connection-history",
+        [&connectionHistory](const HttpRequest& req) -> HttpResponse {
+            if (!ConnectionHistory::mayDownload(req.isLocal, req.localChannel, req.lanHttp))
+                return HttpResponse::error(403, "Only available to the administrator");
+            Logger::info(QStringLiteral("[ConnectionHistory] Downloaded from the admin page"));
+            HttpResponse resp;
+            resp.statusCode = 200;
+            resp.contentType = "text/csv; charset=utf-8";
+            resp.headers["Content-Disposition"] =
+                "attachment; filename=\"moonlightweb-connections.csv\"";
+            resp.headers["Cache-Control"] = "no-store";
+            resp.body = QByteArrayLiteral("\xEF\xBB\xBF") +
+                        connectionHistory.download(QDateTime::currentDateTime());
+            return resp;
+        });
 
     if (rendezvousShouldRun()) rendezvous.start();
 
@@ -7001,19 +9217,28 @@ int main(int argc, char* argv[])
 
     server.router()->post(
         "/api/local/focus",
-        [&controlChannel, ownerLink, adminLocked](const HttpRequest& req) -> HttpResponse {
+        [&controlChannel, openLink, entryUrl, adminLocked](const HttpRequest& req) -> HttpResponse {
             // Loopback only: this is the private IPC surface a second local
             // launch uses, never something a remote peer should trigger.
             if (!req.isLocal && !(req.adminLocked && req.isHostMachine))
                 return HttpResponse::error(403, "local only");
             QJsonObject obj;
+            const QString path = adminLocked ? QString() : QStringLiteral("/admin");
+            const MachineAccount self = OwnerHandoff::thisProcess();
             if (controlChannel.hasClients()) {
                 controlChannel.broadcastFocusAdmin();
                 obj["delivered"] = true;
+            } else if (!hasGuiSession() || !OwnerHandoff::mayOpenFor(self)) {
+                // A browser this server started would run as its account, and
+                // a service's is nobody's desktop. The program that asked runs
+                // on one: it opens the page itself, as its own account.
+                obj["delivered"] = false;
+                obj["open_here"] = true;
             } else {
-                // With a key: the page that opens is this
-                // machine's owner's.
-                openInBrowser(ownerLink(adminLocked ? QString() : QStringLiteral("/admin")));
+                // The handoff page, for this server's own account: the page
+                // that opens is this machine's owner's.
+                const QString url = openLink(path, self);
+                mw::openInBrowser(url.isEmpty() ? entryUrl(path) : url);
                 obj["delivered"] = false;
             }
             return HttpResponse::json(obj, 200);
@@ -7066,13 +9291,32 @@ int main(int argc, char* argv[])
             return kind == NetClassify::Kind::Public &&
                    NetClassify::sharesHostNetwork(req.clientAddress, {routerPorts.publicIp()},
                                                   QNetworkInterface::allAddresses());
+        },
+        [](const QString& why) {
+            // Built below, and forgotten before it goes (ControlTunnelForgotten).
+            if (g_ControlTunnel) g_ControlTunnel->dropAllPeers(why);
         });
 
     // A device asking in by the QR code it shows, approved by the administrator
     // (server/PhonePairing.h). Here, after the rendezvous client: the QR code
     // opens this machine's public link while its line is up, which is where the
     // administrator's phone holds its session.
-    registerPairRequestRoutes(
+    // This host's own links, where a paired device of the house answers from
+    // (server/HouseLink.h): read on every answer, so that a cable plugged in or
+    // a Wi-Fi joined since the start counts at once.
+    const auto thisHostsLinks = []() {
+        QList<QPair<QHostAddress, int>> subnets;
+        for (const QNetworkInterface& i : QNetworkInterface::allInterfaces()) {
+            const auto flags = i.flags();
+            if (!flags.testFlag(QNetworkInterface::IsUp) ||
+                flags.testFlag(QNetworkInterface::IsLoopBack))
+                continue;
+            for (const QNetworkAddressEntry& e : i.addressEntries())
+                if (e.prefixLength() > 0) subnets.append({e.ip(), e.prefixLength()});
+        }
+        return subnets;
+    };
+    const std::function<bool()> qrPairingWaiting = registerPairRequestRoutes(
         *server.router(), authManager,
         {[&appSettings]() { return appSettings.hostSigningPublicKey(); },
          &HttpServer::sessionTokenFromRequest,
@@ -7095,21 +9339,48 @@ int main(int argc, char* argv[])
                  geoIpService.lookupIp(address, [](const QString&, const QString&) {});
              return city;
          },
-         []() {
-             // Read on every answer: a cable plugged in or a Wi-Fi joined since
-             // the start counts at once.
-             QList<QPair<QHostAddress, int>> subnets;
-             for (const QNetworkInterface& i : QNetworkInterface::allInterfaces()) {
-                 const auto flags = i.flags();
-                 if (!flags.testFlag(QNetworkInterface::IsUp) ||
-                     flags.testFlag(QNetworkInterface::IsLoopBack))
-                     continue;
-                 for (const QNetworkAddressEntry& e : i.addressEntries())
-                     if (e.prefixLength() > 0) subnets.append({e.ip(), e.prefixLength()});
-             }
-             return subnets;
-         },
+         thisHostsLinks, &HttpServer::isLocalRequest});
+
+    // A TV on plain HTTP (issue #42, server/LanHttp.h): one of the devices the
+    // owner listed in lan_http_clients, let in by the code it shows. Its book
+    // is its own, apart from the one above; its approval page is under the
+    // same public link while the line is up, and on this LAN otherwise.
+    LanHttpPairing lanHttpBook;
+    registerLanHttpRoutes(
+        *server.router(), authManager, lanHttpBook,
+        {[]() { return QDateTime::currentSecsSinceEpoch(); },
+         [&server](const QString& address) { server.reportAuthFailure(address); },
+         &HttpServer::sessionTokenFromRequest,
+         [&rendezvous]() { return rendezvous.isOnline() ? rendezvous.entryUrl() : QString(); },
+         [&server]() { return server.activeHttpsPort(); },
+         [&appSettings]() { return appSettings.hostSigningPublicKey(); }, thisHostsLinks,
          &HttpServer::isLocalRequest});
+    server.setLanHttpClientsProvider([&appSettings]() { return appSettings.lanHttpClients(); });
+    // The router's address, for the reverse proxies of the LAN. The allocator
+    // writes it in onDiscovered(), which the UPnP worker queues onto this
+    // (main) thread, and the server reads it here too: no other thread
+    // touches it. Empty until UPnP found the router.
+    {
+        QPointer<RouterPortAllocator> ports(&routerPorts);
+        server.setGatewayAddressProvider(
+            [ports]() { return ports ? ports->gatewayAddress() : QString(); });
+    }
+    // And the one host it reaches, by every route that names one: this
+    // machine's own, on Windows (LanHttp::hostAllowed, security review 13/11).
+    server.setLanHttpHostCheck([&computerManager](const QString& id) {
+        const NvComputer* host = computerManager.getHost(id);
+        return host &&
+               LanHttp::hostAllowed(host->uuid, host->backendType, NativeHostBackend::hostUuid(),
+                                    NativeHostBackend::typeName(), LanHttp::kStreamsThisPc);
+    });
+    // A TV opens the signalling socket of its own stream's slot, and no other.
+    server.setLanHttpSlotAuthorizer([&authManager, &g_Pool](const QString& token, int slot) {
+        const QString id = authManager.sessionIdForToken(token);
+        if (id.isEmpty()) return false;
+        return g_Pool
+            .slotsOfSession([&id](const QString& t) { return AuthManager::isTokenOf(t, id); })
+            .contains(slot);
+    });
 
     // ── The application, carried to a browser that cannot reach us ───────────
     //
@@ -7122,6 +9393,13 @@ int main(int argc, char* argv[])
     // It is created unconditionally: it does nothing at all until the rendezvous
     // line announces a browser, and the line only runs with consent.
     ControlTunnel controlTunnel(&server, &authManager, &appSettings, &rendezvous, &routerPorts);
+    // What comes in on a shared port for one of its agents is taken by it
+    // (the router's TCP 443). Declared after it, gone before it.
+    g_ControlTunnel = &controlTunnel;
+    struct ControlTunnelForgotten
+    {
+        ~ControlTunnelForgotten() { g_ControlTunnel = nullptr; }
+    } controlTunnelForgotten;
     // A device that signed in, or a player holding a live invitation, keeps its
     // tunnel when the introduction server goes away under it (TunnelPeerPolicy).
     controlTunnel.setKnownCaller([&server, &shareManager](const HttpRequest& req) {
@@ -7138,11 +9416,16 @@ int main(int argc, char* argv[])
     // The desktop session gets its tray from runTrayClient() instead.
     TrayManager trayManager(&server);
     trayManager.setUrlProvider([entryUrl](const QString& path) { return QUrl(entryUrl(path)); });
-    // A click opens the owner's link: the internet one, or this machine's own
-    // address with its key. The plain address above is what is written down
-    // (the log line at start-up), and what is left if no link could be made.
-    trayManager.setRemoteLinkProvider(ownerLink);
+    // A click opens the owner's link, the internet one or this machine's own
+    // address with its key, by way of the handoff page and a nonce made for the
+    // account this server runs as, which the browser it starts runs as. The
+    // plain address above is what is written down (the log line at start-up),
+    // and what is left if no link could be made.
+    trayManager.setRemoteLinkProvider(
+        [openLink](const QString& path) { return openLink(path, OwnerHandoff::thisProcess()); });
     trayManager.setActivityProvider(streamActivity);
+    trayManager.setDisconnectHandler(
+        [disconnectStream](const QString& id) { return disconnectStream(id) > 0; });
     trayManager.setAdminLocked(adminLocked);
     if (hasGuiSession()) trayManager.init();
     // A login item an earlier version wrote may name the bare binary, which
@@ -7202,21 +9485,39 @@ int main(int argc, char* argv[])
         // both on an ordinary connection, and a machine with no internet does
         // not sit staring at nothing — it opens loopback, which is exactly what
         // it did before.
+        //
+        // The first-run wizard is the exception (macOS/Linux): plain HTTP on
+        // loopback, without a key, so that a first launch shows the wizard and
+        // not the self-signed certificate's warning (server/FirstRunLink.h).
+        // Its last step moves to HTTPS. No plain listener: the HTTPS link.
+#ifdef Q_OS_WIN
+        const bool wizardOnHttp = false;
+#else
+        const bool wizardOnHttp = path == QStringLiteral("/setup");
+#endif
+        HttpServer* const plainServer = &server;
         const bool wantRemote = path == QStringLiteral("/admin") && rendezvousShouldRun();
         auto attemptsLeft = std::make_shared<int>(wantRemote ? 14 : 1);
         QTimer* opener = new QTimer(&app);
         opener->setInterval(400);
         QObject::connect(opener, &QTimer::timeout, &app, [=]() {
-            const QString link = wantRemote ? remoteAdminLink() : QString();
-            if (link.isEmpty() && --(*attemptsLeft) > 0) return;
+            const std::optional<OwnerHandoff::Target> remote =
+                wantRemote ? remoteTarget(path) : std::nullopt;
+            if (!remote && --(*attemptsLeft) > 0) return;
             opener->stop();
             opener->deleteLater();
-            const QString url = link.isEmpty() ? localLink(path) : link;
-            // Without its fragment: that is where the host key rides.
+            QString url =
+                wizardOnHttp ? FirstRunLink::wizardUrl(plainServer->activeHttpPort()) : QString();
+            // The handoff page, for the account this process runs as, which the
+            // browser it starts runs as; with none to be made, this machine's
+            // address without a key.
+            if (url.isEmpty()) url = openTarget(remote, path, OwnerHandoff::thisProcess());
+            if (url.isEmpty()) url = entryUrl(path);
+            // Without its fragment: that is where the nonce rides.
             QUrl logged(url);
             logged.setFragment(QString());
             qInfo() << "[main] Opening web UI:" << logged.toString();
-            openInBrowser(url);
+            mw::openInBrowser(url);
         });
         // Defer so the TLS listener is fully accepting before the browser hits it.
         QTimer::singleShot(1200, opener, [opener]() { opener->start(); });
@@ -7277,29 +9578,79 @@ int main(int argc, char* argv[])
 
     // The channel the other programs of this install reach this server by: the
     // tray icon of a server that runs as a service, the command line, a second
-    // launch (server/LocalChannel.h). Opened last, once every route it may ask
-    // for exists. A server that cannot open it says so and runs without one: it
-    // never shares a name something else already holds.
-    mw::localchannel::Server localChannel;
+    // launch (server/LocalChannel.h). Open since the start, it is routed to the
+    // server now, once every route it may ask for exists. A server that could
+    // not open it says so and runs without one: it never shares a name
+    // something else already holds.
+    *localChannelRoute = [&server](const mw::localchannel::Request& request,
+                                   mw::localchannel::Server::Respond respond) {
+        server.serveLocal(request, std::move(respond));
+    };
+    localChannel.route();
+    machineChannel.route();
+    Logger::info(QStringLiteral("[LocalChannel] routed to the server"));
+
+#ifndef Q_OS_WIN
+    // A stop by signal (systemctl stop, the package's pkill, a shutdown, the
+    // end of a session) quits as the quit route does, so that what is held on
+    // the router is taken off below. No new stream worker after it: a signal
+    // to the service reaches its workers too, and their browsers ask again.
     {
-        const QString endpoint = mw::localchannel::endpointFor(
-            mw::localchannel::channelName(mw::edition::productName(), mw::edition::devFlag()),
-            QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
         QString why;
-        const bool open = localChannel.listen(
-            endpoint,
-            [&server](const mw::localchannel::Request& request,
-                      mw::localchannel::Server::Respond respond) {
-                server.serveLocal(request, std::move(respond));
+        const bool caught = mw::quitsignals::install(
+            &app,
+            [](int signal) {
+                Logger::info(QStringLiteral("[System] Quit asked by %1")
+                                 .arg(mw::quitsignals::nameOf(signal)));
+                mw::beginQuit();
+                mw::quitsignals::restoreDefaults();
+                QCoreApplication::exit(0);
             },
             &why);
-        if (open)
-            Logger::info(QStringLiteral("[LocalChannel] open"));
-        else
-            Logger::error(QStringLiteral("[LocalChannel] not open: %1").arg(why));
+        if (!caught)
+            Logger::warning(
+                QStringLiteral("[System] Signals keep their default action: %1").arg(why));
     }
+#endif
+
+    // The admin page's box "One shared port for streams" is applied by a
+    // restart, once nothing it would cut runs (server/SharedPortsRestart.h).
+    SharedPortsRestart sharedPortsRestart(SharedPortsRestart::Probes{
+        [&appSettings]() { return appSettings.iceUdpMux(); },
+        []() { return IceMux::shared() != nullptr; },
+        [&g_Pool, &computerManager, &qrPairingWaiting, &lanHttpBook, &selfUpdater]() {
+            return g_Pool.anyInUse() || computerManager.pairingUnderWay() || qrPairingWaiting() ||
+                   lanHttpBook.pending(QDateTime::currentSecsSinceEpoch()) > 0 ||
+                   Provisioning::anyStepRunning() || selfUpdater.busy() || mw::quitting();
+        },
+        []() {
+            return mw::restart::now(
+                QStringLiteral("to apply \"One shared port for streams\", no stream running"));
+        }});
+    SharedPortsRestart::setShared(&sharedPortsRestart);
+    struct SharedPortsRestartForgotten
+    {
+        ~SharedPortsRestartForgotten() { SharedPortsRestart::setShared(nullptr); }
+    } sharedPortsRestartForgotten;
 
     const int exitCode = app.exec();
+    mw::beginQuit();
+#ifndef Q_OS_WIN
+    // Whatever ended the loop: a signal from here on ends the process at once,
+    // rather than being written to a pipe nobody reads any more.
+    mw::quitsignals::restoreDefaults();
+#endif
+    MicUplink::setHostStateElsewhere(nullptr);
+    // The router first, before anything else is torn down: what this host
+    // holds there is taken off within a budget, so that an uninstall or an
+    // update that asked this process to quit (--quit-server) leaves nothing
+    // on the box. A router that does not answer in time leaves the rest to
+    // the record, for the next start.
+    routerPorts.releaseBeforeExit(4000);
+    // A stream still running as the server stops: its line says so.
+    const QStringList stillOpen = g_HistoryOpen.keys();
+    for (const QString& streamId : stillOpen)
+        historyEnd(streamId, ConnectionHistory::EndedBy::Server);
     // Joins the overlay thread: a joinable std::thread left to a static
     // destructor would terminate the process on its way out.
     LatencyFlag::setEnabled(false);

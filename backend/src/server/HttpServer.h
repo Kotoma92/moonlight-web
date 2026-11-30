@@ -25,11 +25,15 @@
 #include <QNetworkInterface>
 #include <QHash>
 #include <QList>
+#include <QPointer>
+#include <QSet>
+#include <QStringList>
 #include <functional>
 #include <limits>
 #include "common/Types.h"
 #include "server/ConnectionGuard.h"
 #include "server/CertManager.h"
+#include "server/RequestGuard.h"
 
 class RestRouter;
 class StaticFileHandler;
@@ -85,6 +89,45 @@ public:
         m_PlayerSlotAuth = std::move(fn);
     }
 
+    /// Plain HTTP for the TVs the owner listed (issue #42, server/LanHttp.h):
+    /// lan_http_clients as written (AppSettings::lanHttpClients), asked again
+    /// at most every two seconds. Null: plain HTTP is for nobody.
+    /// The key a stream is told apart by: a TV's mw_lan_http on its plain HTTP
+    /// path (HttpRequest::lanHttp), the mw_session cookie everywhere else.
+    /// Empty on that path means no key at all, never "this machine": a caller
+    /// on it compares a non-empty value or nothing.
+    static QString streamTokenFromRequest(const HttpRequest& req);
+
+    /// Plain HTTP: whether a host a route names may be reached — this
+    /// machine's own only (LanHttp::hostAllowed, with what the server knows of
+    /// the host). Unset: none may.
+    void setLanHttpHostCheck(std::function<bool(const QString& hostId)> fn)
+    {
+        m_LanHttpHostCheck = std::move(fn);
+    }
+
+    void setLanHttpClientsProvider(std::function<QStringList()> fn)
+    {
+        m_LanHttpClients = std::move(fn);
+    }
+
+    /// The router's LAN address when UPnP found it, empty otherwise: a proxy
+    /// there is never taken for one of the LAN (RequestGuard::
+    /// proxiedHttpsFromLan). Called on this server's thread, which must be the
+    /// one that writes what it returns. Unset: no exclusion.
+    void setGatewayAddressProvider(std::function<QString()> fn)
+    {
+        m_GatewayAddress = std::move(fn);
+    }
+
+    /// Whether the TV holding the mw_lan_http token @p token may open the
+    /// stream socket of @p slot: that slot streams for its session. Null:
+    /// closed.
+    void setLanHttpSlotAuthorizer(std::function<bool(const QString& token, int slot)> fn)
+    {
+        m_LanHttpSlotAuth = std::move(fn);
+    }
+
     /// Slots at or above this index belong to players, not to the owner.
     void setFirstPlayerSlot(int slot) { m_FirstPlayerSlot = slot; }
 
@@ -100,6 +143,13 @@ public:
 
     /// The HTTP redirect server port.
     quint16 httpPort() const { return m_HttpPort; }
+
+    /// The port the plain HTTP server actually listens on (0 if it is not up):
+    /// httpPort() keeps the last port tried when every one of them failed.
+    quint16 activeHttpPort() const
+    {
+        return m_HttpServer && m_HttpServer->isListening() ? m_HttpServer->serverPort() : 0;
+    }
 
     /// Reload TLS configuration from cert/ directory.
     /// Called after Let's Encrypt certificate acquisition.
@@ -164,6 +214,9 @@ public:
         Socket, ///< accepted on one of our listening sockets
         Tunnel, ///< carried in over a rendezvous control tunnel
         Local,  ///< asked over the local channel, by a program of this install
+        /// on the plain HTTP port, from a device in lan_http_clients, under this
+        /// machine's own name (server/LanHttp.h): a TV, and nothing more
+        LanHttp,
     };
 
     /// Answer @p req and hand the response to @p respond, with no socket in
@@ -216,8 +269,14 @@ public:
         m_HomeScreenIdentity = std::move(fn);
     }
 
-    /// Set the AuthManager for PIN-based authentication of remote requests.
-    void setAuthManager(AuthManager* am) { m_AuthManager = am; }
+    /// Set the AuthManager for PIN-based authentication of remote requests. A
+    /// TV's session that goes takes its WebSocket along (closeLanHttpSocket).
+    void setAuthManager(AuthManager* am);
+    /// Closes the WebSocket of the TV whose session @p sessionId went: what it
+    /// sends there (ICE, input on the WebSocket fallback) is never checked
+    /// again once the socket is open (security review, O2). No-op for any other
+    /// session, which has no such socket.
+    void closeLanHttpSocket(const QString& sessionId);
 
     /// Whether an address can be the host machine itself, as /api/auth/host-key
     /// judges it (plausiblyHostAddress). Asked for a host session that has yet
@@ -226,6 +285,16 @@ public:
     {
         m_HostAddressPlausible = std::move(fn);
     }
+
+    /// The answer to POST /api/auth/owner-handoff (server/OwnerHandoff.h),
+    /// given the request and whether it came on one of this server's own
+    /// sockets. Asked before any other gate of the request: the trade makes
+    /// every check it needs itself, and spends its nonce on a refusal, which a
+    /// refusal by a gate in front of it would not. Unset: that path is 404.
+    void setOwnerHandoffTrade(std::function<HttpResponse(const HttpRequest&, bool direct)> fn)
+    {
+        m_OwnerHandoffTrade = std::move(fn);
+    }
     /// --noadmin: no request is granted admin rights, and the ones that change
     /// what the booth offers are refused (RequestGuard::lockedByNoAdmin).
     void setAdminLocked(bool locked) { m_AdminLocked = locked; }
@@ -233,6 +302,9 @@ public:
     /// share_in_booth_mode: under --noadmin, the share slots and a guest's PIN
     /// are let through (issue #40).
     void setBoothShare(bool allowed) { m_BoothShare = allowed; }
+    /// booth_stream_pin: under --noadmin, a stream is joined or taken over with
+    /// its own PIN, and the booth's PIN routes (/api/booth/*) are let through.
+    void setBoothPin(bool on) { m_BoothPin = on; }
     AuthManager* authManager() const { return m_AuthManager; }
 
     /// Check whether the request carries a valid session cookie.
@@ -293,12 +365,37 @@ private:
     /// used to scope the CSP's connect-src to the origin the page was served
     /// from; leave it empty for responses that are never a document (errors,
     /// early refusals).
+    /// @p lanHttpHost, for an answer to a TV on plain HTTP: the name it asked
+    /// under, validated; its policy then allows ws:// to that name, and no HSTS
+    /// goes with it.
     void sendResponse(QTcpSocket* socket, const HttpResponse& response,
-                      const QString& hostHeader = QString(), bool keepAlive = false);
+                      const QString& hostHeader = QString(), bool keepAlive = false,
+                      const QString& lanHttpHost = QString());
     /// Close @p socket once it has sat KEEPALIVE_IDLE_MS between two requests.
     void armIdleClose(QTcpSocket* socket);
     void stopIdleClose(QTcpSocket* socket);
     void handleWebSocketUpgrade(QTcpSocket* clientSocket, const QByteArray& requestData);
+    /// The rest of a WebSocket upgrade once it is allowed: the bridge to the
+    /// local server on @p targetPort, connected after @p delayMs.
+    void proxyWebSocket(QTcpSocket* clientSocket, const QByteArray& requestData, quint16 targetPort,
+                        int delayMs = 0);
+    /// A static file's answer, the same for every way in that serves them, but
+    /// for what @p arrival decides: the tunnel's home-screen shell and manifest,
+    /// and the icon of a link straight to one app the direct way in only.
+    HttpResponse staticFileAnswer(const HttpRequest& req, Arrival arrival) const;
+    /// Plain HTTP for a listed TV (issue #42): the validated Host when @p req
+    /// arrives as one, empty otherwise.
+    QString lanHttpArrival(const HttpRequest& req);
+    /// Logs proxyHintText() for @p req within the limits of m_ProxyHints.
+    void logProxyHint(const HttpRequest& req);
+    /// This machine's addresses and name, and the list, read again when two
+    /// seconds have passed.
+    void refreshLanHttpView();
+    /// Answer a TV on plain HTTP: its routes, its key, nothing else.
+    void serveLanHttp(HttpRequest req, ResponseCallback respond);
+    /// A TV's stream socket: its own slot's signalling, nothing else.
+    void upgradeLanHttp(QTcpSocket* clientSocket, const QByteArray& requestData,
+                        const HttpRequest& up, const QString& peer, const QString& lanHttpHost);
     bool isLanHost(const QString& host) const;
 
     /// Push CertManager's public config onto the live SslServer as its public
@@ -307,9 +404,22 @@ private:
     void applyPublicSslConfig();
 
     /// Rewrite a shell or manifest @p resp for a home-screen shortcut and answer
-    /// @p ifNoneMatch against the rewritten bytes. See HomeScreenShell.h.
+    /// @p ifNoneMatch against the rewritten bytes. See HomeScreenShell.h. A
+    /// manifest opens the link straight to one app @p appLink, when given.
     void personaliseForHomeScreen(const HttpRequest& req, HttpResponse& resp,
-                                  const QString& ifNoneMatch) const;
+                                  const QString& ifNoneMatch,
+                                  const QString& appLink = QString()) const;
+
+    /// Off the tunnel, rewrite the shell (@p shell) or the manifest a link
+    /// straight to one app is made into a home-screen icon from (issue #63; see
+    /// HomeScreenShell.h appIconPart), never stored, and answer @p ifNoneMatch
+    /// against the rewritten bytes.
+    void personaliseForAppIcon(const HttpRequest& req, HttpResponse& resp, bool shell,
+                               const QString& ifNoneMatch) const;
+
+    /// The bytes of a file this server serves, for an icon a home-screen
+    /// shortcut carries inlined; empty when there is no such file.
+    QByteArray homeScreenIcon(const char* path) const;
 
     QTcpServer* m_HttpServer;
     QTcpServer* m_HttpsServer;
@@ -327,6 +437,7 @@ private:
     StaticFileHandler* m_StaticFiles;
     std::function<HomeScreenIdentity(const HttpRequest&)> m_HomeScreenIdentity;
     std::function<bool(const QString& address)> m_HostAddressPlausible;
+    std::function<HttpResponse(const HttpRequest&, bool direct)> m_OwnerHandoffTrade;
     quint16 m_HttpPort;
     quint16 m_HttpsPort;
     quint16 m_ActiveHttpsPort = 0;
@@ -346,6 +457,23 @@ private:
 
     /// Player-slot gate (see setPlayerSlotAuthorizer). Null = closed.
     std::function<bool(const HttpRequest&, int slot)> m_PlayerSlotAuth;
+    /// Plain HTTP for the listed TVs (see setLanHttpClientsProvider).
+    std::function<QStringList()> m_LanHttpClients;
+    /// The router's address (setGatewayAddressProvider).
+    std::function<QString()> m_GatewayAddress;
+    /// How often a proxy is told what to add (logProxyHint).
+    RequestGuard::ProxyHintLimiter m_ProxyHints;
+    /// And the one host they reach (see setLanHttpHostCheck).
+    std::function<bool(const QString& hostId)> m_LanHttpHostCheck;
+    std::function<bool(const QString& token, int slot)> m_LanHttpSlotAuth;
+    QSet<QString> m_LanHttpUsable;
+    QSet<QString> m_OwnAddresses;
+    QSet<QString> m_OwnIpv4;
+    QString m_LocalName;
+    qint64 m_LanHttpReadAt = 0;
+    QSet<QString> m_LanHttpDroppedSaid;
+    /// The stream socket each TV holds, by session id: a new one closes it.
+    QHash<QString, QPointer<QTcpSocket>> m_LanHttpSockets;
     int m_FirstPlayerSlot = 2;
     /// Upper bound of the player-slot range (exclusive). Slots at or above this
     /// index are owner "extra" sessions, not players. INT_MAX = no extra range.
@@ -369,6 +497,7 @@ private:
     AuthManager* m_AuthManager = nullptr;
     bool m_AdminLocked = false;
     bool m_BoothShare = false;
+    bool m_BoothPin = false;
 
     /// Per-run secret required on admin writes (see adminKeyMatches). Generated
     /// in the constructor, never written to disk.

@@ -81,6 +81,19 @@ struct SessionConfig
 
     int bitrateKbps = 20000;
 
+    /// The rate was worked out for the size asked, not set by the viewer: the
+    /// browser's Auto, a guest's, the shared feed's. It then follows the
+    /// frame where the frame streamed is smaller (Selector's bitrateForFrame).
+    /// A rate the viewer set by hand stays the rate, like a codec chosen by
+    /// hand (codecAuto). False by default: nothing lowers it unasked.
+    bool bitrateFollowsFrame = false;
+
+    /// This session is the guests' shared feed: its process yields to the
+    /// owner's session on the CPU and the GPU (StreamPriority's Feed role,
+    /// Windows; MW_FEED_PRIORITY=same keeps the owner's standing). False for
+    /// every viewer's own session.
+    bool yieldsToOwner = false;
+
     /// Codecs the BROWSER accepts, best first. The engine intersects this with
     /// what the display's GPU can encode and picks the first survivor — which
     /// is why no codec question is ever asked (§27).
@@ -217,6 +230,17 @@ struct SessionConfig
     /// through the InputGateCallback. The OS may refuse elevated windows on its
     /// own regardless (see InputGate); this flag only ever narrows further.
     bool allowElevatedInput = true;
+
+    /// Act on the user's own unlocked desktop only: a TV on plain HTTP (issue
+    /// #42). No input is injected, and no picture is sent, while the input
+    /// desktop is any other (the secure desktop of UAC and Ctrl+Alt+Del) or
+    /// while the session is locked or not the active one, which Windows 11
+    /// shows on the user's own desktop: the session's lock state is read as
+    /// well (core/DesktopGate.h). Input is dropped, never queued, and what the
+    /// viewer held is let go of; the viewer keeps the last picture, and the
+    /// first one after is fresh and a key frame. Windows only: a session asked
+    /// with it elsewhere is refused. Each change is said once in the log.
+    bool defaultDesktopOnly = false;
 
     /// Silence the host's own speakers for the length of the session, the way
     /// GameStream's `localAudioPlayMode=0` does: the viewer hears the game, the

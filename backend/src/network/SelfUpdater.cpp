@@ -19,6 +19,7 @@
 #include "AddressRace.h"
 #include "RelaunchScript.h"
 #include "UpdateChecker.h"
+#include "common/ChildStdio.h"
 #include "common/Edition.h"
 #include "common/DetachedProcess.h"
 #include "common/Logger.h"
@@ -41,6 +42,8 @@
 #include <cmath>
 
 #ifdef Q_OS_WIN
+#include "common/OwnedChild.h"
+
 #include <windows.h>
 #else
 #include <sys/stat.h>
@@ -62,6 +65,7 @@ QString updateTaskName()
 bool updateTaskExists()
 {
     QProcess p;
+    mw::passOnlyStdio(p);
     p.start(QStringLiteral("schtasks.exe"),
             {QStringLiteral("/Query"), QStringLiteral("/TN"), updateTaskName()});
     if (!p.waitForFinished(10000)) {
@@ -199,9 +203,9 @@ SelfUpdater::SelfUpdater(UpdateChecker* checker, QObject* parent)
     // Same reasoning for the transient task the service path registers: it can
     // only be dropped once the update it was running is over. Detached — a
     // startup must not wait on schtasks.
-    QProcess::startDetached(QStringLiteral("schtasks.exe"),
-                            {QStringLiteral("/Delete"), QStringLiteral("/TN"), serviceTaskName(),
-                             QStringLiteral("/F")});
+    mw::startDetached(QStringLiteral("schtasks.exe"),
+                      {QStringLiteral("/Delete"), QStringLiteral("/TN"), serviceTaskName(),
+                       QStringLiteral("/F")});
 #endif
 }
 
@@ -595,6 +599,7 @@ QString SelfUpdater::startViaSystemTask(const QString& program, const QStringLis
 
     const QString name = serviceTaskName();
     QProcess reg;
+    mw::passOnlyStdio(reg);
     reg.start(QStringLiteral("schtasks.exe"),
               {QStringLiteral("/Create"), QStringLiteral("/TN"), name, QStringLiteral("/XML"),
                xmlPath, QStringLiteral("/F")});
@@ -605,6 +610,7 @@ QString SelfUpdater::startViaSystemTask(const QString& program, const QStringLis
     // /Run returns as soon as the task is queued. Its own child is the installer,
     // so nothing here is in our process tree any more.
     QProcess run;
+    mw::passOnlyStdio(run);
     run.start(QStringLiteral("schtasks.exe"),
               {QStringLiteral("/Run"), QStringLiteral("/TN"), name});
     if (!run.waitForFinished(20000) || run.exitCode() != 0)
@@ -647,28 +653,42 @@ void SelfUpdater::runInstaller()
         return;
     }
 
-    QString program = m_pkgPath; // "direct" — UAC consent on the host desktop
+    QString program = QFileInfo(m_pkgPath).absoluteFilePath(); // "direct" — UAC consent
     QStringList args = silent;
     if (m_method == QLatin1String("scheduled-task")) {
         // The task's action already carries the installer path + silent switches.
-        program = QStringLiteral("schtasks.exe");
+        // schtasks by its full path in System32, never looked up along PATH.
+        wchar_t system[MAX_PATH];
+        const UINT n = ::GetSystemDirectoryW(system, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) {
+            fail(QStringLiteral("Could not find the system folder"));
+            return;
+        }
+        program =
+            QString::fromWCharArray(system, static_cast<int>(n)) + QStringLiteral("\\schtasks.exe");
         args = {QStringLiteral("/Run"), QStringLiteral("/TN"), updateTaskName()};
     }
 
     // A tracked child rather than startDetached: an installer that declines to
     // run leaves NO trace anywhere (/SUPPRESSMSGBOXES turns every diagnostic
     // into an exit code and nothing else), and that code is the only thing that
-    // tells the difference between "still working" and "never started". Nothing
-    // depends on the child outliving us — Inno's SetupLdr waits for the real
-    // setup and forwards its exit code, and the setup that replaces this process
-    // is a grandchild that survives us being killed.
-    m_installer = new QProcess(this);
-    connect(m_installer, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
-        onInstallerFinished(code, status != QProcess::NormalExit);
-    });
-    m_installer->start(program, args);
-    if (!m_installer->waitForStarted(10000)) {
-        fail(QStringLiteral("Could not launch the installer: %1").arg(m_installer->errorString()));
+    // tells the difference between "still working" and "never started". But a
+    // child this process never ends (OwnedChild), not a QProcess: the installer
+    // asks this server to quit before it replaces it (--quit-server), and a
+    // QProcess would end the installer as this process quits cleanly. Inno's
+    // SetupLdr waits for the real setup and forwards its exit code.
+    delete m_ownedInstaller;
+    m_ownedInstaller = new mw::OwnedChild(this);
+    QString why;
+    if (!m_ownedInstaller->start(
+            program, args,
+            [this](quint32 code) {
+                // An exception code (0xC0000005 and the like) is a crash, as
+                // QProcess reported it.
+                onInstallerFinished(static_cast<int>(code), code >= 0xC0000000u);
+            },
+            &why)) {
+        fail(QStringLiteral("Could not launch the installer: %1").arg(why));
         return;
     }
 #else
@@ -799,6 +819,7 @@ void SelfUpdater::prepareBundle()
     {
         QProcess cs;
         cs.setProcessChannelMode(QProcess::MergedChannels);
+        mw::passOnlyStdio(cs);
         cs.start(QStringLiteral("/usr/bin/codesign"),
                  {QStringLiteral("-d"), QStringLiteral("-r-"), bundle});
         if (cs.waitForFinished(10000)) {
@@ -861,6 +882,7 @@ void SelfUpdater::prepareBundle()
                              shQuote(work));
                 if (launchDetached(swap)) m_state = State::Restarting;
             });
+    mw::passOnlyStdio(*m_installer);
     m_installer->start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), script});
 }
 #endif

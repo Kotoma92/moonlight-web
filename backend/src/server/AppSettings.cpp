@@ -20,7 +20,6 @@
 #include "common/Edition.h"
 #include "common/Logger.h"
 #include "common/PairingCrypto.h"
-#include "network/RouterPortPools.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -41,6 +40,8 @@
 #include <QUuid>
 
 #include <algorithm>
+#include <cmath>
+#include <optional>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -52,6 +53,18 @@ QString g_FileOverride;
 // a read that did not get the file's content is never written back. Per thread:
 // a read and the write it feeds run on the same one.
 thread_local bool t_LastReadIncomplete = false;
+
+// The systems where a real stream on the streams' shared ports has been seen
+// (Windows, Linux, macOS): there "ice_udp_mux" and "ice_tcp_443" are on by
+// default; elsewhere they stay off unless the file says true. Never seeded.
+bool sharedPortsSystem()
+{
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX) || defined(Q_OS_MACOS)
+    return true;
+#else
+    return false;
+#endif
+}
 } // namespace
 
 AppSettings::AppSettings()
@@ -283,6 +296,18 @@ void AppSettings::setSetupCompleted(bool completed)
     writeAll(obj);
 }
 
+QString AppSettings::provisioningApplied() const
+{
+    return readAll().value("provisioning_applied").toString();
+}
+
+void AppSettings::setProvisioningApplied(const QString& fingerprint)
+{
+    QJsonObject obj = readAll();
+    obj["provisioning_applied"] = fingerprint;
+    writeAll(obj);
+}
+
 // ── Audio time-stretch (WSOLA) ─────────────────────────────────────────────────
 
 bool AppSettings::audioTimeStretch() const
@@ -296,6 +321,18 @@ bool AppSettings::audioTimeStretch() const
 QString AppSettings::micDevice() const
 {
     return readAll().value("mic_device").toString().trimmed();
+}
+
+bool AppSettings::viewerMicAllowed() const
+{
+    return readAll().value("viewer_mic_allowed").toBool(true);
+}
+
+void AppSettings::setViewerMicAllowed(bool allowed)
+{
+    QJsonObject obj = readAll();
+    obj["viewer_mic_allowed"] = allowed;
+    writeAll(obj);
 }
 
 // ── Stream worker (per-session child process) ─────────────────────────────────
@@ -425,6 +462,11 @@ bool AppSettings::sessionMetricsAllowed() const
     return sessionMetricsEnabled();
 }
 
+bool AppSettings::errorReportsAllowed() const
+{
+    return sessionMetricsAllowed();
+}
+
 void AppSettings::setMetricsReporting(bool enabled)
 {
     // One answer, both censuses. The disclosure the user reads describes them
@@ -475,12 +517,20 @@ void AppSettings::seedDocumentedDefaults()
         obj["share_in_booth_mode"] = false;
         changed = true;
     }
-    if (!obj.contains("stream_worker_enabled")) {
-        obj["stream_worker_enabled"] = true;
+    if (!obj.contains("booth_stream_pin")) {
+        obj["booth_stream_pin"] = false;
         changed = true;
     }
-    if (!obj.contains("media_base_port")) {
-        obj["media_base_port"] = static_cast<int>(mw::routerports::kMediaBasePort);
+    if (!obj.contains("booth_join_level")) {
+        obj["booth_join_level"] = QStringLiteral("viewer");
+        changed = true;
+    }
+    if (!obj.contains("booth_takeover_idle_minutes")) {
+        obj["booth_takeover_idle_minutes"] = kBoothTakeoverIdleMinutes;
+        changed = true;
+    }
+    if (!obj.contains("stream_worker_enabled")) {
+        obj["stream_worker_enabled"] = true;
         changed = true;
     }
     if (!obj.contains("native_host_enabled")) {
@@ -505,6 +555,9 @@ void AppSettings::seedDocumentedDefaults()
         obj["ice_tcp_passive"] = true;
         changed = true;
     }
+    // "ice_udp_mux" and "ice_tcp_443" are never seeded: absent, they follow
+    // the code's default (sharedPortsSystem()), which an update can still
+    // change; a value in the file is the owner's own.
     // The administrator's ceilings (AppSettings.h), none until one is written.
     if (!obj.contains("max_allowed_frame_rate")) {
         obj["max_allowed_frame_rate"] = 0;
@@ -901,27 +954,27 @@ void AppSettings::setRemoteDesktopReturn(bool enabled)
     writeAll(obj);
 }
 
+// Debug mode starts on in the DEV edition, and only there: whoever installs it
+// is testing for us, and the logs they send back are the point (issue #48: a
+// zip without the page's pipeline lines could not tell the link from the
+// decoder). A box unticked in the admin page writes false and holds. A release,
+// and a release build started with --dev, keep it off.
+//
+// The old second box, verbose_logs, counts only where the file holds it: its
+// own default was the DEV edition's too, and letting an absent key default to
+// true would tick again the box a DEV tester had just unticked.
 bool AppSettings::debugMode() const
 {
-    return readAll().value("debug_mode").toBool(false);
+    const QJsonObject obj = readAll();
+    return obj.value("debug_mode").toBool(mw::edition::isDevBuild()) ||
+           obj.value("verbose_logs").toBool(false);
 }
 
 void AppSettings::setDebugMode(bool enabled)
 {
     QJsonObject obj = readAll();
     obj["debug_mode"] = enabled;
-    writeAll(obj);
-}
-
-bool AppSettings::verboseLogs() const
-{
-    return readAll().value("verbose_logs").toBool(false);
-}
-
-void AppSettings::setVerboseLogs(bool enabled)
-{
-    QJsonObject obj = readAll();
-    obj["verbose_logs"] = enabled;
+    obj.remove("verbose_logs");
     writeAll(obj);
 }
 
@@ -982,16 +1035,76 @@ bool AppSettings::iceTcpPassive() const
     return obj.value("ice_tcp_passive").toBool(true);
 }
 
+bool AppSettings::iceUdpMuxChoice(const QJsonValue& stored, bool onByDefault)
+{
+    if (stored.isBool()) return stored.toBool();
+    // Nothing in the file: the default of this system. Something that is not
+    // a boolean is no wish for a port.
+    if (stored.isUndefined()) return onByDefault;
+    return false;
+}
+
+bool AppSettings::iceUdpMux() const
+{
+    QJsonObject obj = readAll();
+    return iceUdpMuxChoice(obj.value("ice_udp_mux"), sharedPortsSystem());
+}
+
+bool AppSettings::iceTcp443() const
+{
+    QJsonObject obj = readAll();
+    return iceUdpMuxChoice(obj.value("ice_tcp_443"), sharedPortsSystem());
+}
+
+bool AppSettings::sharedPortsByDefault()
+{
+    return sharedPortsSystem();
+}
+
+void AppSettings::applyRouterSwitches(QJsonObject& obj, const RouterSwitches& switches,
+                                      bool onByDefault)
+{
+    if (switches.upnp) obj["upnp_enabled"] = *switches.upnp;
+    // A ticked box asks for what this system does by default when it can: the
+    // key leaves the file. Never seeded, so a later default still reaches it.
+    const auto box = [&obj, onByDefault](const char* key, bool ticked) {
+        if (ticked && onByDefault)
+            obj.remove(QLatin1String(key));
+        else
+            obj[QLatin1String(key)] = ticked;
+    };
+    if (switches.sharedPorts) box("ice_udp_mux", *switches.sharedPorts);
+}
+
+void AppSettings::setRouterSwitches(const RouterSwitches& switches)
+{
+    QJsonObject obj = readAll();
+    applyRouterSwitches(obj, switches, sharedPortsSystem());
+    writeAll(obj);
+}
+
 bool AppSettings::debugIceDropUdp() const
 {
     QJsonObject obj = readAll();
     return obj.value("debug_ice_drop_udp").toBool(false);
 }
 
+bool AppSettings::debugIceMuxRefuse() const
+{
+    QJsonObject obj = readAll();
+    return obj.value("debug_ice_mux_refuse").toBool(false);
+}
+
 QString AppSettings::debugTunnelPublicAddress() const
 {
     QJsonObject obj = readAll();
     return obj.value("debug_tunnel_public_address").toString();
+}
+
+bool AppSettings::debugDevStandardPorts() const
+{
+    QJsonObject obj = readAll();
+    return obj.value("debug_dev_standard_ports").toBool(false);
 }
 
 bool AppSettings::sharedFeedEnabled() const
@@ -1012,6 +1125,143 @@ bool AppSettings::shareInBoothMode() const
 {
     // Only a real true, as above: letting guests into a booth is a decision.
     return readAll().value("share_in_booth_mode").toBool(false);
+}
+
+bool AppSettings::boothStreamPin() const
+{
+    // Only a real true: letting another device end someone's stream is a decision.
+    return readAll().value("booth_stream_pin").toBool(false);
+}
+
+QString AppSettings::boothJoinLevel() const
+{
+    // Whatever is not one of the four reads as the least a guest can do.
+    static const QStringList levels = {QStringLiteral("viewer"), QStringLiteral("gamer"),
+                                       QStringLiteral("desktop"), QStringLiteral("full")};
+    const QString level = readAll().value("booth_join_level").toString();
+    return levels.contains(level) ? level : QStringLiteral("viewer");
+}
+
+int AppSettings::boothTakeoverIdleMinutes() const
+{
+    // A whole number from 0 to the cap. 0 is a decision (never); anything the
+    // file holds that is not a whole number in range reads as the default, so
+    // a typo never turns the escape off nor sets it to a few seconds.
+    const QJsonValue v = readAll().value("booth_takeover_idle_minutes");
+    if (!v.isDouble()) return kBoothTakeoverIdleMinutes;
+    const double d = v.toDouble();
+    if (!(d >= 0.0 && d <= kBoothTakeoverIdleMaxMinutes) || d != std::floor(d))
+        return kBoothTakeoverIdleMinutes;
+    return static_cast<int>(d);
+}
+
+namespace {
+
+/// A whole number from 1 to max, or nothing. 365.0 is a whole number (JSON
+/// has no integer type); "365" (a string), 365.5, 0 and negatives are not.
+std::optional<int> wholeDays(const QJsonValue& v, int max)
+{
+    if (!v.isDouble()) return std::nullopt;
+    const double d = v.toDouble();
+    if (!(d >= 1.0 && d <= max) || d != std::floor(d)) return std::nullopt;
+    return static_cast<int>(d);
+}
+
+/// What the file held, for a log line: at most 32 characters, on one line.
+QString shownForLog(const QJsonValue& v)
+{
+    QString text =
+        v.isString()
+            ? v.toString()
+            : QString::fromUtf8(QJsonDocument(QJsonArray{v}).toJson(QJsonDocument::Compact))
+                  .mid(1)
+                  .chopped(1);
+    text = text.left(32);
+    for (QChar& c : text)
+        if (c.unicode() < 0x20 || c.unicode() == 0x7F) c = QLatin1Char('?');
+    return text;
+}
+
+} // namespace
+
+int AppSettings::rememberMeDays() const
+{
+    const QJsonObject obj = readAll();
+    const auto it = obj.find("remember_me_days");
+    if (it == obj.end()) return kRememberMeDaysDefault;
+    if (const auto days = wholeDays(*it, kRememberMeDaysMax)) return *days;
+    Logger::warning(QString("[AppSettings] remember_me_days is not a whole number from 1 to %1 "
+                            "(read: %2): %3 days apply")
+                        .arg(kRememberMeDaysMax)
+                        .arg(shownForLog(*it))
+                        .arg(kRememberMeDaysDefault));
+    return kRememberMeDaysDefault;
+}
+
+int AppSettings::rememberMeDaysAcknowledged() const
+{
+    // Only ever compared with the value in force, which is a whole number in
+    // range: anything else is "not acknowledged", the safe answer.
+    return wholeDays(readAll().value("remember_me_days_acknowledged"), kRememberMeDaysMax)
+        .value_or(0);
+}
+
+void AppSettings::setRememberMeDaysAcknowledged(int days)
+{
+    QJsonObject obj = readAll();
+    obj["remember_me_days_acknowledged"] = days;
+    writeAll(obj);
+}
+
+QStringList AppSettings::lanHttpClients() const
+{
+    // An entry that is not a string is left out rather than turned into one: a
+    // number here is a typo, and 3232235826 must not become an address.
+    QStringList out;
+    const QJsonValue v = readAll().value("lan_http_clients");
+    if (!v.isArray()) return out;
+    for (const QJsonValue& entry : v.toArray())
+        if (entry.isString()) out.append(entry.toString());
+    return out;
+}
+
+bool AppSettings::lanHttpShortApproval() const
+{
+    return readAll().value("lan_http_short_approval").toBool(true);
+}
+
+void AppSettings::setLanHttpShortApproval(bool enabled)
+{
+    QJsonObject obj = readAll();
+    obj["lan_http_short_approval"] = enabled;
+    writeAll(obj);
+}
+
+namespace {
+
+bool isShortHoursChoice(double hours)
+{
+    for (const int choice : AppSettings::kLanHttpShortHoursChoices)
+        if (hours == choice) return true;
+    return false;
+}
+
+} // namespace
+
+int AppSettings::lanHttpShortHours() const
+{
+    const QJsonValue v = readAll().value("lan_http_short_hours");
+    if (v.isDouble() && isShortHoursChoice(v.toDouble())) return v.toInt();
+    return kLanHttpShortHoursDefault;
+}
+
+bool AppSettings::setLanHttpShortHours(int hours)
+{
+    if (!isShortHoursChoice(hours)) return false;
+    QJsonObject obj = readAll();
+    obj["lan_http_short_hours"] = hours;
+    writeAll(obj);
+    return true;
 }
 
 QString AppSettings::keyboardLayoutFidelity() const
@@ -1096,16 +1346,32 @@ void AppSettings::setVirtualDisplayExclusive(bool enabled)
 {
     QJsonObject obj = readAll();
     obj["virtual_display_exclusive"] = enabled;
-    obj["virtual_display_exclusive_inherited"] = false;
+    // Left by an older server, which wrote it false on every change of the
+    // box: no longer read (virtualDisplayExclusiveInherited).
+    obj.remove("virtual_display_exclusive_inherited");
     writeAll(obj);
 }
 
 bool AppSettings::virtualDisplayExclusiveInherited() const
 {
+    // The admin's box itself: allowed means on for every browser that never
+    // chose (VDEXDEF, 16/11/2026). Whatever an older server stored under
+    // "virtual_display_exclusive_inherited" was written by that server on its
+    // own, never chosen by anyone, and is ignored.
+    return virtualDisplayExclusive();
+}
+
+bool AppSettings::virtualDisplayExclusiveEnforced() const
+{
     QJsonObject obj = readAll();
-    const QJsonValue inherited = obj.value("virtual_display_exclusive_inherited");
-    return inherited.isBool() ? inherited.toBool()
-                              : obj.value("virtual_display_exclusive").toBool(false);
+    return obj.value("virtual_display_exclusive_enforced").toBool(true);
+}
+
+void AppSettings::setVirtualDisplayExclusiveEnforced(bool enabled)
+{
+    QJsonObject obj = readAll();
+    obj["virtual_display_exclusive_enforced"] = enabled;
+    writeAll(obj);
 }
 
 QString AppSettings::virtualDisplayGpu() const
@@ -1235,6 +1501,20 @@ quint16 AppSettings::rememberedMediaPort(int slot) const
     return (port > 0 && port <= 65535) ? static_cast<quint16>(port) : 0;
 }
 
+QList<QPair<int, quint16>> AppSettings::rememberedMediaPorts() const
+{
+    QList<QPair<int, quint16>> out;
+    const QJsonObject media = readAll().value(kRouterPortsKey).toObject().value("media").toObject();
+    for (auto it = media.constBegin(); it != media.constEnd(); ++it) {
+        bool number = false;
+        const int slot = it.key().toInt(&number);
+        const int port = it.value().toInt();
+        if (number && slot >= 0 && port > 0 && port <= 65535)
+            out.append({slot, static_cast<quint16>(port)});
+    }
+    return out;
+}
+
 void AppSettings::rememberMediaPort(int slot, quint16 port)
 {
     if (port == 0 || slot < 0) return;
@@ -1257,6 +1537,53 @@ void AppSettings::forgetMediaPort(int slot)
     if (!media.contains(QString::number(slot))) return;
     media.remove(QString::number(slot));
     rp["media"] = media;
+    obj[kRouterPortsKey] = rp;
+    writeAll(obj);
+}
+
+/// The key of one of the streams' shared ports under router_ports.mux, empty
+/// for a number that is neither.
+static QString muxPortKey(int which)
+{
+    if (which == 0) return QStringLiteral("standard");
+    if (which == 1) return QStringLiteral("block");
+    return {};
+}
+
+quint16 AppSettings::rememberedMuxPort(int which) const
+{
+    const QString key = muxPortKey(which);
+    if (key.isEmpty()) return 0;
+    const QJsonObject mux = readAll().value(kRouterPortsKey).toObject().value("mux").toObject();
+    const int port = mux.value(key).toInt();
+    return (port > 0 && port <= 65535) ? static_cast<quint16>(port) : 0;
+}
+
+void AppSettings::rememberMuxPort(int which, quint16 port)
+{
+    const QString key = muxPortKey(which);
+    if (key.isEmpty() || port == 0) return;
+    if (rememberedMuxPort(which) == port) return;
+
+    QJsonObject obj = readAll();
+    QJsonObject rp = obj.value(kRouterPortsKey).toObject();
+    QJsonObject mux = rp.value("mux").toObject();
+    mux[key] = static_cast<int>(port);
+    rp["mux"] = mux;
+    obj[kRouterPortsKey] = rp;
+    writeAll(obj);
+}
+
+void AppSettings::forgetMuxPort(int which)
+{
+    const QString key = muxPortKey(which);
+    if (key.isEmpty()) return;
+    QJsonObject obj = readAll();
+    QJsonObject rp = obj.value(kRouterPortsKey).toObject();
+    QJsonObject mux = rp.value("mux").toObject();
+    if (!mux.contains(key)) return;
+    mux.remove(key);
+    rp["mux"] = mux;
     obj[kRouterPortsKey] = rp;
     writeAll(obj);
 }
@@ -1332,17 +1659,6 @@ void AppSettings::setUpnpEnabled(bool enabled)
     QJsonObject obj = readAll();
     obj["upnp_enabled"] = enabled;
     writeAll(obj);
-}
-
-uint16_t AppSettings::mediaBasePort() const
-{
-    const int kDefault = static_cast<int>(mw::routerports::kMediaBasePort);
-    const int port = readAll().value("media_base_port").toInt(kDefault);
-    const int maxBase = 65535 - mw::routerports::kMediaPortCount + 1;
-    if (port < 1024 || port > maxBase) {
-        return mw::routerports::kMediaBasePort;
-    }
-    return static_cast<uint16_t>(port);
 }
 
 // ── Internet Access ───────────────────────────────────────────────────────────

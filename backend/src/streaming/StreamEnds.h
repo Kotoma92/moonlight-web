@@ -22,6 +22,7 @@
 #include <QString>
 
 #include <algorithm>
+#include <functional>
 #include <iterator>
 
 // How each recent stream ended, kept for the page that lost it.
@@ -93,6 +94,19 @@ public:
         return endedEvent || stopAsked ? State::Ended : State::Crashed;
     }
 
+    /// What the log says of a worker's exit beyond its code and status. One
+    /// this server killed itself (@p killedAfterStop), because it was still
+    /// there well after a stop (a quit, a take-over, a revocation, a shared
+    /// session ended), is said to be that, not a crash, though its status
+    /// reads like one (SIGKILL: 9, CrashExit). Any other @p crashExit is a
+    /// crash of the process, whatever its session had said. Nothing for a
+    /// worker that exited by itself.
+    static QString exitNote(bool killedAfterStop, bool crashExit)
+    {
+        if (killedAfterStop) return QStringLiteral("killed after quit timeout");
+        return crashExit ? QStringLiteral("crashed") : QString();
+    }
+
     static QString name(State s)
     {
         switch (s) {
@@ -120,6 +134,17 @@ public:
         return name(e.state);
     }
 
+    /// Whether the page asking about @p e is the one that started it: the same
+    /// host, not an invited player's slot (@p playerSlot), the same key. On a
+    /// TV's plain HTTP path (@p keyRequired) a key at all, too: an empty one
+    /// is a page of this machine's, never the TV's (issue #42).
+    static bool askedByItsPage(const Entry& e, const QString& hostUuid, bool playerSlot,
+                               const QString& token, bool keyRequired)
+    {
+        if (keyRequired && token.isEmpty()) return false;
+        return e.hostUuid == hostUuid && !playerSlot && e.sessionToken == token;
+    }
+
     /// The stream @p id started streaming, on @p slot of @p hostUuid.
     /// @p signInScreen: of the console's sign-in screen (nameFor).
     void begin(const QString& id, const QString& hostUuid, int slot, const QString& clientUniqueId,
@@ -144,6 +169,7 @@ public:
     /// not recorded at all.
     void end(const QString& id, State state, qint64 nowMs)
     {
+        if (onEnd && !id.isEmpty()) onEnd(id);
         auto it = m_Entries.find(id);
         if (it == m_Entries.end() || it->state != State::Live) return;
         it->state = state;
@@ -161,6 +187,10 @@ public:
     }
 
     int size() const { return m_Entries.size(); }
+
+    /// Told of every end, however the stream went, and before the first word
+    /// is kept: what was good for that stream alone goes with it (LaunchGate).
+    std::function<void(const QString& id)> onEnd;
 
 private:
     static bool expired(const Entry& e, qint64 nowMs)

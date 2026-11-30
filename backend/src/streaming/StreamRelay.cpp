@@ -18,15 +18,18 @@
 #include "StreamRelay.h"
 #include "ClipboardBridge.h"
 #include "common/LoopbackKey.h"
+#include "InputActivity.h"
 #include "InputMessageCodec.h"
 #include "IMediaEngine.h"
 #include "MicUplink.h"
+#include "RelayBase.h"
 #include "NativeMediaEngine.h"
 
 extern "C" {
 #include "Limelight.h"
 }
 
+#include <QPointer>
 #include <QCoreApplication>
 #include <QThread>
 #include <QMetaObject>
@@ -210,9 +213,9 @@ bool StreamRelay::start()
     return true;
 }
 
-void StreamRelay::notifyClientTakenOver()
+void StreamRelay::notifyClientTakenOver(const QJsonObject& detail)
 {
-    sendExitNotice("takeover");
+    sendExitNotice("takeover", detail);
 }
 
 void StreamRelay::notifyClientRevoked()
@@ -225,7 +228,7 @@ void StreamRelay::notifyClientSessionEnded()
     sendExitNotice("session-ended");
 }
 
-void StreamRelay::sendExitNotice(const char* type)
+void StreamRelay::sendExitNotice(const char* type, const QJsonObject& detail)
 {
     // Exit notice over the WS before stop() closes it, so the browser can show
     // a graceful exit instead of a generic disconnect. sendTextMessage() only
@@ -234,7 +237,8 @@ void StreamRelay::sendExitNotice(const char* type)
     // TCP close. (The DataChannel relays need a stronger guarantee; see
     // ExitNotice.h.)
     if (!m_WsClient || m_Stopping) return;
-    QJsonObject obj{{"type", type}};
+    QJsonObject obj = detail;
+    obj.insert(QStringLiteral("type"), QString::fromLatin1(type));
     m_WsClient->sendTextMessage(
         QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact)));
     m_WsClient->flush();
@@ -676,6 +680,8 @@ void StreamRelay::onWsTextMessage(const QString& message)
 
     // An invited player only gets what the owner ticked. Dropped in silence.
     if (!InputMsg::allowed(type, m_InputPolicy)) return;
+    // Somebody using the stream, for a booth's idle take-over (InputActivity).
+    InputActivity::noteIfActivity(type);
 
     if (type == "keydown" || type == "keyup") {
         bool down = (type == "keydown");
@@ -689,7 +695,7 @@ void StreamRelay::onWsTextMessage(const QString& message)
         // policy, or a viewer could press keys with it.
         const InputMsg::HeldState held = InputMsg::readHeldState(
             msg, m_Shim->keyboardMode(), m_Shim->layoutFidelity(), m_InputPolicy);
-        m_Shim->syncHeldInputs(held.keys, held.buttons, held.buttonsHold);
+        m_Shim->syncHeldInputs(held.keys, held.buttons, held.buttonsHold, held.clientMs);
     } else if (type == "mousemove") {
         // Absolute mouse position (non-gaming mode) — same handling as
         // DataChannelRelay, otherwise the host cursor never moves in WSS.
@@ -814,6 +820,24 @@ void StreamRelay::onWsTextMessage(const QString& message)
     } else {
         qWarning() << "[StreamRelay] Unknown input type:" << type;
     }
+}
+
+void StreamRelay::setMicUplink(std::shared_ptr<MicUplink> mic)
+{
+    m_Mic = std::move(mic);
+    if (!m_Mic) return;
+    QPointer<StreamRelay> self(this);
+    m_Mic->setOnRevoked([self](const std::string& why) {
+        StreamRelay* relay = self.data();
+        if (!relay) return;
+        const QByteArray j = RelayBase::micOffMessage(QString::fromStdString(why));
+        QMetaObject::invokeMethod(
+            relay,
+            [relay, j]() {
+                if (relay->m_WsClient) relay->m_WsClient->sendTextMessage(QString::fromUtf8(j));
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 void StreamRelay::onWsBinaryMessage(const QByteArray& message)

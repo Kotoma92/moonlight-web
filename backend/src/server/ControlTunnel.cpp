@@ -23,13 +23,16 @@
 #include "common/LoopbackKey.h"
 #include "streaming/PacketMarking.h"
 #include "common/PairingCrypto.h"
+#include "network/IceMux.h"
 #include "network/RendezvousClient.h"
 #include "network/RouterPortAllocator.h"
 #include "network/RouterPortPools.h"
 #include "server/AppSettings.h"
 #include "server/AuthManager.h"
 #include "server/HttpServer.h"
+#include "server/InternetAccessOff.h"
 #include "server/TunnelPeerPolicy.h"
+#include "streaming/IcePriority.h"
 #include "streaming/IceUdpDrop.h"
 #include "streaming/SdpFingerprint.h"
 
@@ -100,6 +103,33 @@ bool isForbiddenHeader(const QString& name)
 constexpr int kMaxSocketsPerPeer = 8;
 constexpr int kMaxInFlightRequests = 24;
 
+// This file's words for a candidate's type and transport, for the line a tunnel
+// writes when its channel opens (TunnelDiag::openedLine).
+QString candidateType(const rtc::Candidate& c)
+{
+    switch (c.type()) {
+    case rtc::Candidate::Type::Host: return QStringLiteral("host");
+    case rtc::Candidate::Type::ServerReflexive: return QStringLiteral("srflx");
+    case rtc::Candidate::Type::PeerReflexive: return QStringLiteral("prflx");
+    case rtc::Candidate::Type::Relayed: return QStringLiteral("relay");
+    case rtc::Candidate::Type::Unknown: break;
+    }
+    return QStringLiteral("unknown");
+}
+
+QString candidateTransport(const rtc::Candidate& c)
+{
+    switch (c.transportType()) {
+    case rtc::Candidate::TransportType::Udp: return QStringLiteral("udp");
+    case rtc::Candidate::TransportType::TcpActive: return QStringLiteral("tcp-active");
+    case rtc::Candidate::TransportType::TcpPassive: return QStringLiteral("tcp-passive");
+    case rtc::Candidate::TransportType::TcpSo: return QStringLiteral("tcp-so");
+    case rtc::Candidate::TransportType::TcpUnknown: return QStringLiteral("tcp");
+    case rtc::Candidate::TransportType::Unknown: break;
+    }
+    return QStringLiteral("unknown");
+}
+
 } // namespace
 
 ControlTunnel::ControlTunnel(HttpServer* http, AuthManager* auth, AppSettings* settings,
@@ -139,6 +169,7 @@ ControlTunnel::ControlTunnel(HttpServer* http, AuthManager* auth, AppSettings* s
     connect(m_Ports, &RouterPortAllocator::gatewayMissing, this,
             [this]() { giveUpWaiting(QStringLiteral("no IGD on this network")); });
     connect(m_Ports, &RouterPortAllocator::portLost, this, &ControlTunnel::onPortLost);
+    connect(m_Ports, &RouterPortAllocator::tcp443Changed, this, &ControlTunnel::onTcp443Changed);
     connect(m_Ports, &RouterPortAllocator::switchedOff, this, [this]() {
         const QList<uint16_t> spare = m_FreePorts;
         m_FreePorts.clear();
@@ -178,6 +209,13 @@ void ControlTunnel::requestTunnelPort()
 
     m_Ports->claimTunnelPort(this, [this](const RouterPortAllocator::Claim& claim,
                                           const QString& why) {
+        // Internet Access turned off while the router was answering: the hole
+        // goes back, and the browsers waiting for one go (startPeer).
+        if (!mw::internetoff::tunnelAdmits(*m_Settings)) {
+            if (claim.external != 0) m_Ports->releaseTunnelPort(claim.external);
+            giveUpWaiting(QStringLiteral("Internet Access is off"));
+            return;
+        }
         if (claim.external == 0) {
             giveUpWaiting(why);
             return;
@@ -327,6 +365,15 @@ void ControlTunnel::onSessionOpened(const QString& sessionId)
         Logger::warning(QStringLiteral("[Tunnel] Session %1 announced twice").arg(sessionId));
         return;
     }
+    // The line may still bring a browser after Internet Access was turned off:
+    // it goes in the same turn as the tunnels (server/InternetAccessOff.h).
+    if (!mw::internetoff::tunnelAdmits(*m_Settings)) {
+        Logger::info(
+            QStringLiteral("[Tunnel] Browser on session %1 refused — Internet Access is off")
+                .arg(sessionId.left(8)));
+        m_Rendezvous->closeSession(sessionId);
+        return;
+    }
 
     auto owned = std::make_shared<Peer>();
     Peer& p = *owned;
@@ -388,6 +435,14 @@ void ControlTunnel::onSessionOpened(const QString& sessionId)
 
 void ControlTunnel::startPeer(Peer& p)
 {
+    // Turned off while it waited for a hole: no connection is built for it.
+    // The peer is destroyed; every caller returns or looks the next one up.
+    if (!mw::internetoff::tunnelAdmits(*m_Settings)) {
+        const QString id = p.sessionId;
+        m_Rendezvous->closeSession(id);
+        dropPeer(id, QStringLiteral("Internet Access is off"));
+        return;
+    }
     p.awaitingPort = false;
     m_WaitingPeers.removeAll(p.sessionId);
     if (p.port == 0) p.port = takeTunnelPort();
@@ -430,6 +485,14 @@ void ControlTunnel::createPeerConnection(Peer& p)
 void ControlTunnel::buildPeerConnection(Peer& p)
 {
     const QString sessionId = p.sessionId;
+    // A connection this one replaces is expected nowhere any more, and is no
+    // browser on 443. What the browser said it needs still stands.
+    endBy443(p, false);
+    uncount443(p);
+    p.public443CandidateSent = false;
+    p.by443Candidate.clear();
+    p.by443Mid.clear();
+    p.tookBy443 = false;
 
     // ICE for the control channel.
     //
@@ -574,9 +637,30 @@ void ControlTunnel::buildPeerConnection(Peer& p)
             }
         }
 
+        // The same listener's candidate as the router's TCP 443 gives it,
+        // where the router leads its 443 to the port the streams share
+        // (settings.json ice_tcp_443): whether it does is known on the main
+        // thread, which decides below. Last of this connection's candidates:
+        // a browser that gets through any other way never ends on it.
+        std::string by443Cand;
+        if (tcp && !publicIP.empty() && candidate.type() == rtc::Candidate::Type::Host) {
+            const auto addr = candidate.address();
+            if (addr.has_value() && QHostAddress(QString::fromStdString(*addr)).protocol() ==
+                                        QAbstractSocket::IPv4Protocol) {
+                try {
+                    rtc::Candidate rewritten = candidate;
+                    rewritten.changeAddress(publicIP, mw::ice::kTcp443);
+                    by443Cand = mw::ice::withPriority(
+                        rewritten.candidate(), mw::ice::lastResortPriority(candidate.priority()));
+                } catch (const std::exception&) {
+                    // No such copy, then: the listener's own candidates stand
+                }
+            }
+        }
+
         QMetaObject::invokeMethod(
             this,
-            [this, id, attempt, cand, mid, publicCand, tcp, publicIP, mappedPort]() {
+            [this, id, attempt, cand, mid, publicCand, by443Cand, tcp, publicIP, mappedPort]() {
                 Peer* pp = peer(id);
                 if (!pp || pp->attempt != attempt) return;
                 const auto send = [this, &id, &mid](const std::string& line) {
@@ -603,11 +687,40 @@ void ControlTunnel::buildPeerConnection(Peer& p)
                                      .arg(mappedPort)
                                      .arg(tcp ? QStringLiteral(" (TCP, listening)") : QString()));
                 }
+                // Kept, for a browser that said it needs 443 only: offered
+                // now if 443 leads here already, or once it does
+                // (onTcp443Changed())
+                if (!by443Cand.empty() && pp->by443Candidate.empty()) {
+                    pp->by443Candidate = by443Cand;
+                    pp->by443Mid = mid;
+                    offerBy443(*pp);
+                }
             },
             Qt::QueuedConnection);
     });
 
     p.pc->onStateChange([this, id, attempt](rtc::PeerConnection::State state) {
+        if (state == rtc::PeerConnection::State::Connected) {
+            // Connected, whichever way: nothing is expected for it on the
+            // streams' shared port any more
+            QMetaObject::invokeMethod(
+                this,
+                [this, id, attempt]() {
+                    Peer* pp = peer(id);
+                    if (!pp || pp->attempt != attempt) return;
+                    // Connected after its agent took a connection by the
+                    // shared port, which its ICE gate let in, and it is a
+                    // browser that asked for 443 (and was offered the copy):
+                    // a browser on 443, which keeps 443 while it is here
+                    if (pp->wants443 && pp->tookBy443 && !pp->countedOn443 && m_Ports) {
+                        pp->countedOn443 = true;
+                        m_Ports->peer443(true);
+                    }
+                    endBy443(*pp, true);
+                },
+                Qt::QueuedConnection);
+            return;
+        }
         if (state != rtc::PeerConnection::State::Failed &&
             state != rtc::PeerConnection::State::Closed)
             return;
@@ -659,6 +772,34 @@ void ControlTunnel::buildPeerConnection(Peer& p)
                 if (!pp || pp->attempt != attempt) return;
                 if (!pp->detached) m_Rendezvous->closeSession(id);
                 dropPeer(id, QStringLiteral("the channel closed"));
+            },
+            Qt::QueuedConnection);
+    });
+
+    // Which path the tunnel took, once, without an address: a car that only
+    // got through over TCP showed it in its streams' logs and never in the
+    // tunnel's (issue #48).
+    p.dc->onOpen([this, id, attempt]() {
+        QMetaObject::invokeMethod(
+            this,
+            [this, id, attempt]() {
+                const Peer* pp = peer(id);
+                if (!pp || pp->attempt != attempt || !pp->pc) return;
+                QString line = QStringLiteral("open — route not reported");
+                try {
+                    rtc::Candidate local;
+                    rtc::Candidate remote;
+                    if (pp->pc->getSelectedCandidatePair(&local, &remote)) {
+                        const auto addr = remote.address();
+                        line = TunnelDiag::openedLine(
+                            candidateType(local), candidateTransport(local), candidateType(remote),
+                            candidateTransport(remote),
+                            addr.has_value() ? QString::fromStdString(*addr) : QString());
+                    }
+                } catch (const std::exception&) {
+                    // No pair that can be described: the line says so.
+                }
+                Logger::info(QStringLiteral("[Tunnel] Session %1 %2").arg(id.left(8), line));
             },
             Qt::QueuedConnection);
     });
@@ -723,6 +864,18 @@ void ControlTunnel::dropUnfinishedPeers()
     }
 }
 
+void ControlTunnel::dropAllPeers(const QString& why)
+{
+    const QStringList ids = m_Peers.keys();
+    for (const QString& id : ids) {
+        const Peer* pp = peer(id);
+        if (!pp) continue;
+        // The server still counts it: it is told, while the line is up.
+        if (!pp->detached) m_Rendezvous->closeSession(id);
+        dropPeer(id, why);
+    }
+}
+
 void ControlTunnel::enforceDetachedCap()
 {
     for (;;) {
@@ -754,6 +907,10 @@ void ControlTunnel::dropPeer(const QString& sessionId, const QString& why)
         }
     }
     owned->sockets.clear();
+    // Nothing is expected for it on the streams' shared port from here on,
+    // and it is no browser on 443 any more
+    endBy443(*owned, false);
+    uncount443(*owned);
 
     // Detach the callbacks before the objects go. libdatachannel may still be
     // inside one on a thread of its own, and it must not come back to a peer
@@ -762,6 +919,7 @@ void ControlTunnel::dropPeer(const QString& sessionId, const QString& why)
         owned->dc->onMessage(nullptr, nullptr);
         owned->dc->onBufferedAmountLow(nullptr);
         owned->dc->onClosed(nullptr);
+        owned->dc->onOpen(nullptr);
         owned->dc->close();
     }
     if (owned->pc) {
@@ -781,6 +939,96 @@ void ControlTunnel::dropPeer(const QString& sessionId, const QString& why)
     Logger::info(QStringLiteral("[Tunnel] Session %1 closed — %2").arg(sessionId.left(8), why));
 }
 
+bool ControlTunnel::expectBy443(Peer& p)
+{
+    if (p.sharedFeed != 0) return true;
+    const quint16 leadsTo = m_Ports ? m_Ports->tcp443LeadsTo() : quint16{0};
+    IceMux* mux = IceMux::shared();
+    if (leadsTo == 0 || !mux || !p.pc) return false;
+    // Known there by the fragment its own description gives the browser: the
+    // first frame of a connection names it, and nothing else tells whose a
+    // connection that came in by 443 is
+    const auto description = p.pc->localDescription();
+    const std::string ufrag =
+        description ? description->iceUfrag().value_or(std::string()) : std::string();
+    if (ufrag.empty()) return false;
+    p.sharedFeed = mux->tcp().openHere(ufrag, {leadsTo});
+    return p.sharedFeed != 0;
+}
+
+void ControlTunnel::endBy443(Peer& p, bool connected)
+{
+    if (p.sharedFeed == 0) return;
+    if (IceMux* mux = IceMux::shared()) mux->tcp().close(p.sharedFeed, connected);
+    p.sharedFeed = 0;
+}
+
+void ControlTunnel::offerBy443(Peer& p)
+{
+    // Only to a browser that said it needs it, once, and not to one already
+    // connected; and only when 443 leads here and this connection's agent is
+    // expected where such a connection comes in: on the streams' shared port,
+    // where the server listens for it from this moment
+    if (!p.wants443 || p.public443CandidateSent || p.by443Candidate.empty() || !p.pc) return;
+    if (p.pc->state() == rtc::PeerConnection::State::Connected) return;
+    if (!expectBy443(p)) return;
+    p.public443CandidateSent = true;
+    m_Rendezvous->sendSignal(
+        p.sessionId,
+        QJsonObject{{QStringLiteral("type"), QStringLiteral("ice")},
+                    {QStringLiteral("candidate"), QString::fromStdString(p.by443Candidate)},
+                    {QStringLiteral("mid"), QString::fromStdString(p.by443Mid)}});
+    Logger::info(QStringLiteral("[Tunnel] Session %1 offered its public address on 443 as well "
+                                "(TCP, by the router's 443)")
+                     .arg(p.sessionId.left(8)));
+}
+
+void ControlTunnel::onTcp443Changed(quint16 leadsTo)
+{
+    if (leadsTo == 0) return;
+    for (const std::shared_ptr<Peer>& p : std::as_const(m_Peers))
+        if (p) offerBy443(*p);
+}
+
+void ControlTunnel::want443(Peer& p)
+{
+    const bool first = !p.wants443;
+    p.wants443 = true;
+    if (first && m_Ports) m_Ports->need443(mw::tcp443::Asker::Rendezvous);
+    offerBy443(p);
+}
+
+void ControlTunnel::uncount443(Peer& p)
+{
+    if (!p.countedOn443) return;
+    p.countedOn443 = false;
+    if (m_Ports) m_Ports->peer443(false);
+}
+
+void ControlTunnel::takeSharedConnection(quint32 feed, quint32 number)
+{
+    IceMux* mux = IceMux::shared();
+    if (!mux) return;
+    for (const std::shared_ptr<Peer>& p : std::as_const(m_Peers)) {
+        if (!p || p->sharedFeed != feed || feed == 0 || !p->pc) continue;
+        // Out of the listener, which forgets it: same process, nothing is
+        // copied. Its agent's own when the agent takes it, whose gate then
+        // decides on the frame as for a connection to its own listener; this
+        // object's to close when it does not (its checks are over, or too
+        // many were offered at once).
+        uintptr_t socket = mw::icemuxtcp::kNoSocket;
+        std::vector<uint8_t> frame;
+        if (!mux->tcp().take(feed, number, &socket, &frame)) return;
+        if (!p->pc->offerIceTcp(socket, reinterpret_cast<const char*>(frame.data()), frame.size()))
+            IceMuxTcp::closeTaken(socket);
+        else
+            p->tookBy443 = true;
+        return;
+    }
+    // Its connection is gone, or connected, since this one named it
+    mux->tcp().letGo(number);
+}
+
 void ControlTunnel::abort(Peer& p, const QString& why)
 {
     // The session id is copied out first: dropPeer() destroys the peer this
@@ -798,6 +1046,13 @@ void ControlTunnel::onSignal(const QString& sessionId, const QJsonObject& payloa
 {
     Peer* p = peer(sessionId);
     if (!p) return;
+    // No offer, answer or candidate once Internet Access is off: the browser
+    // goes now rather than at the turn that takes the tunnels down.
+    if (!mw::internetoff::tunnelAdmits(*m_Settings)) {
+        m_Rendezvous->closeSession(sessionId);
+        dropPeer(sessionId, QStringLiteral("Internet Access is off"));
+        return;
+    }
 
     const QString type = payload.value(QStringLiteral("type")).toString();
     if (type == QLatin1String("hello"))
@@ -842,6 +1097,12 @@ void ControlTunnel::handleHello(Peer& p, const QJsonObject& msg)
     }
 
     p.helloSeen = true;
+    // The browser's STUN probe got no answer: its network may let out nothing
+    // but TCP 443. A yes, and nothing else: no port, no address. It comes from
+    // the introduction server, on this host's own line to it (onSignal(), from
+    // RendezvousClient::signalReceived), before any session: bounded as such
+    // (mw::tcp443::Asker::Rendezvous).
+    if (msg.value(QStringLiteral("needs443")).toBool(false)) want443(p);
     sendSignedOffer(p);
 }
 
@@ -969,6 +1230,10 @@ void ControlTunnel::handleDiag(Peer& p, const QJsonObject& msg)
     // dropped without a word, so it cannot be used to write in this log.
     if (!p.answerVerified || p.diagSeen || channelOpen(p)) return;
     p.diagSeen = true;
+    // The connection did not come up: 443 is asked for, once for this
+    // connection, so that the browser's next try finds it (it says it needs
+    // it then). The same bounds as a hello's.
+    want443(p);
 
     const qint64 now = diagClockMs();
     closeDiagWindow();

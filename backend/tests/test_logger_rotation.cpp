@@ -22,11 +22,14 @@
  * the unbounded era gets its disk back on the first open, the archive glob
  * never touches a neighbouring worker or probe log, and the two callers whose
  * file is NOT a long-lived server log — an operator's --log path, a
- * per-session worker — are left completely alone.
+ * per-session worker — are left completely alone. And since 15/11/2026, a log
+ * that stops taking lines (an open or a write refused, a rollover whose new
+ * file cannot be made) comes back by itself and says how much it lost.
  */
 #include "test_framework.h"
 
 #include "common/Logger.h"
+#include "common/PrivilegedPlace.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -93,6 +96,32 @@ bool backdate(const QString& path, int secs)
                                   QFileDevice::FileModificationTime);
     f.close();
     return ok;
+}
+
+/// Every line of `path` that carries `tag`, and whether each one is whole:
+/// "<tag> <n> " followed by the filler and nothing else.
+bool wholeLines(const QString& path, const QString& tag, int expected, const QString& filler)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return false;
+    const QList<QByteArray> lines = f.readAll().split('\n');
+    f.close();
+    const QByteArray t = tag.toUtf8();
+    const QByteArray tail = filler.toUtf8();
+    QList<bool> seen(expected, false);
+    for (const QByteArray& line : lines) {
+        const int at = line.indexOf(t + ' ');
+        if (at < 0) continue;
+        const QByteArray rest = line.mid(at + t.size() + 1);
+        const int space = rest.indexOf(' ');
+        if (space <= 0) return false;
+        bool ok = false;
+        const int n = rest.left(space).toInt(&ok);
+        if (!ok || n < 0 || n >= expected || seen[n]) return false;
+        if (rest.mid(space + 1) != tail) return false;
+        seen[n] = true;
+    }
+    return !seen.contains(false);
 }
 
 /// Logger echoes every INFO to stdout. Filling a log several times over means
@@ -220,6 +249,117 @@ void run_logger_rotation_tests()
         CHECK(sizeOf(fixed) > kTotal); // grew straight past the brake
         CHECK(archivesOf(fixed).isEmpty());
     }
+
+    // ── A log that stops taking lines comes back by itself ──────────────────
+    // 15/11/2026: a host's log went silent at a rotation and stayed silent for
+    // hours, the server still running, until a restart. A refused open or
+    // write must close the file and try again, bounded in time, and the file
+    // must say how much was lost.
+    {
+        // A real path that cannot be opened: a directory under the log's name.
+        const QString blocked = dir.filePath(QStringLiteral("blocked.log"));
+        CHECK(QDir().mkdir(blocked));
+        Logger::instance()->setReopenRetryForTests(3600 * 1000);
+        Logger::instance()->setLogFile(blocked, /*rotating=*/false);
+        CHECK(!Logger::instance()->hasLogFile());
+        writeLines(3);
+
+        // The path is free again, but the delay has not passed: no attempt on
+        // every line, a broken log costs one open per delay at most.
+        CHECK(QDir().rmdir(blocked));
+        writeLines(2);
+        CHECK(!QFile::exists(blocked));
+
+        Logger::instance()->setReopenRetryForTests(0);
+        Logger::info(QStringLiteral("blocked log is back"));
+        CHECK(Logger::instance()->hasLogFile());
+        CHECK(fileContains(blocked, QStringLiteral("Log resumed")));
+        CHECK(fileContains(blocked, QStringLiteral("5 lines lost")));
+        CHECK(fileContains(blocked, QStringLiteral("blocked log is back")));
+    }
+
+    // A write refused on an open file, then one refused reopen: the two lines
+    // are counted, and the first line that gets through follows the notice.
+    {
+        const QString live = dir.filePath(QStringLiteral("refused.log"));
+        Logger::instance()->setLogFile(live, /*rotating=*/false);
+        Logger::info(QStringLiteral("refused-before"));
+        Logger::instance()->failNextForTests(/*opens=*/1, /*writes=*/1);
+        Logger::info(QStringLiteral("refused-first"));  // the write is refused
+        Logger::info(QStringLiteral("refused-second")); // and so is the reopen
+        Logger::info(QStringLiteral("refused-after"));
+        CHECK(Logger::instance()->hasLogFile());
+        CHECK(fileContains(live, QStringLiteral("refused-before")));
+        CHECK(!fileContains(live, QStringLiteral("refused-first")));
+        CHECK(!fileContains(live, QStringLiteral("refused-second")));
+        CHECK(fileContains(live, QStringLiteral("2 lines lost")));
+        CHECK(fileContains(live, QStringLiteral("refused-after")));
+    }
+
+    // A rollover whose new file cannot be opened: the archive goes back under
+    // the live name and keeps the lines, and the next size check rolls it.
+    {
+        const QString kept = dir.filePath(QStringLiteral("kept.log"));
+        Logger::instance()->setReopenRetryForTests(-1); // the real delay
+        Logger::instance()->setLogFile(kept);
+        Logger::info(QStringLiteral("kept-marker"));
+        Logger::instance()->failNextForTests(/*opens=*/1, /*writes=*/0);
+        CHECK(fillUntilRollover(kept));
+        CHECK(Logger::instance()->hasLogFile());
+        const QStringList archives = archivesOf(kept);
+        CHECK(archives.size() == 1); // the refused roll left no archive of its own
+        if (archives.size() == 1) {
+            const QString archive = QFileInfo(kept).dir().filePath(archives.first());
+            CHECK(fileContains(archive, QStringLiteral("kept-marker")));
+            CHECK(!fileContains(archive, QStringLiteral("lines lost")));
+        }
+        CHECK(!fileContains(kept, QStringLiteral("lines lost")));
+    }
+    Logger::instance()->failNextForTests(0, 0);
+    Logger::instance()->setReopenRetryForTests(-1);
+
+    // ── Several writers on one file ─────────────────────────────────────────
+    // Every write goes to the end of the file, even with several writers: a
+    // server and the one that replaces it, a worker. Two descriptors opened
+    // the way the Logger opens its file, written in turn: every line whole.
+    // As a process with its user's rights, even where the suite runs elevated
+    // (the CI's runner): a privileged one opens only in a place of its own.
+    mw::place::setForTests(QString(), {}, /*privileged=*/false);
+    {
+        const QString filler(120, QLatin1Char('y'));
+        const QString shared = dir.filePath(QStringLiteral("shared.log"));
+        QFile one(shared), two(shared);
+        QString why;
+        CHECK(mw::place::openForAppend(one, &why));
+        CHECK(mw::place::openForAppend(two, &why));
+        for (int i = 0; i < 200; ++i) {
+            one.write(QStringLiteral("one %1 %2\n").arg(i).arg(filler).toUtf8());
+            one.flush();
+            two.write(QStringLiteral("two %1 %2\n").arg(i).arg(filler).toUtf8());
+            two.flush();
+        }
+        one.close();
+        two.close();
+        CHECK(wholeLines(shared, QStringLiteral("one"), 200, filler));
+        CHECK(wholeLines(shared, QStringLiteral("two"), 200, filler));
+
+        // After a rollover the Logger opens its file again: a second writer on
+        // the new file, and still every line whole.
+        const QString rolled = dir.filePath(QStringLiteral("rolled.log"));
+        Logger::instance()->setLogFile(rolled);
+        CHECK(fillUntilRollover(rolled));
+        QFile other(rolled);
+        CHECK(mw::place::openForAppend(other, &why));
+        for (int i = 0; i < 15; ++i) {
+            Logger::info(QStringLiteral("mine %1 %2").arg(i).arg(filler));
+            other.write(QStringLiteral("other %1 %2\n").arg(i).arg(filler).toUtf8());
+            other.flush();
+        }
+        other.close();
+        CHECK(wholeLines(rolled, QStringLiteral("mine"), 15, filler));
+        CHECK(wholeLines(rolled, QStringLiteral("other"), 15, filler));
+    }
+    mw::place::resetForTests();
 
     // Leave the singleton pointing somewhere harmless: QTemporaryDir cannot
     // remove a file this process still holds open.

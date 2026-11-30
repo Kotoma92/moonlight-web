@@ -20,6 +20,7 @@
 #include "HostAudioSink.h"
 #include "MicUplink.h"
 #include "DataChannelRelay.h"
+#include "DisplayAwayAnswer.h"
 #include "MediaTrackRelay.h"
 #include "SignalingServer.h"
 #include "StreamRelay.h"
@@ -700,6 +701,7 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
         // hand, and the browser resolves Auto to a codec before asking: only
         // its own word tells an offer from a wish. See setCodecAuto.
         nativeParams.codecAuto = m_CodecAuto;
+        nativeParams.bitrateFollowsFrame = m_BitrateFollowsFrame;
         nativeParams.hdr = media.nativeHost.hdrRequested;
         nativeParams.yuv444 = m_Config.chroma == ChromaSampling::C444;
         // Intra-refresh is only worth its cost when the client will decode
@@ -730,6 +732,7 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
         nativeParams.fallbackHeight = m_FallbackHeight;
         // Who is on the other end, for the administrator-window gate.
         nativeParams.viewerAdmin = m_ViewerAdmin;
+        nativeParams.defaultDesktopOnly = m_PlainHttp;
         // The "mute host audio" stream setting, honoured here as the GameStream
         // path honours it through localAudioPlayMode.
         nativeParams.muteHostAudio = m_Config.muteHostAudio;
@@ -801,7 +804,8 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
     // carries it: the WebRTC ones on the audio track, the WebSocket one as
     // frames on its socket.
     if (m_MicRequested) {
-        std::string why = MicUplink::refusal(hostIsHere, m_InputPolicy.unrestricted());
+        std::string why = MicUplink::refusal(hostIsHere, m_InputPolicy.unrestricted(),
+                                             m_MicAllowed && MicUplink::hostAllows());
         if (why.empty()) why = MicUplink::unavailable(m_MicDevice.toStdString());
         if (why.empty()) {
             auto mic = std::make_shared<MicUplink>(m_MicDevice.toStdString());
@@ -916,13 +920,15 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
         signaling->setEnableIceTcp(m_EnableIceTcp);
         signaling->setIceTcpPassive(m_IceTcpPassive);
         signaling->setDebugIceDropUdp(m_DebugIceDropUdp);
-        signaling->setAllowWsFallback(!m_AutoMode);
+        signaling->setAllowWsFallback(!m_AutoMode && !m_PlainHttp);
+        signaling->setPlainHttp(m_PlainHttp);
         signaling->setClientKind(m_ClientKind);
         signaling->setClientSameNetwork(m_ClientSameNetwork);
         signaling->setPairingIdentity(m_MwBindHostId, m_MwBindHostKey, m_MwBindBrowserKey);
         signaling->setMediaPort(m_MediaPort);
-        signaling->setMediaBasePort(m_MediaBasePort);
         signaling->setPresetMapping(m_UpnpPublicIp, m_UpnpExternalPort);
+        // The server's answer for this socket's own hole, still on its way
+        signaling->awaitHole(m_LateHoleExpected && !m_LateHoleCame);
 
         // If an explicit WS URL was set (e.g. public tunnel), apply it.
         if (!m_ExplicitWsUrl.isEmpty()) {
@@ -1027,13 +1033,15 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
         signaling->setEnableIceTcp(m_EnableIceTcp);
         signaling->setIceTcpPassive(m_IceTcpPassive);
         signaling->setDebugIceDropUdp(m_DebugIceDropUdp);
-        signaling->setAllowWsFallback(!m_AutoMode);
+        signaling->setAllowWsFallback(!m_AutoMode && !m_PlainHttp);
+        signaling->setPlainHttp(m_PlainHttp);
         signaling->setClientKind(m_ClientKind);
         signaling->setClientSameNetwork(m_ClientSameNetwork);
         signaling->setPairingIdentity(m_MwBindHostId, m_MwBindHostKey, m_MwBindBrowserKey);
         signaling->setMediaPort(m_MediaPort);
-        signaling->setMediaBasePort(m_MediaBasePort);
         signaling->setPresetMapping(m_UpnpPublicIp, m_UpnpExternalPort);
+        // The server's answer for this socket's own hole, still on its way
+        signaling->awaitHole(m_LateHoleExpected && !m_LateHoleCame);
 
         // If an explicit WS URL was set (e.g. public tunnel), apply it.
         if (!m_ExplicitWsUrl.isEmpty()) {
@@ -1086,6 +1094,22 @@ void StreamSession::onLaunchResult(bool ok, const BackendError& err, const Media
         qDebug() << "[Session] Relay + Signaling created, starting LiStartConnection...";
         QMetaObject::invokeMethod(m_Engine, startEngine, Qt::QueuedConnection);
     }
+}
+
+void StreamSession::lateHole(const QString& publicIp, quint16 externalPort)
+{
+    // Once: the server answers a worker once
+    if (m_LateHoleCame) return;
+    m_LateHoleCame = true;
+    m_UpnpPublicIp = externalPort != 0 ? publicIp : QString();
+    m_UpnpExternalPort = externalPort;
+    // No address in the log, the external port alone
+    if (externalPort != 0)
+        qInfo() << "[IceMux] this stream's own router hole came late, external port" << externalPort
+                << "— used from the connection being set up on";
+    else
+        qInfo() << "[IceMux] no router hole for this stream's own socket";
+    if (m_Signaling) m_Signaling->lateHole(m_UpnpPublicIp, m_UpnpExternalPort);
 }
 
 void StreamSession::applyInputPolicy(const InputMsg::Policy& policy)
@@ -1416,7 +1440,9 @@ void StreamSession::onShimConnectionFailed(const QString& error)
     // Best-effort quit via HTTPS
     quit();
 
-    m_Respond(HttpResponse::error(502, error));
+    // A Mac's display away comes tagged: the tag goes into "code"
+    // (DisplayAwayAnswer.h), every other failure answers as it always has.
+    m_Respond(HttpResponse::json(DisplayAwayAnswer::startFailure(error, 502), 502));
     emit sessionFailed(error);
     deleteLater();
 }

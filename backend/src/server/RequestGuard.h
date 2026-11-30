@@ -20,7 +20,10 @@
 #include "common/Types.h"
 
 #include <QByteArray>
+#include <QList>
 #include <QMap>
+#include <QPair>
+#include <QSet>
 #include <QString>
 
 /**
@@ -88,6 +91,104 @@ bool isLocalHostName(const QString& hostHeader);
 /// caller that forges one loses what its address was worth.
 bool forwardedByProxy(const QMap<QString, QString>& headers);
 
+/// Whether a request is this machine reaching itself on loopback and nothing
+/// wider: its socket peer is a loopback address (127.0.0.0/8, ::1, or
+/// ::ffff:127.x), it asked under a loopback name (localhost, 127.x, ::1), and
+/// no proxy on the way forwarded it. The narrowest form of the local privilege
+/// (Decision::localPrivilege, which also takes this machine's own LAN
+/// addresses and names): a request it holds for has that privilege too. It
+/// keeps the host's own plain-HTTP page from being sent to HTTPS
+/// (HttpServer::processRequest): a LAN caller that writes "localhost" in Host
+/// is sent there like everyone else, and so is a local reverse proxy unless
+/// proxiedHttpsOnLoopback() holds for it.
+bool loopbackOnly(const QString& peer, const QString& hostHeader,
+                  const QMap<QString, QString>& headers);
+
+/// Whether a plain-HTTP request is a reverse proxy on this machine relaying a
+/// browser that reached it over HTTPS: its socket peer is a loopback address
+/// (127.0.0.0/8, ::1, or ::ffff:127.x), and every protocol the proxy reports
+/// is https: each item of X-Forwarded-Proto, and the proto= of each element of
+/// Forwarded. At least one of the two is present; a Forwarded element without
+/// proto=, an empty item, a header given more than once (repeatedHeaders,
+/// lowercase) or any other value answers false. It decides one thing only:
+/// such a request is served on the plain port instead of being sent to HTTPS
+/// (HttpServer::processRequest), which the browser could not reach through
+/// the proxy. What the request may do is evaluate()'s, where a proxy header
+/// takes the local privilege away (forwardedByProxy).
+bool proxiedHttpsOnLoopback(const QString& peer, const QMap<QString, QString>& headers,
+                            const QSet<QString>& repeatedHeaders);
+
+/// Whether every protocol a proxy reports for its browser is https: each item
+/// of X-Forwarded-Proto, and the proto= of each element of Forwarded. At least
+/// one of the two is present; a Forwarded element without exactly one proto=,
+/// an empty item, a header given more than once (repeatedHeaders, lowercase)
+/// or any other value answers false. No other header counts.
+bool proxySaysHttps(const QMap<QString, QString>& headers, const QSet<QString>& repeatedHeaders);
+
+/// proxiedHttpsOnLoopback() for a reverse proxy elsewhere on the local
+/// network: the socket peer is a private IPv4 (LanHttp::isPrivateIpv4: 10/8,
+/// 172.16/12, 192.168/16, 169.254/16, "::ffff:" taken off; never CGNAT nor
+/// IPv6), is not @p gateway (the router, when known; empty: no exclusion), and
+/// proxySaysHttps() holds. It decides only that the request is served on the
+/// plain port instead of being sent to HTTPS; its rights are a remote
+/// browser's (evaluate(): a LAN peer has no local privilege).
+bool proxiedHttpsFromLan(const QString& peer, const QMap<QString, QString>& headers,
+                         const QSet<QString>& repeatedHeaders, const QString& gateway);
+
+/// Whether a request being sent to HTTPS looks relayed by a proxy on this
+/// machine or the local network that does not report HTTPS: a loopback or
+/// private IPv4 peer, a proxy header (forwardedByProxy(), X-Forwarded-Ssl or
+/// Front-End-Https), and proxySaysHttps() false. Then the server logs what to
+/// add, by header names only.
+bool proxyHintWanted(const QString& peer, const QMap<QString, QString>& headers,
+                     const QSet<QString>& repeatedHeaders);
+
+/// What a request on the plain-HTTP port gets, decided in this order: a TV
+/// the owner listed (@p listedTv, LanHttp) keeps its own path; behind a
+/// TLS-terminating tunnel (@p tunnelEdge: loopback peer, public Host), this
+/// machine on loopback (loopbackOnly()), or a reverse proxy here or on the
+/// LAN that reports HTTPS (proxiedHttpsOnLoopback(), proxiedHttpsFromLan()),
+/// it is served; anything else is sent to HTTPS. Rights are not decided here.
+enum class PlainArrival
+{
+    LanHttp,
+    Served,
+    Redirected,
+};
+PlainArrival plainArrival(bool listedTv, bool tunnelEdge, const QString& peer,
+                          const QString& hostHeader, const QMap<QString, QString>& headers,
+                          const QSet<QString>& repeatedHeaders, const QString& gateway);
+
+/// The log line for proxyHintWanted(): the peer's address and the NAMES of
+/// the proxy headers it carries, never their values, and what to add.
+QString proxyHintText(const QString& peer, const QMap<QString, QString>& headers,
+                      const QSet<QString>& repeatedHeaders);
+
+/// How often that line is written: once per peer per kWindowMs (the
+/// kMaxPeers most recent peers kept), and kGlobalMax lines per kWindowMs for
+/// all peers together, then a single Suppressed, then nothing until the
+/// window ends. The clock is the caller's (milliseconds).
+class ProxyHintLimiter
+{
+public:
+    enum class Verdict
+    {
+        Write,
+        Suppressed,
+        Silent,
+    };
+    static constexpr qint64 kWindowMs = 10 * 60 * 1000;
+    static constexpr int kMaxPeers = 32;
+    static constexpr int kGlobalMax = 20;
+    Verdict take(const QString& peer, qint64 nowMs);
+
+private:
+    QList<QPair<QString, qint64>> m_Peers; // oldest first
+    qint64 m_WindowStart = -1;
+    int m_InWindow = 0;
+    bool m_SuppressedSaid = false;
+};
+
 /// Whether a request body may be accepted. Requires application/json for any
 /// non-empty body, which also forces a CORS preflight on cross-origin writes.
 bool isBodyContentTypeAllowed(const QString& contentType, qsizetype bodySize);
@@ -152,6 +253,156 @@ Decision evaluate(const Request& req, const Context& ctx);
 /// and sessions have no business on it.
 bool localChannelRoute(const QString& method, const QString& path);
 
+/// One entry of localChannelRoute()'s list.
+struct LocalRoute
+{
+    const char* method;
+    const char* path;
+};
+
+/// The list localChannelRoute() reads, as it is: what a test walks, so that a
+/// route added to it later is covered by every test of the channel's gate.
+QList<LocalRoute> localChannelRoutes();
+
+/// Group attributes a token states, as winnt.h numbers them (checked against
+/// it on Windows, LocalChannel.cpp), so the verdict can be tested everywhere.
+inline constexpr quint32 kGroupEnabled = 0x00000004;  ///< SE_GROUP_ENABLED
+inline constexpr quint32 kGroupDenyOnly = 0x00000010; ///< SE_GROUP_USE_FOR_DENY_ONLY
+/// SECURITY_MANDATORY_MEDIUM_RID: the level of a program a person started.
+inline constexpr quint32 kMediumIntegrity = 0x00002000;
+
+/// Who the local channel lets in, from what its server end read of the caller.
+enum class LocalVerdict
+{
+    Admit,
+    StandardAccount, ///< read, and neither the server's account nor an administrator
+    Sandboxed,       ///< below medium integrity, an AppContainer, or a restricted token
+    Unreadable,      ///< the caller's token could not be read in full
+};
+
+/// The verdict on a caller of the local channel (Windows: what LocalChannel
+/// read of its token). Closed whenever in doubt:
+///   - nothing of the caller read → Unreadable;
+///   - a token below medium integrity, an AppContainer or a restricted one →
+///     Sandboxed, whoever it belongs to: a browser's renderer is the person's
+///     own account and an administrator's too;
+///   - the server's own account (@p serverSid) → Admit;
+///   - for a server that runs as a service (@p service), a member of the
+///     administrators (@p administratorsSid) → Admit, whether the group is
+///     enabled or there for deny only, as UAC leaves it in an administrator's
+///     unelevated programs: an administrator of this PC may already act as
+///     the system. Nobody else.
+/// Every SID here is the text one function writes (LocalChannel's sidText),
+/// compared with itself, never with text from elsewhere.
+LocalVerdict localCallerVerdict(bool service, const QString& serverSid,
+                                const QString& administratorsSid, const LocalCaller& caller);
+
+/// What the local channel answers before any route of it runs.
+enum class LocalGate
+{
+    Pass,      ///< the caller is let in and the route is one of the channel's
+    Forbidden, ///< 403 for any route: the caller is not let in
+    NotFound,  ///< 404: let in, but not a route of the channel
+};
+
+/// The local channel's one gate, in its order: who asks first, then what.
+/// A caller that is not let in is answered 403 whatever it asks, a route of
+/// the channel or not, so nothing about the routes is told to it.
+LocalGate localChannelGate(const QString& method, const QString& path, LocalVerdict verdict);
+
+/// The SID of the system account, as LocalChannel's sidText() writes it.
+inline constexpr char kSystemSid[] = "S-1-5-18";
+
+/// What a client of the local channel read of the server at the other end of
+/// its pipe, before it writes a byte (Windows, LocalChannel's serverIsOurs).
+/// Every field comes from the pipe or from the process it names, never from
+/// anything the server wrote. An empty text is one that could not be read.
+struct ServerFacts
+{
+    QString pipeOwnerSid; ///< the pipe's owner
+    QString tokenUserSid; ///< the server process's account, from its token
+    bool sessionRead = false;
+    quint32 sessionId = 0; ///< the server's session, read from the pipe
+    /// The server's executable, its final path; empty when its process is not
+    /// this account's to open, as a service's is not to a standard account.
+    QString image;
+    QString ownImage; ///< this program's executable, the same way
+    /// This install's folder (this program's, the same file as the server's
+    /// when that one is read) passes checkInstallDir: owned and writable by
+    /// SYSTEM, Administrators and TrustedInstaller alone.
+    bool installDirLocked = false;
+};
+
+/// Whether the server behind a pipe is this install's.
+enum class ServerVerdict
+{
+    Ours,
+    Unreadable,     ///< the pipe's owner, or either executable, could not be read
+    OtherOwner,     ///< the pipe belongs to neither this account, its administrators nor the system
+    OtherProgram,   ///< the server's executable is not this one
+    OtherAccount,   ///< the server runs as neither this account nor the system
+    NotSessionZero, ///< a system server outside session 0: not a service
+    NotLocked,      ///< a system server whose folder someone else may write to
+};
+
+/// The verdict on a server of the local channel. Closed whenever in doubt:
+///   - the pipe's owner unread → Unreadable; neither this account
+///     (@p accountSid), its administrators (@p administratorsSid) nor the
+///     system → OtherOwner;
+///   - this program's executable unread → Unreadable; the server's, when read,
+///     not the same file → OtherProgram;
+///   - the server's token read and this account's: its executable read, and
+///     Ours with the pipe owned by this account or, for a server it started
+///     elevated, its administrators;
+///   - the server's token read and the system's, or not read (a standard
+///     account may open neither a service's token nor its process) with a
+///     pipe the system owns: a service, known from the pipe alone, so the
+///     pipe owned by the system exactly, served from session 0, and this
+///     install's folder locked; else OtherOwner, NotSessionZero or NotLocked;
+///   - otherwise, the server's executable unread → Unreadable; any other
+///     token, or none read without the system as owner → OtherAccount.
+/// An administrators' pipe is never enough to find a service.
+ServerVerdict serverVerdict(const ServerFacts& facts, const QString& accountSid,
+                            const QString& administratorsSid);
+
+/// What a client of the local channel read of the server at the other end of
+/// its Unix socket, before it writes a byte (Linux, macOS). From the file
+/// system and the kernel, never from anything the server wrote; -1 or an
+/// empty text is what could not be read.
+struct UnixServerFacts
+{
+    /// The machine's socket of a service (LocalChannel's machineEndpoint), not
+    /// this account's.
+    bool machine = false;
+    /// The machine's: every folder from / to the socket's root's, the last
+    /// one root's or the service's, none of them a link or writable by group
+    /// or others. This account's: its folder this account's or root's, closed
+    /// to the writes of group and others.
+    bool folderLocked = false;
+    qint64 folderOwner = -1; ///< the socket's folder's owner
+    qint64 socketOwner = -1; ///< -1 too when it is not a socket
+    qint64 peerUid = -1;     ///< the server's account, from the kernel
+    qint64 ownUid = -1;      ///< this process's
+    QString peerExe;         ///< the server's executable (this account's socket)
+    QString ownExe;          ///< this program's, the same way
+};
+
+/// The verdict on a server of a Unix socket. Closed whenever in doubt:
+///   - the socket unread or not one → Unreadable;
+///   - the machine's: its folders locked (else NotLocked), the socket the
+///     folder owner's (else OtherOwner) and the server that account (else
+///     OtherAccount). The folder can only be made by root, so that is the
+///     service's word, as a pipe the system owns is on Windows;
+///   - this account's: the socket this account's or root's (else
+///     OtherOwner), the folder locked (else NotLocked), the server this
+///     account (else OtherAccount), and its executable read and this one
+///     (else Unreadable, OtherProgram).
+ServerVerdict unixServerVerdict(const UnixServerFacts& facts);
+
+/// A short reason for the log and an error message: what is wrong, with no
+/// path, account or process number in it.
+QString serverVerdictText(ServerVerdict verdict);
+
 /// The HTTP status a refused outcome must be answered with, 0 for Allow. Here
 /// rather than at the call site so the status is part of the tested contract.
 int blockStatus(Outcome outcome);
@@ -184,7 +435,15 @@ AdminTokenReply adminTokenReply(const Decision& decision, const Context& ctx, bo
 /// share slots, a guest's PIN), the admin unlock and the system actions. shareAllowed
 /// (share_in_booth_mode, issue #40) lets the share slots and a guest's PIN
 /// through, and nothing else.
-bool lockedByNoAdmin(const QString& method, const QString& path, bool shareAllowed = false);
+///
+/// boothPinAllowed (booth_stream_pin) opens the stream PIN's routes,
+/// /api/booth/*, which are shut otherwise whatever the verb. It replaces the
+/// share links rather than adding to them: no link is minted or read again and
+/// no guest's PIN is asked, while what the one streaming does to a guest who
+/// joined by the PIN (level, name, removal) goes on — each of those routes
+/// checks who asks.
+bool lockedByNoAdmin(const QString& method, const QString& path, bool shareAllowed = false,
+                     bool boothPinAllowed = false);
 
 /// Whether a session arrives over a tunnel whose browser key is not the one it
 /// was paired with (HttpServer::tunnelKeyRefused): @p boundKey is the session's

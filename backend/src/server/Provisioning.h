@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <QDateTime>
 #include <QString>
 
 class AppSettings;
@@ -50,6 +51,11 @@ namespace Provisioning {
 /// live checklist can observe it.
 bool applyOnce(const QString& exeDir, AppSettings& settings, ComputerManager& computers);
 
+/// How a provisioning file is named in the settings once applied: the SHA-256
+/// of what it holds and the moment it was written. A file installed again is
+/// another one, and is applied again.
+QString fingerprint(const QByteArray& content, const QDateTime& modified);
+
 /// Update one provisioning step in `<AppData>/provisioning.status.json`, the file
 /// the installer polls to render its live checklist. Steps: "install", "pairing",
 /// "arecord". States: "pending" | "running" | "done" | "failed" | "skipped".
@@ -60,6 +66,11 @@ void setStepStatus(const QString& step, const QString& state);
 /// "running", instead of having to know which flow (installer or in-app wizard)
 /// opened it.
 QString stepStatus(const QString& step);
+
+/// Whether one of the steps ("install", "pairing", "arecord") is "running", in
+/// a status file written less than @p maxAgeSecs ago: a step left "running" by
+/// a run that crashed does not count for ever.
+bool anyStepRunning(qint64 maxAgeSecs = 30 * 60);
 
 /// Publish a top-level informational key in the same status file (e.g.
 /// "admin_url" with the real HTTPS port/domain, read by the installer's

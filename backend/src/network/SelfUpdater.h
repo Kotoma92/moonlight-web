@@ -27,6 +27,11 @@ class QNetworkReply;
 class QProcess;
 class QTimer;
 class UpdateChecker;
+#ifdef Q_OS_WIN
+namespace mw {
+class OwnedChild;
+}
+#endif
 
 /**
  * Applies a MoonlightWeb update on the host, driven from the web app.
@@ -84,6 +89,13 @@ public:
     // { state, percent, version, requires_host_confirmation, error }
     // state ∈ idle | downloading | installing | restarting | failed
     QJsonObject statusJson() const;
+    /// Downloading, installing or restarting: a restart of the server for a
+    /// setting waits until this is false (SharedPortsRestart).
+    bool busy() const
+    {
+        return m_state == State::Downloading || m_state == State::Installing ||
+               m_state == State::Restarting;
+    }
 
     // Download + apply the update UpdateChecker resolved. Returns an empty
     // string once the download is under way, or a human-readable error.
@@ -179,6 +191,12 @@ private:
     QTimer* m_recheckGuard = nullptr;      // bounds the wait on a forced check
     QMetaObject::Connection m_recheckWait; // that check's one-shot subscription
     bool m_recheckDone = false;            // one retry per start(), never a loop
+#ifdef Q_OS_WIN
+    // The Windows installer, or the schtasks that starts its task: a child this
+    // process never ends, not even by quitting (OwnedChild.h), since quitting
+    // is what that installer asks of it.
+    mw::OwnedChild* m_ownedInstaller = nullptr;
+#endif
 
     State m_state = State::Idle;
     int m_percent = 0;

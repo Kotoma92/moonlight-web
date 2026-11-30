@@ -16,10 +16,13 @@
  */
 
 #include "RequestGuard.h"
+#include "LanHttp.h"
 
 #include <QHostAddress>
 #include <QStringList>
 #include <QUrl>
+
+#include <iterator>
 
 namespace RequestGuard {
 
@@ -225,6 +228,178 @@ bool forwardedByProxy(const QMap<QString, QString>& headers)
     return false;
 }
 
+namespace {
+
+/// A loopback address, IPv4 mapped into IPv6 included ("::ffff:127.0.0.1").
+bool isLoopbackAddress(const QString& text)
+{
+    const QHostAddress addr(text);
+    if (addr.isNull()) return false;
+    if (addr.isLoopback()) return true;
+    bool mapped = false;
+    const quint32 v4 = addr.toIPv4Address(&mapped);
+    return mapped && QHostAddress(v4).isLoopback();
+}
+
+} // namespace
+
+bool loopbackOnly(const QString& peer, const QString& hostHeader,
+                  const QMap<QString, QString>& headers)
+{
+    if (!isLoopbackAddress(peer)) return false;
+    // A Host is required here, unlike isLocalHostName: every browser sends one,
+    // and a request without one has no loopback name to be served under.
+    const QString host = splitAuthority(hostHeader).host;
+    if (host.isEmpty()) return false;
+    if (host != QLatin1String("localhost") && !isLoopbackAddress(host)) return false;
+    return !forwardedByProxy(headers);
+}
+
+bool proxySaysHttps(const QMap<QString, QString>& headers, const QSet<QString>& repeatedHeaders)
+{
+    const QLatin1String xfp("x-forwarded-proto");
+    const QLatin1String fwd("forwarded");
+    if (!headers.contains(xfp) && !headers.contains(fwd)) return false;
+    // A header given twice keeps only its last line in the map: its other
+    // values are unknown, so it counts as a no.
+    if (repeatedHeaders.contains(xfp) || repeatedHeaders.contains(fwd)) return false;
+    const auto isHttps = [](QString v) {
+        v = v.trimmed();
+        if (v.size() >= 2 && v.startsWith(QLatin1Char('"')) && v.endsWith(QLatin1Char('"')))
+            v = v.mid(1, v.size() - 2);
+        return v.compare(QLatin1String("https"), Qt::CaseInsensitive) == 0;
+    };
+    if (headers.contains(xfp)) {
+        for (const QString& item : headers.value(xfp).split(QLatin1Char(',')))
+            if (!isHttps(item)) return false;
+    }
+    if (headers.contains(fwd)) {
+        // Forwarded (RFC 7239): elements split by ',', pairs by ';'. Every
+        // element must carry proto=https.
+        for (const QString& element : headers.value(fwd).split(QLatin1Char(','))) {
+            int protos = 0;
+            for (const QString& pair : element.split(QLatin1Char(';'))) {
+                const int eq = pair.indexOf(QLatin1Char('='));
+                if (eq <= 0) continue;
+                if (pair.left(eq).trimmed().compare(QLatin1String("proto"), Qt::CaseInsensitive) !=
+                    0)
+                    continue;
+                if (!isHttps(pair.mid(eq + 1))) return false;
+                ++protos;
+            }
+            if (protos != 1) return false;
+        }
+    }
+    return true;
+}
+
+bool proxiedHttpsOnLoopback(const QString& peer, const QMap<QString, QString>& headers,
+                            const QSet<QString>& repeatedHeaders)
+{
+    return isLoopbackAddress(peer) && proxySaysHttps(headers, repeatedHeaders);
+}
+
+namespace {
+
+/// The peer as a private IPv4 of the local network (LanHttp::isPrivateIpv4,
+/// "::ffff:" taken off), empty otherwise: loopback, CGNAT, public, IPv6.
+QString lanPeer(const QString& peer)
+{
+    const QString v4 = LanHttp::normalizePeer(peer);
+    return !v4.isEmpty() && LanHttp::isPrivateIpv4(v4) ? v4 : QString();
+}
+
+} // namespace
+
+bool proxiedHttpsFromLan(const QString& peer, const QMap<QString, QString>& headers,
+                         const QSet<QString>& repeatedHeaders, const QString& gateway)
+{
+    const QString v4 = lanPeer(peer);
+    if (v4.isEmpty()) return false;
+    // The router: a port forward with source NAT shows an Internet visitor
+    // under its address, with headers of the visitor's own.
+    const QString box = LanHttp::normalizePeer(gateway);
+    if (!box.isEmpty() && box == v4) return false;
+    return proxySaysHttps(headers, repeatedHeaders);
+}
+
+bool proxyHintWanted(const QString& peer, const QMap<QString, QString>& headers,
+                     const QSet<QString>& repeatedHeaders)
+{
+    if (!isLoopbackAddress(peer) && lanPeer(peer).isEmpty()) return false;
+    const bool proxied = forwardedByProxy(headers) ||
+                         headers.contains(QLatin1String("x-forwarded-ssl")) ||
+                         headers.contains(QLatin1String("front-end-https"));
+    return proxied && !proxySaysHttps(headers, repeatedHeaders);
+}
+
+PlainArrival plainArrival(bool listedTv, bool tunnelEdge, const QString& peer,
+                          const QString& hostHeader, const QMap<QString, QString>& headers,
+                          const QSet<QString>& repeatedHeaders, const QString& gateway)
+{
+    // A TV the owner listed keeps its own path first, whatever it carries.
+    if (listedTv) return PlainArrival::LanHttp;
+    if (tunnelEdge) return PlainArrival::Served;
+    if (loopbackOnly(peer, hostHeader, headers)) return PlainArrival::Served;
+    if (proxiedHttpsOnLoopback(peer, headers, repeatedHeaders)) return PlainArrival::Served;
+    if (proxiedHttpsFromLan(peer, headers, repeatedHeaders, gateway)) return PlainArrival::Served;
+    return PlainArrival::Redirected;
+}
+
+QString proxyHintText(const QString& peer, const QMap<QString, QString>& headers,
+                      const QSet<QString>& repeatedHeaders)
+{
+    // Names only: what a proxy writes in them is not ours to log.
+    static const char* const kNames[] = {
+        "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-ssl",
+        "front-end-https", "forwarded",        "x-real-ip",         "via",
+    };
+    QStringList seen;
+    for (const char* name : kNames)
+        if (headers.contains(QLatin1String(name))) seen << QLatin1String(name);
+    QStringList twice;
+    for (const char* name : {"x-forwarded-proto", "forwarded"})
+        if (repeatedHeaders.contains(QLatin1String(name))) twice << QLatin1String(name);
+    QString text = QString("[HttpServer] A proxy at %1 relays plain HTTP").arg(peer);
+    if (!seen.isEmpty()) text += QString(" (%1)").arg(seen.join(QStringLiteral(", ")));
+    if (!twice.isEmpty())
+        text += QString(" with %1 given more than once").arg(twice.join(QStringLiteral(" and ")));
+    else
+        text += QStringLiteral(" without saying the browser is on HTTPS");
+    text += QStringLiteral(": redirected to HTTPS. Have it send X-Forwarded-Proto: https (or "
+                           "Forwarded: proto=https) once, e.g. nginx: proxy_set_header "
+                           "X-Forwarded-Proto $scheme;");
+    return text;
+}
+
+ProxyHintLimiter::Verdict ProxyHintLimiter::take(const QString& peer, qint64 nowMs)
+{
+    // The global window: kGlobalMax lines per kWindowMs, then one line saying
+    // the rest is held back, then silence until the window ends.
+    if (m_WindowStart < 0 || nowMs - m_WindowStart >= kWindowMs) {
+        m_WindowStart = nowMs;
+        m_InWindow = 0;
+        m_SuppressedSaid = false;
+    }
+    // Per peer: once per kWindowMs, the kMaxPeers most recent kept.
+    for (int i = 0; i < m_Peers.size(); ++i) {
+        if (m_Peers[i].first != peer) continue;
+        if (nowMs - m_Peers[i].second < kWindowMs) return Verdict::Silent;
+        m_Peers.removeAt(i);
+        break;
+    }
+    if (m_InWindow >= kGlobalMax) {
+        if (m_SuppressedSaid) return Verdict::Silent;
+        m_SuppressedSaid = true;
+        return Verdict::Suppressed;
+    }
+    ++m_InWindow;
+    m_Peers.append({peer, nowMs});
+    while (m_Peers.size() > kMaxPeers)
+        m_Peers.removeFirst();
+    return Verdict::Write;
+}
+
 bool isBodyContentTypeAllowed(const QString& contentType, qsizetype bodySize)
 {
     if (bodySize <= 0) return true; // nothing to parse
@@ -338,36 +513,149 @@ Decision evaluate(const Request& req, const Context& ctx)
     return d;
 }
 
+namespace {
+
+// Exact paths, exact verbs: what main.cpp's command-line verbs, tray client
+// and second launch call, and the two reads a script of this machine asks
+// besides (--local-request): what this machine can capture and encode, and
+// the state of its virtual display (read only: changing it is a session's).
+const LocalRoute kRoutes[] = {
+    {"GET", "/api/health"},
+    {"GET", "/api/native/status"},
+    {"GET", "/api/native/virtual-display"},
+    {"GET", "/api/server/status"},
+    {"GET", "/api/server/remote-link"},
+    {"GET", "/api/server/stream-activity"},
+    {"GET", "/api/setup/status"},
+    {"GET", "/api/auth/status"},
+    {"GET", "/api/internet/status"},
+    {"GET", "/api/internet/upnp-probe"},
+    {"POST", "/api/internet/enable"},
+    {"GET", "/api/settings/streaming"},
+    {"POST", "/api/settings/streaming"},
+    {"POST", "/api/admin/pin/generate"},
+    {"POST", "/api/admin/password"},
+    {"POST", "/api/system/restart"},
+    {"POST", "/api/system/quit"},
+    // The tray's Disconnect (issue #42): the icon of a server that runs as
+    // a service asks it this way. Never a script's (LocalRequest).
+    {"POST", "/api/server/stream-disconnect"},
+    {"POST", "/api/local/focus"},
+};
+
+} // namespace
+
 bool localChannelRoute(const QString& method, const QString& path)
 {
-    struct Route
-    {
-        const char* method;
-        const char* path;
-    };
-    // Exact paths, exact verbs: what main.cpp's command-line verbs, tray client
-    // and second launch call.
-    static const Route kRoutes[] = {
-        {"GET", "/api/health"},
-        {"GET", "/api/server/status"},
-        {"GET", "/api/server/remote-link"},
-        {"GET", "/api/server/stream-activity"},
-        {"GET", "/api/setup/status"},
-        {"GET", "/api/auth/status"},
-        {"GET", "/api/internet/status"},
-        {"GET", "/api/internet/upnp-probe"},
-        {"POST", "/api/internet/enable"},
-        {"GET", "/api/settings/streaming"},
-        {"POST", "/api/settings/streaming"},
-        {"POST", "/api/admin/pin/generate"},
-        {"POST", "/api/admin/password"},
-        {"POST", "/api/system/restart"},
-        {"POST", "/api/system/quit"},
-        {"POST", "/api/local/focus"},
-    };
-    for (const Route& route : kRoutes)
+    for (const LocalRoute& route : kRoutes)
         if (method == QLatin1String(route.method) && path == QLatin1String(route.path)) return true;
     return false;
+}
+
+QList<LocalRoute> localChannelRoutes()
+{
+    return QList<LocalRoute>(std::begin(kRoutes), std::end(kRoutes));
+}
+
+LocalVerdict localCallerVerdict(bool service, const QString& serverSid,
+                                const QString& administratorsSid, const LocalCaller& caller)
+{
+    if (!caller.readable || caller.sid.isEmpty() || serverSid.isEmpty())
+        return LocalVerdict::Unreadable;
+    // Before any account: a sandbox of the server's own account, or of an
+    // administrator's, is still a sandbox.
+    if (caller.integrityRid < kMediumIntegrity || caller.appContainer || caller.restricted)
+        return LocalVerdict::Sandboxed;
+    if (caller.sid == serverSid) return LocalVerdict::Admit;
+    if (!service || administratorsSid.isEmpty()) return LocalVerdict::StandardAccount;
+    for (const TokenGroup& group : caller.groups)
+        if (group.sid == administratorsSid &&
+            (group.attributes & (kGroupEnabled | kGroupDenyOnly)) != 0)
+            return LocalVerdict::Admit;
+    return LocalVerdict::StandardAccount;
+}
+
+LocalGate localChannelGate(const QString& method, const QString& path, LocalVerdict verdict)
+{
+    if (verdict != LocalVerdict::Admit) return LocalGate::Forbidden;
+    return localChannelRoute(method, path) ? LocalGate::Pass : LocalGate::NotFound;
+}
+
+ServerVerdict serverVerdict(const ServerFacts& facts, const QString& accountSid,
+                            const QString& administratorsSid)
+{
+    const QString system = QLatin1String(kSystemSid);
+    const QString& owner = facts.pipeOwnerSid;
+    if (owner.isEmpty()) return ServerVerdict::Unreadable;
+    const bool ownerMine = !accountSid.isEmpty() && owner == accountSid;
+    const bool ownerAdmins = !administratorsSid.isEmpty() && owner == administratorsSid;
+    const bool ownerSystem = owner == system;
+    if (!ownerMine && !ownerAdmins && !ownerSystem) return ServerVerdict::OtherOwner;
+
+    if (facts.ownImage.isEmpty()) return ServerVerdict::Unreadable;
+    // The server's executable, when it can be read, is this one.
+    if (!facts.image.isEmpty() && facts.image.compare(facts.ownImage, Qt::CaseInsensitive) != 0)
+        return ServerVerdict::OtherProgram;
+
+    const QString& user = facts.tokenUserSid;
+    // This account's own server, run as it is or elevated: its executable is
+    // always this account's to read.
+    if (!user.isEmpty() && !accountSid.isEmpty() && user == accountSid && user != system) {
+        if (facts.image.isEmpty()) return ServerVerdict::Unreadable;
+        return ownerMine || ownerAdmins ? ServerVerdict::Ours : ServerVerdict::OtherOwner;
+    }
+    // A service: the system's token, or none to read and the system's pipe.
+    // A standard account may open neither its token nor its process, so it is
+    // known from the pipe alone: the system's, served from session 0, by this
+    // install, whose folder only the system and administrators may write to.
+    if (user == system || (user.isEmpty() && ownerSystem)) {
+        if (!ownerSystem) return ServerVerdict::OtherOwner;
+        if (!facts.sessionRead || facts.sessionId != 0) return ServerVerdict::NotSessionZero;
+        if (!facts.installDirLocked) return ServerVerdict::NotLocked;
+        return ServerVerdict::Ours;
+    }
+    if (facts.image.isEmpty()) return ServerVerdict::Unreadable;
+    return ServerVerdict::OtherAccount;
+}
+
+ServerVerdict unixServerVerdict(const UnixServerFacts& facts)
+{
+    if (facts.socketOwner < 0) return ServerVerdict::Unreadable;
+    if (facts.machine) {
+        if (!facts.folderLocked || facts.folderOwner < 0) return ServerVerdict::NotLocked;
+        if (facts.socketOwner != facts.folderOwner) return ServerVerdict::OtherOwner;
+        if (facts.peerUid < 0) return ServerVerdict::Unreadable;
+        if (facts.peerUid != facts.folderOwner) return ServerVerdict::OtherAccount;
+        return ServerVerdict::Ours;
+    }
+    if (facts.ownUid < 0) return ServerVerdict::Unreadable;
+    if (facts.socketOwner != facts.ownUid && facts.socketOwner != 0)
+        return ServerVerdict::OtherOwner;
+    if (!facts.folderLocked) return ServerVerdict::NotLocked;
+    if (facts.peerUid < 0) return ServerVerdict::Unreadable;
+    if (facts.peerUid != facts.ownUid) return ServerVerdict::OtherAccount;
+    if (facts.peerExe.isEmpty() || facts.ownExe.isEmpty()) return ServerVerdict::Unreadable;
+    if (facts.peerExe != facts.ownExe) return ServerVerdict::OtherProgram;
+    return ServerVerdict::Ours;
+}
+
+QString serverVerdictText(ServerVerdict verdict)
+{
+    switch (verdict) {
+    case ServerVerdict::Ours: return QString();
+    case ServerVerdict::Unreadable:
+        return QStringLiteral("the program on the channel cannot be identified");
+    case ServerVerdict::OtherOwner: return QStringLiteral("the channel belongs to another account");
+    case ServerVerdict::OtherProgram:
+        return QStringLiteral("the program on the channel is not this one");
+    case ServerVerdict::OtherAccount:
+        return QStringLiteral("the program on the channel runs as another account");
+    case ServerVerdict::NotSessionZero:
+        return QStringLiteral("the program on the channel is not a service");
+    case ServerVerdict::NotLocked:
+        return QStringLiteral("the channel, or the program on it, is where others may write");
+    }
+    return QStringLiteral("the program on the channel cannot be identified");
 }
 
 AdminTokenReply adminTokenReply(const Decision& decision, const Context& ctx, bool authenticated)
@@ -381,16 +669,28 @@ AdminTokenReply adminTokenReply(const Decision& decision, const Context& ctx, bo
     return AdminTokenReply::Deny;
 }
 
-bool lockedByNoAdmin(const QString& method, const QString& path, bool shareAllowed)
+bool lockedByNoAdmin(const QString& method, const QString& path, bool shareAllowed,
+                     bool boothPinAllowed)
 {
+    const QStringList seg = path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    // The stream PIN's doors, read or write alike: a GET there would still be
+    // a PIN route, and a booth that did not ask for them has none.
+    if (seg.size() >= 2 && seg[0] == QLatin1String("api") && seg[1] == QLatin1String("booth"))
+        return !boothPinAllowed;
+
     if (method == QLatin1String("GET") || method == QLatin1String("HEAD")) return false;
 
-    const QStringList seg = path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
     if (seg.size() < 2 || seg[0] != QLatin1String("api")) return false;
     const QString& area = seg[1];
 
     if (area == QLatin1String("system")) return true;
     if (area == QLatin1String("update")) return true;
+    // The tray's Disconnect (issue #42): the icon greys it under --noadmin,
+    // and the channel that carries it is refused it as well.
+    if (path == QLatin1String("/api/server/stream-disconnect")) return true;
+    // A link straight to an app (issue #63) is kept on this machine for good:
+    // not a booth visitor's to make. Following one is a read, and stays open.
+    if (area == QLatin1String("app-links")) return true;
     if (area == QLatin1String("auth")) {
         static const QStringList doors = {QStringLiteral("validate"),
                                           QStringLiteral("admin-unlock"),
@@ -404,6 +704,19 @@ bool lockedByNoAdmin(const QString& method, const QString& path, bool shareAllow
         return seg.size() == 3 && doors.contains(seg[2]);
     }
     if (area == QLatin1String("share")) {
+        if (boothPinAllowed) {
+            // The stream PIN replaces the links, share_in_booth_mode or not:
+            // a row is never opened or its link read again, and no guest's PIN
+            // is asked. Level, name and removal of a guest who joined by the
+            // PIN go on; those routes check that the one streaming asks.
+            static const QStringList owners = {QStringLiteral("permissions"),
+                                               QStringLiteral("name"),
+                                               QStringLiteral("deactivate")};
+            if (seg.size() >= 3 && seg[2] == QLatin1String("slots"))
+                return seg.size() != 5 || !owners.contains(seg[4]);
+            return seg.size() == 4 && seg[2] == QLatin1String("player") &&
+                   seg[3] == QLatin1String("pin");
+        }
         if (shareAllowed) return false;
         if (seg.size() >= 3 && seg[2] == QLatin1String("slots")) return true;
         return seg.size() == 4 && seg[2] == QLatin1String("player") &&
@@ -411,10 +724,14 @@ bool lockedByNoAdmin(const QString& method, const QString& path, bool shareAllow
     }
     if (area == QLatin1String("hosts")) {
         if (seg.size() == 3) return true; // scan, manual, DELETE /api/hosts/:id
-        // What a booth still does with a host it was given: wake it, play on it.
-        // An allow-list, so a route added later is locked until it says otherwise.
-        static const QStringList play = {QStringLiteral("wol"), QStringLiteral("start"),
-                                         QStringLiteral("quit"), QStringLiteral("stop-session")};
+        // What a booth still does with a host it was given: wake it, play on it,
+        // and sign those for the browser its session was paired with
+        // (LaunchGate). An allow-list, so a route added later is locked until
+        // it says otherwise.
+        static const QStringList play = {
+            QStringLiteral("wol"),          QStringLiteral("start"),
+            QStringLiteral("quit"),         QStringLiteral("stop-session"),
+            QStringLiteral("launch-proof"), QStringLiteral("quit-ticket")};
         return seg.size() != 4 || !play.contains(seg[3]);
     }
     return false;

@@ -16,14 +16,16 @@
  */
 
 /*
- * moonlightweb-launch — hands CAP_SYS_ADMIN and CAP_SYS_NICE to MoonlightWeb,
- * then becomes it.
+ * moonlightweb-launch — hands CAP_SYS_NICE to MoonlightWeb's native stream
+ * worker, then becomes it.
  *
- * Why a launcher exists at all. Capturing the screen through KMS needs
- * CAP_SYS_ADMIN (the kernel hands framebuffer handles to nobody else — see
- * native-host/src/capture/linux/KmsCapture.h), and the obvious way to grant it
- * is a file capability on the binary, as Sunshine's package does. That does not
- * work on OUR binary: it lives under /opt/moonlightweb with the bundled Qt
+ * Why a launcher exists at all. The stream's GPU work — the colour conversion
+ * today — runs above normal priority only in a process that holds
+ * CAP_SYS_NICE: amdgpu, i915 and xe create a context above normal priority for
+ * nobody else, and under a game that saturates the GPU that halves the
+ * conversion's wait (docs/bench-native-host.md §8o.1). The obvious way to grant
+ * it is a file capability on the binary, as Sunshine's package does. That does
+ * not work on OUR binary: it lives under /opt/moonlightweb with the bundled Qt
  * reached through a $ORIGIN rpath, and glibc runs any binary that gains a
  * capability at exec in "secure mode", where $ORIGIN is refused outside the
  * system library directories. Measured on Ubuntu 22.04 (05/09/2026):
@@ -39,39 +41,54 @@
  * secure mode. It moves the capability into its AMBIENT set and execs the real
  * binary next to it. An exec that gains nothing beyond what the parent already
  * held is not a secure exec, so MoonlightWeb starts normally, rpath and all,
- * with CAP_SYS_ADMIN in its permitted set. What it does from there is its
+ * with CAP_SYS_NICE in its permitted set. What it does from there is its
  * business (common/LinuxCapabilities.cpp: keep it permitted, run without it
- * effective, hand it to the native stream worker and to nothing else).
+ * effective, raise it on one thread for the one call that creates the context).
+ *
+ * Only the native stream worker is handed it, which the app starts through
+ * this launcher with --stream-worker as the first argument. It starts from a
+ * known environment, in /, rather than the caller's (moonlightweb-launch-env.h).
+ * The app itself, however it is started, is handed nothing: it execs here with
+ * its environment as it came — less what glibc strips from any program that
+ * carries a file capability, as it always has — and holds no capability at all.
  *
  * Without the file capability — a tree run by hand, the AppImage (FUSE mounts
  * are nosuid, which also disables file capabilities) — the hand-over fails and
- * this simply execs the app, which then reports that the capture is
- * unavailable and why. Nothing is printed here: an unprivileged start is a
- * supported state, not an error.
+ * this simply execs what it was asked to, as it was asked; the conversion then
+ * runs at normal priority and says so. Nothing is printed here: an
+ * unprivileged start is a supported state, not an error.
  *
- * The second capability, CAP_SYS_NICE, rides the same road for the stream's
- * GPU work: amdgpu, i915 and xe create a context above normal priority only for
- * a process that holds it, and under a game that saturates the GPU that halves
- * the colour conversion's wait (docs/bench-native-host.md §8o.1). The app keeps
- * it as it keeps the other — permitted only, raised on one thread for the one
- * call that creates the context. A package set up before it was added hands
- * over CAP_SYS_ADMIN alone, and the conversion simply runs at normal priority.
+ * Capturing the screen through KMS needs CAP_SYS_ADMIN, and that one is handed
+ * to no MoonlightWeb process: moonlightweb-kms, next to this program, carries
+ * it and hands the capture each framebuffer it asks for
+ * (native-host/src/capture/linux/KmsHelperClient.h).
  *
- * The package sets `cap_sys_admin,cap_sys_nice+p` (permitted only, like
- * Sunshine): the ambient raise needs a capability permitted and inheritable,
- * not effective, and a launcher that never holds them effective has nothing to
- * misuse.
+ * Descriptors. This program opens none and closes none, and both execs below
+ * keep whatever its caller left open across its own. The app counts on it: it
+ * starts its native worker with the UDP sockets its streams share
+ * (streaming/IceMuxHandles.h), and they reach the worker through here. Whatever
+ * is added to this program keeps that: nothing of the caller's is closed, and
+ * nothing opened here is left open.
+ *
+ * The package sets `cap_sys_nice+p` (permitted only, like Sunshine): the
+ * ambient raise needs a capability permitted and inheritable, not effective,
+ * and a launcher that never holds it effective has nothing to misuse.
  */
 
 #define _GNU_SOURCE
+#include "moonlightweb-launch-env.h"
+
 #include <errno.h>
 #include <limits.h>
 #include <linux/capability.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+extern char** environ;
 
 /* Linux 4.3; older kernel headers may lack the names, the numbers are ABI. */
 #ifndef PR_CAP_AMBIENT
@@ -113,8 +130,6 @@ static int hand_over(int cap)
 
 int main(int argc, char** argv)
 {
-    (void)argc;
-
     /* The real binary is the one next to us, never one found on PATH: a
      * capability must not follow a name into a directory someone else writes. */
     char path[PATH_MAX];
@@ -131,12 +146,32 @@ int main(int argc, char** argv)
     }
     memcpy(slash + 1, kTarget, sizeof kTarget);
 
-    /* Each on its own: holding one and not the other is a supported state. */
-    (void)hand_over(CAP_SYS_ADMIN);
-    (void)hand_over(CAP_SYS_NICE);
+    const int handed =
+        mw_launch_mode(argc, argv) == MW_LAUNCH_WORKER && hand_over(CAP_SYS_NICE) == 0;
 
     argv[0] = path;
-    execv(path, argv);
+    if (!handed) {
+        execv(path, argv);
+        fprintf(stderr, "moonlightweb-launch: cannot exec %s: %s\n", path, strerror(errno));
+        return 127;
+    }
+
+    int count = 0;
+    while (environ && environ[count])
+        ++count;
+    const int cap = count + MW_LAUNCH_ENV_EXTRA;
+    const char** env = calloc((size_t)cap, sizeof *env);
+    char home[PATH_MAX + 32];
+    char xauth[PATH_MAX + 32];
+    if (!env || mw_launch_env(environ, env, cap, home, xauth, sizeof xauth) < 0) {
+        fprintf(stderr, "moonlightweb-launch: cannot build the environment of %s\n", argv[1]);
+        return 127;
+    }
+    if (chdir("/") != 0) {
+        perror("moonlightweb-launch: chdir /");
+        return 127;
+    }
+    execve(path, argv, (char* const*)env);
     fprintf(stderr, "moonlightweb-launch: cannot exec %s: %s\n", path, strerror(errno));
     return 127;
 }

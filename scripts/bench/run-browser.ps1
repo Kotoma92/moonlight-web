@@ -54,6 +54,16 @@ param(
     # desktop instead, and came back only with a power cycle.
     [switch] $ClientHdr,
     [switch] $NoProbe,
+    # The client kiosk gets the host's session as its owner does, by the link
+    # --print-link makes (owner_kiosk.py): from the build where this machine's
+    # own address is no reason for privilege, https://127.0.0.1 holds no session
+    # of its own. A bench instance only (--dev or the DEV edition), never the
+    # production one. The kiosk has its own profile (.chrome-owner), and the
+    # session ends with the run: the page logs out, the kiosks close, the
+    # profile goes, whatever happened. While it runs, the kiosk's DevTools port
+    # (127.0.0.1) hands any process of this machine a page that holds the host's
+    # session: never left running unattended on a shared machine.
+    [switch] $OwnerLink,
     # The kiosks are borderless, TOPMOST and have no close button: whoever is at
     # the machine cannot get rid of them by hand. So this script owns their
     # lifetime and takes them down on the way out, however it leaves — the end
@@ -65,6 +75,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($OwnerLink -and $KeepKiosks) {
+    throw "-OwnerLink with -KeepKiosks: a kiosk that holds the owner's session is never left open"
+}
 if (-not $ResultsDir) { $ResultsDir = Join-Path $PSScriptRoot 'results' }
 Set-Location $PSScriptRoot
 
@@ -88,6 +101,8 @@ $display = [int]$displayInfo.id
 # The screen the hdr-on pass switches to HDR and back (run-campaign -Hdr
 # physical); empty, nothing is switched.
 . "$PSScriptRoot\hdr-switch.ps1"
+# The host's reads go through its local channel when its exe has the command.
+. "$PSScriptRoot\mw-local.ps1"
 $hdrDevice = Get-Prop $matrix 'hdrDevice' ''
 
 # The host's own word that its display is in HDR: the stream is HDR only then.
@@ -95,7 +110,7 @@ function Wait-HostHdr([int] $Seconds = 15) {
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
         try {
-            $s = Invoke-RestMethod -Uri "$ApiUrl/api/native/status" -Method Get -TimeoutSec 5
+            $s = Get-MwLocalApi $ApiUrl '/api/native/status' 5
             $d = @($s.displays) | Where-Object { [int]$_.id -eq $display } | Select-Object -First 1
             if ($d -and (Get-Prop $d 'hdr_active' $false)) { return $true }
         } catch { }
@@ -171,9 +186,14 @@ $cx = [int]$crect[0]; $cy = [int]$crect[1]; $cw = [int]$crect[2]; $ch = [int]$cr
 # The client's own screen, by GDI name: the hdr-on pass needs it in HDR too,
 # or the host rightly streams SDR to a screen that could not show HDR.
 $clientDevice = ''
+# And the captured screen's, where the probe's pointer parks (probe-run.ps1 -BenchDisplay).
+$benchDevice = ''
 foreach ($line in @(Get-Prop (Get-Content (Join-Path $ResultsDir 'inventory.json') -Raw -Encoding UTF8 | ConvertFrom-Json) 'monitors' @())) {
     if ($line -match '^(\S+)\s+(-?\d+),(-?\d+)\s' -and [int]$Matches[2] -eq $cx -and [int]$Matches[3] -eq $cy) {
         $clientDevice = $Matches[1]
+    }
+    if ($line -match '^(\S+)\s+(-?\d+),(-?\d+)\s' -and [int]$Matches[2] -eq $kx -and [int]$Matches[3] -eq $ky) {
+        $benchDevice = $Matches[1]
     }
 }
 
@@ -185,7 +205,7 @@ foreach ($line in @(Get-Prop (Get-Content (Join-Path $ResultsDir 'inventory.json
 # HOST's environment, keeps it off; the report is told when it was not.
 $flagOnClient = $false
 try {
-    $flagCfg = Invoke-RestMethod -Uri "$ApiUrl/api/settings/streaming" -Method Get -TimeoutSec 10
+    $flagCfg = Get-MwLocalApi $ApiUrl '/api/settings/streaming'
     $skipList = @((Get-Prop $flagCfg 'latency_flag_skip' '') -split '[;,\s]+' | Where-Object { $_ })
     if ((Get-Prop $flagCfg 'latency_flag_active' $false) -and $clientDevice -and
         -not ($skipList | Where-Object { $_ -ieq $clientDevice })) {
@@ -211,7 +231,7 @@ Write-Host "pointer park : $parkX,$parkY (inert target $targetSize px)"
 # ── The tile: the native host names its apps after the display ──────────────
 if (-not $Tile) {
     try {
-        $status = Invoke-RestMethod -Uri "$ApiUrl/api/native/status" -Method Get -TimeoutSec 10
+        $status = Get-MwLocalApi $ApiUrl '/api/native/status'
         $d = $status.displays | Where-Object { $_.id -eq $display } | Select-Object -First 1
         $Tile = Get-Prop $d 'label' ''
     } catch { }
@@ -247,8 +267,15 @@ Write-Host "content      : $contentName"
 # to the child as *no argument at all*, and the child then dies with "Missing an
 # argument for parameter 'AdapterLuid'" — so leaving the pin unset, which the
 # parameter's own default allows, used to abort the whole browser half.
-$clientArgs = @('-NoProfile', '-File', "$PSScriptRoot\kiosk.ps1", '-Url', $AppUrl,
+# -OwnerLink: the kiosk starts on a page of the bench's own, and goes to the app
+# once the owner's link has opened its session (below, inside the try). Not on
+# about:blank: a kiosk that started there refuses fullscreen to every page it
+# shows afterwards (content/kiosk-start.html says why not the app's address either).
+# An URI, not a replace: a folder with a space or a # in its name is encoded right.
+$clientStart = [System.Uri]::new((Join-Path $PSScriptRoot 'content\kiosk-start.html')).AbsoluteUri
+$clientArgs = @('-NoProfile', '-File', "$PSScriptRoot\kiosk.ps1", '-Url', $(if ($OwnerLink) { $clientStart } else { $AppUrl }),
                 '-X', $cx, '-Y', $cy, '-W', $cw, '-H', $ch, '-DebugPort', $DebugPort)
+if ($OwnerLink) { $clientArgs += @('-ChromeProfile', '.chrome-owner') }
 if ($ClientAdapterLuid) { $clientArgs += @('-AdapterLuid', $ClientAdapterLuid) }
 & powershell @clientArgs | Out-Host
 
@@ -256,9 +283,10 @@ if ($ClientAdapterLuid) { $clientArgs += @('-AdapterLuid', $ClientAdapterLuid) }
 Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
     Where-Object { $_.CommandLine -like '*click-target.ps1*' -and $_.ProcessId -ne $PID } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Start-Process powershell -WindowStyle Hidden -ArgumentList @(
+# Its process is the one window probe-run.ps1 lets the host click into (-TargetPid).
+$targetPid = (Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList @(
     '-NoProfile', '-File', "$PSScriptRoot\click-target.ps1",
-    '-X', $targetX, '-Y', $targetY, '-Size', $targetSize)
+    '-X', $targetX, '-Y', $targetY, '-Size', $targetSize)).Id
 Start-Sleep -Seconds 2
 
 # ── Helpers over cdp.py ─────────────────────────────────────────────────────
@@ -292,13 +320,44 @@ function Wait-Tile {
     }
     return $false
 }
-if (-not (Wait-Tile)) {
-    throw "the app at $AppUrl never showed a tile named '$Tile' - is the host paired in THIS instance? (cdp.py --port $DebugPort tiles says what is on the page)"
+
+# ── What each step of the launch saw (D1BANC4bis, 21/11) ────────────────────
+# On 21/11 a pass ended on "the stream never started" with the tile on the page
+# and no /start at the host, and nothing said what the page showed. Each launch
+# step now keeps cdp.py's own answer and the first 300 visible characters of the
+# page, into the pass's row and this output. Never an address nor a code (SR,
+# 21/11): a key (k=) is counted first, then any URL becomes <url>, a key left
+# <k>, an IPv4 or IPv6 <ip>, a run of 24+ token characters <masked> and a run
+# of 4+ digits <n> (a PIN of the share board or of a pairing). Cut to length
+# only after all that, so a token cut at the edge is never kept half in clear.
+# $script:launchK counts the keys seen: above 0, the pass fails (privacy).
+$script:launchK = 0
+function Get-Seen([string] $text, [int] $max) {
+    $script:launchK += [regex]::Matches($text, '[#&?]k=').Count
+    $t = $text -replace 'https?://\S+', '<url>' -replace '[#&?]k=\S*', '<k>'
+    # Zero-width edges: two addresses one character apart are both masked.
+    $t = $t -replace '(?<![0-9.])([0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])', '<ip>'
+    # F5's IPv6 pattern, its groups allowed empty: with {1,4} an address with a "::"
+    # inside kept its groups after the "::" in clear. Matches all F5 matched, and more.
+    $t = $t -replace '([0-9a-fA-F]{0,4}:){2,}[0-9a-fA-F]{0,4}', '<ip>'
+    $t = $t -replace '[A-Za-z0-9_-]{24,}', '<masked>' -replace '[0-9]{4,}', '<n>'
+    $t = ($t -replace '\s+', ' ').Trim()
+    return $t.Substring(0, [math]::Min($max, $t.Length))
 }
-Write-Host "app ready    : tile '$Tile' is on the page"
+function Launch-Step([string] $what) {
+    $said = Get-Seen ((Cdp launch $what) | Out-String) 200
+    Start-Sleep -Milliseconds 1500
+    $page = Get-Seen ((Cdp eval "JSON.stringify((document.body ? document.body.innerText : '').slice(0, 2000))") | Out-String) 300
+    $step = [ordered]@{ step = (Get-Seen $what 80); cdp = $said; page = $page }
+    Write-Host "  launch '$($step.step)': $($step.cdp) | page: $page"
+    $script:launchTrace += [pscustomobject]$step
+}
 
 $out = @()
+$ownerWarnings = @()
 $first = $true
+# Whether a probe series already parked the pointer in this run.
+$parked = $false
 $jsonl = Join-Path $ResultsDir 'browser.jsonl'
 if (Test-Path $jsonl) { Remove-Item $jsonl }
 
@@ -306,6 +365,21 @@ if (Test-Path $jsonl) { Remove-Item $jsonl }
 # happens in between. Before this try existed, an interrupted campaign left
 # a borderless TOPMOST video on the machine with no way to close it.
 try {
+    if ($OwnerLink) {
+        # The link goes from the instance's exe to the kiosk through a pipe, and
+        # nowhere else; this prints yes/no only (owner_kiosk.py).
+        $api = [uri]$ApiUrl
+        $app = [uri]$AppUrl
+        & python "$PSScriptRoot\owner_kiosk.py" open --api-port $api.Port --cdp-port $DebugPort `
+            --origin "$($app.Scheme)://$($app.Authority)" --lan-only | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "the owner's link did not open the client kiosk's session (owner_kiosk.py open)" }
+        Cdp nav $AppUrl | Out-Null
+    }
+    if (-not (Wait-Tile)) {
+        throw "the app at $AppUrl never showed a tile named '$Tile' - is the host paired in THIS instance? (cdp.py --port $DebugPort tiles says what is on the page)"
+    }
+    Write-Host "app ready    : tile '$Tile' is on the page"
+
     foreach ($pass in $passes) {
         $skip = Get-Prop $pass 'skip' ''
         if ($skip) {
@@ -337,7 +411,14 @@ try {
             # 1080p HEVC that way — the log line "Per-request streaming settings" is
             # what gives it away, so it is checked below.
             $settingsPath = Join-Path $ResultsDir "settings-$($pass.id).json"
-            ($pass.settings | ConvertTo-Json -Compress) | Set-Content -Path $settingsPath -Encoding UTF8
+            # The overlay is what "negotiated" and "perf" below are read from, and
+            # it is off unless show_performance_stats is true: on a fresh profile
+            # a pass streamed and came back with {} and an empty perf (15/11/2026).
+            # Turned on here unless the pass sets it itself.
+            $passSettings = [ordered]@{}
+            foreach ($p in $pass.settings.PSObject.Properties) { $passSettings[$p.Name] = $p.Value }
+            if (-not $passSettings.Contains('show_performance_stats')) { $passSettings['show_performance_stats'] = $true }
+            ([pscustomobject]$passSettings | ConvertTo-Json -Compress) | Set-Content -Path $settingsPath -Encoding UTF8
             # The WebGL renderer's GPU preference, before the reload that follows.
             # Cleared when not asked for: the bench profile keeps its storage, and
             # a value left by the previous A/B would measure that one again.
@@ -362,22 +443,36 @@ try {
             }
 
             # Twice if the first only hovered, then the self-stream confirmation.
-            Cdp launch $Tile | Out-Null
-            Start-Sleep -Seconds 3
+            # Each step through Launch-Step, which keeps what it saw (above).
+            $script:launchTrace = @()
+            $kBeforeLaunch = $script:launchK
+            Launch-Step $Tile
+            Start-Sleep -Milliseconds 1500
             $state = Cdp eval "JSON.stringify({selfGo:!!document.querySelector('.self-stream-go'),canvas:!!document.querySelector('canvas')})"
             if ($state -match '"selfGo":true') {
-                Cdp launch 'Stream anyway 🚀' | Out-Null
-                Start-Sleep -Seconds 8
+                Launch-Step 'Stream anyway 🚀'
+                Start-Sleep -Milliseconds 6500
             } elseif ($state -notmatch '"canvas":true') {
-                Cdp launch $Tile | Out-Null
-                Start-Sleep -Seconds 6
+                Launch-Step $Tile
+                Start-Sleep -Milliseconds 4500
                 if ((Cdp eval "!!document.querySelector('.self-stream-go')") -match 'True|true') {
-                    Cdp launch 'Stream anyway 🚀' | Out-Null
-                    Start-Sleep -Seconds 8
+                    Launch-Step 'Stream anyway 🚀'
+                    Start-Sleep -Milliseconds 6500
                 }
             }
 
             $row = [ordered]@{ id = $pass.id; factor = $pass.factor }
+            $row.launchTrace = @($script:launchTrace)
+            if ($script:launchK -gt $kBeforeLaunch) {
+                # Cut before it was kept, but a key reached what the steps read: the
+                # pass stops here, failed for privacy, and says so.
+                Write-Warning "  PRIVACY: a key (k=) was seen by the launch steps of this pass (cut before kept)"
+                $row.error = 'privacy: k= seen by the launch steps'
+                $row.privacyFailed = $true
+                $out += [pscustomobject]$row
+                ($row | ConvertTo-Json -Compress) | Add-Content -Path $jsonl -Encoding UTF8
+                continue
+            }
             if ($flagOnClient) { $row.flagOnClient = $clientDevice }
             if ((Cdp eval "!!document.querySelector('canvas')") -notmatch 'True|true') {
                 Write-Warning "  the stream never started"
@@ -387,7 +482,20 @@ try {
                 continue
             }
 
-            Cdp fullscreen | Out-Null
+            # Read, never thrown away: a click that did not take left the page
+            # windowed, and the probe then stopped on "not visible and
+            # fullscreen" with nothing to say why (15/11/2026). cdp.py exits
+            # non-zero with what the page showed; the pass is recorded with it
+            # and measures nothing.
+            $fs = try { Cdp fullscreen } catch { "$_" }
+            if ($fs -notmatch '(?m)^fullscreen(: already| at .*-> True)') {
+                Write-Warning "  fullscreen refused: $($fs.Trim())"
+                $row.error = "fullscreen refused: $($fs.Trim())"
+                $out += [pscustomobject]$row
+                ($row | ConvertTo-Json -Compress) | Add-Content -Path $jsonl -Encoding UTF8
+                continue
+            }
+            Write-Host "  $($fs.Trim())"
             Start-Sleep -Seconds 2
 
             # The NEGOTIATED settings, which are not always the ones asked for. Read off
@@ -400,13 +508,36 @@ try {
             $row.perf = (Cdp perf 20).Trim()
 
             if (-not $NoProbe) {
-                $probe = & powershell -NoProfile -File "$PSScriptRoot\probe-run.ps1" `
-                    -Label $pass.id -Clicks $Clicks -SpacingMs $SpacingMs `
-                    -ParkX $parkX -ParkY $parkY -DebugPort $DebugPort -ResultsDir $ResultsDir `
-                    -TimeoutMs $ProbeTimeoutMs 2>&1 | Out-String
+                # An argument list, built: through -File a switch takes no value
+                # (-AlreadyParked:$false does not bind) and an empty string is no
+                # argument at all, so either would stop probe-run before it says
+                # anything.
+                $probeArgs = @('-NoProfile', '-File', "$PSScriptRoot\probe-run.ps1",
+                    '-Label', $pass.id, '-Clicks', $Clicks, '-SpacingMs', $SpacingMs,
+                    '-ParkX', $parkX, '-ParkY', $parkY, '-DebugPort', $DebugPort, '-ResultsDir', $ResultsDir,
+                    '-TimeoutMs', $ProbeTimeoutMs, '-TargetPid', $targetPid)
+                if ($benchDevice) { $probeArgs += @('-BenchDisplay', $benchDevice) }
+                if ($parked) { $probeArgs += '-AlreadyParked' }
+                $probe = & powershell @probeArgs 2>&1 | Out-String
                 $row.probe = $probe.Trim()
                 $line = @($probe -split "`n" | Where-Object { $_ -match '"label"' }) | Select-Object -First 1
+                # Its check of the page, kept in the run's own words: $row is lost
+                # when a stopped series throws below.
+                $seen = @($probe -split "`n" | Where-Object { $_ -match '^visibility: ' }) | Select-Object -First 1
+                if ($seen) { Write-Host "  $($seen.Trim())" }
                 if ($line) { Write-Host "  probe      : $($line.Trim())" }
+                # No line at all is a probe that never started: not a measure, and
+                # nothing to say the pointer is where it should be. The run stops.
+                if (-not $line) { throw "the click-to-photon probe did not run: $($probe.Trim())" }
+                # A series the probe stopped (the pointer left its spot, the
+                # machine was in use, the page was not in front): someone may be
+                # at this machine. The run stops with it; the finally does the rest.
+                if ($line -and ($line -match '"invalid":\s*true')) {
+                    throw "the click-to-photon series stopped: someone may be using this machine (see the probe line above)"
+                }
+                # A series that went through parks the pointer once for the run:
+                # the next ones find it there (probe-run.ps1 -AlreadyParked).
+                if ($line) { $parked = $true }
                 # Every sample of the very first series timing out is not a slow
                 # pipeline, it is no flag at all - and it costs an hour to find that
                 # out at the end of a matrix. The flag is armed when the host STARTS:
@@ -435,7 +566,39 @@ try {
     Stop-Stream
 }
 finally {
-    if ($KeepKiosks) {
+    if ($OwnerLink) {
+        # In this order: the page ends its session (the host revokes it), then
+        # the kiosks close, then the profile goes once no Chrome runs on it.
+        & python "$PSScriptRoot\owner_kiosk.py" logout --cdp-port $DebugPort | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            # The kiosk was closed first (by hand, the hotkey) or the page did
+            # not answer: the host still lists the session, whose cookie dies
+            # with the profile below.
+            $ownerWarnings += 'the owner session could not be ended by the page: revoke it in Active Sessions'
+        }
+        & powershell -NoProfile -File "$PSScriptRoot\kiosk-close.ps1" | Out-Host
+        for ($i = 0; $i -lt 5; $i++) {
+            $cleaned = & python "$PSScriptRoot\owner_kiosk.py" clean
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds 1
+        }
+        $cleaned | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            $ownerWarnings += ".chrome-owner still holds the owner's session cookie: remove it once Chrome is closed"
+        }
+        foreach ($w in $ownerWarnings) { Write-Warning $w }
+        # The proof the run wrote no key: how many times "#k=", "&k=" or "?k="
+        # appear in what it left in the results. The count only.
+        $kHits = 0
+        Get-ChildItem -LiteralPath $ResultsDir -File -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.Length -lt 64MB } | ForEach-Object {
+                $text = [System.IO.File]::ReadAllText($_.FullName, [System.Text.Encoding]::GetEncoding(28591))
+                $kHits += [regex]::Matches($text, '[#&?]k=').Count
+            }
+        Write-Host "owner link: k= in the results: $kHits"
+        if ($script:launchK -gt 0) { Write-Warning "owner link: k= seen by the launch steps (cut before kept): $script:launchK - PRIVACY FAILURE" }
+        else { Write-Host "owner link: k= seen by the launch steps: 0" }
+    } elseif ($KeepKiosks) {
         Write-Host ''
         Write-Host 'kiosks left open (-KeepKiosks): Ctrl+Alt+Shift+M to minimise, Ctrl+Alt+Shift+Q to close.'
     } else {
@@ -445,3 +608,5 @@ finally {
 Write-Host ""
 Write-Host "browser half written to $jsonl"
 Write-Host "then: python report.py  ->  bench-out\report.html"
+# Said again last, where it cannot be lost in the passes' output.
+foreach ($w in $ownerWarnings) { Write-Warning $w }

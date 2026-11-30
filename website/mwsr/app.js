@@ -80,7 +80,8 @@ const PICS = {
 const NAMES = {
   native: 'Native',
   input: 'Input',
-  mwsr: 'MWSR',
+  'mwsr-p': 'MWSR Performance',
+  'mwsr-q': 'MWSR Quality',
   fsr1: 'FSR1',
   nis: 'NIS',
   sgsr1: 'SGSR1',
@@ -155,7 +156,7 @@ const HOME = {
   c444: false,
   view: 'ab',
   a: 'native',
-  b: 'mwsr',
+  b: 'mwsr-p',
   zoom: 1,
   center: [1610, 629], // in the picture's pixels, whatever the scale draws it at
 };
@@ -174,12 +175,16 @@ function fromHash() {
     return;
   }
   const pic = h.get('pic');
-  if (PICS[pic] && pic !== 'file') S.pic = pic;
+  if (Object.hasOwn(PICS, pic) && pic !== 'file') S.pic = pic;
   S.scale = (SCALES.find(([, k]) => k === h.get('scale')) || [4 / 3])[0];
   S.chroma = h.get('chroma') === '420' ? '420' : '444';
   S.c444 = h.get('c444') === '1' && S.chroma === '444';
   S.view = ['grid', 'ab', 'flip', 'wipe'].includes(h.get('view')) ? h.get('view') : 'grid';
-  for (const k of ['a', 'b']) if (NAMES[h.get(k)] && h.get(k) !== 'input') S[k] = h.get(k);
+  for (const k of ['a', 'b']) {
+    // a link from before the two modes names MWSR's row 'mwsr': the performance mode's took its place
+    const id = h.get(k) === 'mwsr' ? 'mwsr-p' : h.get(k);
+    if (Object.hasOwn(NAMES, id) && id !== 'input') S[k] = id;
+  }
   if (['1', '2', '4', '8'].includes(h.get('zoom'))) S.zoom = Number(h.get('zoom'));
   const x = Number(h.get('x'));
   const y = Number(h.get('y'));
@@ -746,18 +751,68 @@ function captions() {
   for (const p of panes) {
     if (p.flip) {
       const [on, off] = flipped(p);
-      p.cap.innerHTML = `<b>${nameOf(on)}</b><span class="m">${line(on)}</span><span class="m next">${TAP}: ${nameOf(off)}</span>`;
+      p.cap.innerHTML = `<b>${nameOf(on)}</b>${dl(on)}<span class="m">${line(on)}</span><span class="m next">${TAP}: ${nameOf(off)}</span>`;
       p.side.textContent = nameOf(on);
       p.canvas.setAttribute('aria-label', `${nameOf(on)}: ${TAP}, or press Space, for ${nameOf(off)}`);
       continue;
     }
     if (p.wipe) {
-      p.cap.innerHTML = `<b>${nameOf(p.a)}</b><span class="m">${line(p.a)}</span><b>${nameOf(p.b)}</b><span class="m">${line(p.b)}</span>`;
+      p.cap.innerHTML = `<b>${nameOf(p.a)}</b>${dl(p.a)}<span class="m">${line(p.a)}</span><b>${nameOf(p.b)}</b>${dl(p.b)}<span class="m">${line(p.b)}</span>`;
       continue;
     }
-    p.cap.innerHTML = `<b>${nameOf(p.a)}</b><span class="m">${line(p.a)}</span>`;
+    p.cap.innerHTML = `<b>${nameOf(p.a)}</b>${dl(p.a)}<span class="m">${line(p.a)}</span>`;
   }
 }
+
+// ── a pane's whole picture, as a PNG: the case's pixels as the GPU drew them, made here, sent nowhere ──
+// HDR has no PNG of its own here: an 8-bit file would clip all the light above SDR white
+const DL_HDR_TIP = 'No PNG of an HDR picture: an 8-bit PNG would clip all the light above SDR white.';
+function dl(id) {
+  const what = `${nameOf(id)}, the whole picture, as a PNG`;
+  return C && C.hdr
+    ? `<button type="button" class="dl" aria-disabled="true" data-tip="${DL_HDR_TIP}" aria-label="${what}: ${DL_HDR_TIP}">⤓ PNG</button>`
+    : `<button type="button" class="dl" data-id="${id}" title="Download ${what}" aria-label="Download ${what}">⤓ PNG</button>`;
+}
+function fileName(id) {
+  const scale = SCALES.find(([v]) => v === S.scale)[1];
+  const pic = S.pic === 'file' ? 'picture' : S.pic;
+  return `${pic}-x${scale}-${S.chroma}${S.c444 ? '-c444' : ''}-${id}.png`;
+}
+let saving = false;
+async function savePicture(id) {
+  if (saving || !engine || !C || C.hdr) return;
+  saving = true;
+  // a download is the eye's: a measure under way waits for it, as for a pan
+  eyeFirst();
+  const my = token;
+  try {
+    const { width, height, data } = await engine.readPicture(id);
+    if (my !== token) return;
+    for (let i = 3; i < data.length; i += 4) data[i] = 255;
+    const cv = document.createElement('canvas');
+    cv.width = width;
+    cv.height = height;
+    cv.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(data.buffer), width, height), 0, 0);
+    const blob = await new Promise((done) => cv.toBlob(done, 'image/png'));
+    if (!blob || my !== token) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = fileName(id);
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  } catch (e) {
+    status('The PNG could not be made: ' + e.message, 'bad');
+  } finally {
+    saving = false;
+    eyeFirst();
+  }
+}
+$('panes').addEventListener('click', (e) => {
+  const b = e.target.closest('button.dl');
+  if (b && b.dataset.id) savePicture(b.dataset.id);
+});
 // The figures come during a measure: their place is kept from the start (mwsr.css), or they would push the table
 // and its button down, under a visitor's finger, by up to two lines per row of panes on a phone.
 const WIDEST_FIGURES = 'LPIPS 0.0000 · < 0.00 % over · 0.000 ms';
@@ -950,7 +1005,7 @@ function best(id) {
   const r = R[id];
   if (!r || r.t32 == null) return null;
   // MWSR shows its 32-bit text, the one the client runs: its 16-bit time goes with the report only
-  if (id === 'mwsr' || r.t16 == null) return { ms: r.t32, tag: '' };
+  if (id === 'mwsr-p' || r.t16 == null) return { ms: r.t32, tag: '' };
   const ms = Math.min(r.t16, r.t32);
   // what the row says under its name; nothing when the full precision is the faster
   const tag =
@@ -977,7 +1032,9 @@ function renderTable() {
   // a table begun goes on, a finished one starts again
   if (!measuring) $('measure').textContent = measured ? 'Measure again' : waiting && shows ? 'Continue' : 'Measure';
   // one line under every name where any row may need it: rows of one height, and nothing moves when a measure ends
-  const lines = engine.hasF16 || engine.mwsrMode() === 'down';
+  // the quality mode where the client draws no pass (a reduction, 1:1, from ×2 on, HDR): the kernel alone
+  const noPass = !(engine.sharpenGain() > 0);
+  const lines = engine.hasF16 || engine.mwsrMode() === 'down' || noPass;
   $('table').tBodies[0].innerHTML = KERNELS.map((k) => {
     const r = R[k.id] || {};
     const cells = SCORE_COLUMNS.map((key) => {
@@ -998,14 +1055,17 @@ function renderTable() {
       time = `<span class="ms">${ms3(t.ms)}</span>` + (measuring ? '' : `<span class="bar" style="width:${w}"></span>`);
     }
     // under the name, what its time or its text is
-    const reduces = k.id === 'mwsr' && engine.mwsrMode() === 'down';
-    const refused = k.id !== 'mwsr' && r.f16 === 'refused';
-    const said = reduces ? 'reduction' : refused ? 'Half refused' : t ? t.tag : '';
+    const reduces = k.id === 'mwsr-p' && engine.mwsrMode() === 'down';
+    const alone = k.id === 'mwsr-q' && noPass;
+    const refused = k.id !== 'mwsr-p' && r.f16 === 'refused';
+    const said = reduces ? 'reduction' : alone ? 'kernel alone' : refused ? 'Half refused' : t ? t.tag : '';
     const why = reduces
       ? 'MWSR’s reduction, as the client runs it: bilinear samples over each pixel’s footprint, averaged in linear light, lightly sharpened from ×0.5 to 1:1'
-      : refused
-        ? `Its 16-bit picture differs from its 32-bit one by more than 4/255 on ${pct(r.f16share)} of the pixels on this GPU: timed in 32-bit only`
-        : t && t.both;
+      : alone
+        ? 'The quality mode adds its sharpening pass above 1:1 and below ×2, on SDR. Here it draws MWSR’s kernel alone: the same picture as Performance'
+        : refused
+          ? `Its 16-bit picture differs from its 32-bit one by more than 4/255 on ${pct(r.f16share)} of the pixels on this GPU: timed in 32-bit only`
+          : t && t.both;
     const under = lines
       ? `<small class="subline"><span class="widest">Half precision</span><span${said && why ? ` title="${why}"` : ''}>${said}</span></small>`
       : '';

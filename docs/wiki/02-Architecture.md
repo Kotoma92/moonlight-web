@@ -55,7 +55,7 @@ The **infrastructure stack is decoupled** and stays out of the data path: it int
 | **WebRTC PeerConnection** | The stream itself: video over a DataChannel or an RTP track (per transport family), audio always an RTP Opus track, input always a DataChannel (see [Streaming & Transports](05-Streaming-and-Transports.md)). |
 | **WSS `/ws/stream`** | Last-resort full-stream relay (video+audio+input over one WebSocket) when WebRTC cannot connect. |
 | **WSS `/ws1`, `/ws1/stream`** | The same two surfaces for the **second stream slot** — the standby leg of seamless quality switching. |
-| **WSS `/ws2`…`/ws4` (+ `/stream`)** | One pair per **invited player**. Each slot has its own pair of internal servers, signaling then relay, behind the same HTTPS port. These are the only WebSocket surfaces that do *not* accept a session cookie: they require the `mw_player` cookie bound to that slot's live share activation (see [Security](06-Security.md)). |
+| **WSS `/ws2`…`/ws5` (+ `/stream`)** | One pair per **invited player**. Each slot has its own pair of internal servers, signaling then relay, behind the same HTTPS port. These are the only WebSocket surfaces that do *not* accept a session cookie: they require the `mw_player` cookie bound to that slot's live share activation (see [Security](06-Security.md)). |
 | **WSS `/ws/control`** | Tiny control channel every open tab keeps: used for single-tab dedup (a second app launch redirects an existing tab to `/admin` instead of opening a duplicate). |
 
 All WebSocket surfaces share the single HTTPS port: the HTTP server detects the `Upgrade` header and proxies the socket to the right internal WS server. One public port (443 by default) carries everything.
@@ -142,7 +142,7 @@ moonlight-web/
 │   ├── index.html              # single page: header + #main-content + footer
 │   ├── js/                     # app.js + api/ audio/ i18n/ models/ stream/ ui/ util/
 │   ├── css/                    # design tokens + per-view stylesheets
-│   ├── locales/                # en/fr/zh runtime i18n catalogs (Tolgee-compatible)
+│   ├── locales/                # en/fr/tr/zh runtime i18n catalogs (Tolgee-compatible)
 │   └── test/                   # Vitest unit tests (jsdom)
 ├── bootstrap/                  # the entry page: ~5 files, the only code loaded from a server
 ├── deploy/powerdns/            # infrastructure stack (Docker) + installer

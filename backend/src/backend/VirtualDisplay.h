@@ -27,6 +27,7 @@
 
 #include <array>
 #include <optional>
+#include <utility>
 
 namespace mw::native {
 struct DisplayInfo;
@@ -393,6 +394,12 @@ struct Request
         Activate,   ///< a stream starts: enable, set the mode, make primary
         Deactivate, ///< the last stream ended: restore the primary, disable
         OthersBack, ///< the owner left, guests stay: the other displays back on
+        /// An owner streams one of this PC's real displays: every other one
+        /// off (Request::keepDevicePath), our node left alone (VDEXCLALL).
+        KeepOnly,
+        /// That stream ended, or its server is gone: the layout from before
+        /// back, whichever display was kept, our node left alone.
+        RestoreLayout,
     };
     Action action = Action::Activate;
     /// Deactivate: the display to make primary again, as Activate reported
@@ -443,12 +450,67 @@ struct Request
     /// ours (settingsXml), never into an owner's own. Always a validGpuName()
     /// once parsed.
     QString gpu;
+    /// KeepOnly: the display to keep, as its monitor device path (the
+    /// native host's DisplayInfo::key). Always a validDevicePath() once
+    /// parsed; the helper also requires it to be ACTIVE when it acts
+    /// (devicePathAmong). Written as `device_path`.
+    QString keepDevicePath;
+    /// KeepOnly: the server asking, as "pid:creation time" (the guard's own
+    /// argument). The helper acts only for a live process with that very
+    /// creation time and our executable's name. Written as `server`.
+    QString server;
 };
 
+/// A display key an elevated process may compare: non-empty, at most 512
+/// characters, no control character. Never interpreted, only compared.
+bool validDevicePath(const QString& path);
+
+/// Whether @p path is, string for string, one of @p active (the target
+/// device paths of the paths active right now). No prefix, no case folding.
+bool devicePathAmong(const QString& path, const QStringList& active);
+
+/// "pid:creation time" as the server and its guard write it: two numbers,
+/// the pid not 0. nullopt otherwise.
+std::optional<std::pair<quint64, quint64>> parseServerId(const QString& server);
+
+/// The marker's content (othersOffPath) names what is kept: our display, or
+/// one of the PC's own by its device path.
+inline QString keptOurs()
+{
+    return QStringLiteral("vd");
+}
+QByteArray othersOffMarker(const QString& kept);
+/// Strict: an empty file (an older server's) or "vd" is ours, "display:"
+/// and a validDevicePath() is that display; anything else is nullopt, and
+/// the way back is Windows' own extended layout.
+std::optional<QString> parseOthersOffMarker(const QByteArray& content);
+
+/// What the helper does with KeepOnly for @p path, given the marker.
+enum class KeepStep
+{
+    Apply,   ///< no marker: snapshot, marker, the others off
+    Already, ///< the marker names this display: nothing to change
+    Refuse,  ///< the marker names another one, or cannot be read
+};
+KeepStep keepStep(bool markerPresent, const std::optional<QString>& marker, const QString& path);
+
 /// Parse and validate a request. The file is read by an elevated process, so
-/// its contents are a choice among five verbs, one display key and a mode,
+/// its contents are a choice among seven verbs, display keys and a mode,
 /// never free-form input. Returns nullopt with @p error filled on any deviation.
 std::optional<Request> parseRequest(const QByteArray& json, QString* error);
+
+/// The request the installer's verb stands for (`--vdisplay-verb`): the
+/// installer and its uninstaller name one of two verbs, `install` or
+/// `uninstall`, and the helper builds the request from it, with no file and no
+/// directory. Any other word is refused: nullopt with @p error filled.
+std::optional<Request> requestForVerb(const QString& verb, QString* error);
+
+/// Whether a helper may work in the exchange directory @p asked
+/// (`--vdisplay-dir`) when its own is @p own: empty when it may, the reason
+/// otherwise. A process with more rights than its user (@p privileged) works
+/// in its own directory only; any other process in the one it is handed.
+QString exchangeDirRefusal(const QString& asked, const QString& own, bool privileged);
+
 QByteArray toJson(const Request& req);
 QString toString(Request::Action action);
 
@@ -485,9 +547,19 @@ bool othersGoOff(Asker asker, bool optionOn, bool guestOn, bool othersOff);
 /// needed. The admin allows it (@p allowed, AppSettings::virtualDisplayExclusive)
 /// and the viewer turned it on in this browser's streaming settings (@p choice,
 /// sent with the stream). A browser that never chose (@p hasChoice false) takes
-/// what the PC did before the choice moved to the viewer (@p inherited): on
-/// where the admin's box was already ticked, so an update changes nothing.
-bool ownerWantsOthersOff(bool allowed, bool hasChoice, bool choice, bool inherited);
+/// the PC's default (@p inherited, AppSettings::virtualDisplayExclusiveInherited):
+/// the admin's box itself, so on wherever it is allowed (VDEXDEF, 16/11/2026).
+bool ownerWantsOthersOff(bool allowed, bool hasChoice, bool choice, bool inherited,
+                         bool enforced = false);
+
+/// The viewer's own choice in a /start's body ("others_off"): a boolean only.
+/// Absent, null or of any other type (the number 1 too), no choice: the PC's
+/// default applies. Read with value(), so the body is never changed.
+std::optional<bool> othersOffChoice(const QJsonObject& body);
+
+/// ownerWantsOthersOff() for a /start's @p body: what the server asks.
+bool ownerWantsOthersOff(bool allowed, const QJsonObject& body, bool inherited,
+                         bool enforced = false);
 
 /// The display cards drawn dark on the native host's card: with the other
 /// displays off (@p othersOff), the ones last seen lit (@p lit, in their
@@ -495,6 +567,74 @@ bool ownerWantsOthersOff(bool allowed, bool hasChoice, bool choice, bool inherit
 /// without this their cards would vanish for the length of the stream. None
 /// with the displays on.
 QList<int> darkDisplays(const QList<int>& lit, const QList<int>& listed, bool othersOff);
+
+/// The name the card @p id is listed under (@p listedName now). With the other
+/// displays off (@p othersOff), Windows numbers the ones still on again from
+/// 1, so the display a stream kept takes the name of one it turned off: the
+/// card keeps the name it had when last seen lit (@p litNames, in step with
+/// @p lit) instead. @p listedName otherwise, or for a card never seen lit.
+QString cardName(const QList<int>& lit, const QStringList& litNames, int id,
+                 const QString& listedName, bool othersOff);
+
+/// Whether a stream of one of the PC's real displays turns the others off
+/// (VDEXCLALL, 16/11/2026): the owner asking, the option in force
+/// (@p optionOn: ownerWantsOthersOff), and no other stream on this PC,
+/// streaming or still launching, guests and our display included
+/// (@p otherStream) — never darken someone else's picture.
+bool screenOthersGoOff(Asker asker, bool optionOn, bool otherStream);
+
+/// Whether the displays a real display's stream turned off come back now:
+/// they are off for it (@p offForScreen) and no stream is left on the kept
+/// display (@p keptStreamed).
+bool screenOthersComeBack(bool offForScreen, bool keptStreamed);
+
+/// Whether a launch is refused while a real display's stream has the
+/// others off (@p keptKey, empty when none): any launch but one of that very
+/// display (@p launchKey), our display's included — its activation would
+/// take the kept one's place.
+bool launchBlockedByKeep(const QString& keptKey, const QString& launchKey, bool launchIsOurs);
+
+/// What an owner's /start of a display's card does while a real display's
+/// stream has the others off (VDGRACE, 16/11/2026).
+enum class KeptLaunch
+{
+    Launch,            ///< as before: launched, or refused by the usual checks
+    RestoreThenLaunch, ///< the other displays back on first, then launched
+    Refuse,            ///< refused: the kept display is still streamed
+};
+
+/// launchWhileKept(): the others off for @p keptKey (empty when they are on);
+/// the display the card stands for among the active ones (@p liveKey, empty
+/// when Windows detached it), and as its card was last drawn lit (@p darkKey,
+/// empty when not); @p keptStreamed, a stream on the kept display or any
+/// stream still launching. Only the owner (@p asker) brings the others back,
+/// and only for a display that stream turned off, by its exact device path:
+/// a guest, an unplugged display or one never seen lit goes the usual way.
+KeptLaunch launchWhileKept(Asker asker, const QString& keptKey, const QString& liveKey,
+                           const QString& darkKey, bool keptStreamed);
+
+/// What a kept display's grace does when it runs out (VDGRACE).
+enum class KeptGraceEnd
+{
+    Nothing, ///< another layout since it was armed, nothing kept, or still streamed
+    Again,   ///< a stream is still launching: the same grace once more
+    Restore, ///< the other displays back on
+};
+
+/// keptGraceEnd(): the layout generation when the grace was armed
+/// (@p armedAt) and now (@p layoutNow, VirtualDisplayJob::layoutGeneration),
+/// whether a display is kept (@p kept), streamed (@p keptStreamed) and
+/// whether any stream is still launching (@p launching). A grace armed before
+/// a later KeepOnly or RestoreLayout never acts on what came after it.
+KeptGraceEnd keptGraceEnd(quint64 armedAt, quint64 layoutNow, bool kept, bool keptStreamed,
+                          bool launching);
+
+/// RestoreLayout, after the layout from before (@p layoutApplied) or
+/// Windows' extended one: whether our display is taken off the desktop. Only
+/// for an exclusive stream of ours (@p markerOurs) whose display is still
+/// active (@p oursActive) — the extended fallback lights it up beside the
+/// others after a server crash. A real display's stream never touches ours.
+bool detachOursAfterRestore(bool markerOurs, bool layoutApplied, bool oursActive);
 
 /// With a stream still on the display: whether the other displays come back on
 /// now. They were the owner's to turn off, so they go with the owner's stream
@@ -535,6 +675,43 @@ enum class GuardStep
     Restore, ///< the server is gone with them off: bring them back
 };
 GuardStep guardStep(bool serverAlive, bool othersOff);
+
+/// Desired exclusive-display state while an exclusive stream is active.
+/// Written by VirtualDisplayApply (`stageMode`) to exclusiveWantedPath() and
+/// removed before restoring displays (`Deactivate`, `OthersBack`, or server
+/// exit in `guard`).
+struct ExclusiveWanted
+{
+    int width = 0;
+    int height = 0;
+    int refreshMilliHz = 0;
+    bool benchSecondary = false;
+    bool modePending = false;
+
+    bool operator==(const ExclusiveWanted& o) const
+    {
+        return width == o.width && height == o.height && refreshMilliHz == o.refreshMilliHz &&
+               benchSecondary == o.benchSecondary && modePending == o.modePending;
+    }
+};
+
+std::optional<ExclusiveWanted> parseExclusiveWanted(const QByteArray& json,
+                                                    QString* error = nullptr);
+QByteArray toJson(const ExclusiveWanted& wanted);
+
+/// True when our virtual display is among @p activeDevicePaths AND at least one
+/// other active display path exists beside it.
+bool hasOtherActiveDisplays(const QStringList& activeDevicePaths, const QString& ourDevicePath);
+
+/// True while the Windows guard should enforce exclusive display state: the
+/// server is still alive, an exclusive stream wants other screens off, and
+/// either another screen re-attached or the initial mode/primary still needs
+/// applying (e.g. after unlocking the desktop).
+bool shouldGuardEnforce(bool serverAlive, bool exclusiveWanted, bool hasOtherActive,
+                        bool modePending);
+
+/// Wait interval in milliseconds for the Windows guard loop.
+int guardPollIntervalMs(bool exclusiveWanted, bool modePending);
 
 inline QString guardArgument()
 {
@@ -606,6 +783,11 @@ inline bool validGpuName(const QString& name)
 /// Does this vdd_settings.xml carry our marker, i.e. did we write it?
 bool isOurSettings(const QString& xml);
 
+/// Why a vdd_settings.xml someone else wrote is not one a mode is added to:
+/// it is not well-formed XML, or it carries a document type declaration
+/// (which no settings file of the driver does). Empty when it is fine.
+QString settingsProblem(const QString& xml);
+
 /// @p existing — a settings file someone else wrote — with @p width ×
 /// @p height at @p refreshMilliHz added to its mode list, ahead of the rest, and
 /// everything else left exactly as it was. The one edit this project makes to
@@ -676,6 +858,14 @@ struct DesktopRect
 /// and at its place, ours here — and saves that one as the set's.
 QPoint placeBeside(const QList<DesktopRect>& others);
 
+/// The source origins of a layout that keeps one display only (KeepOnly), all
+/// moved by the same amount so that the kept one (@p kept, its index) is at
+/// (0, 0): Windows makes the display there the primary, and a layout with none
+/// there is refused ("The parameter is incorrect"). Every place relative to
+/// another stays. Empty when @p kept is out of range or a move leaves the range
+/// of a desktop coordinate (32 bits): no layout, nothing changed.
+std::optional<QList<QPoint>> movedToOrigin(const QList<QPoint>& origins, int kept);
+
 // ── Paths ───────────────────────────────────────────────────────────────────
 
 /// Per-user staging directory. Not %TEMP%: it holds files an elevated process
@@ -685,6 +875,8 @@ QString requestPath();
 QString resultPath();
 /// The helper's marker: an exclusive stream has the other displays off.
 QString othersOffPath();
+/// Desired exclusive-stream state watched by the Windows guard.
+QString exclusiveWantedPath();
 
 // ── Status ──────────────────────────────────────────────────────────────────
 

@@ -20,13 +20,22 @@
 #include "server/routes/PairRequestRoutes.h"
 
 #include "server/HttpServer.h"
+#include "server/InternetAccessOff.h"
 #include "server/RestRouter.h"
 #include "server/AppSettings.h"
 #include "common/DetachedProcess.h"
 #include "server/AuthManager.h"
 #include "server/Provisioning.h"
+#include "server/RememberMeWrite.h"
+#include "server/RouterSwitchesWrite.h"
+#include "server/ServerRestart.h"
+#include "server/SharedPortsRestart.h"
+#include "network/IceMux.h"
+#include "network/AllowedPorts.h"
 #include "network/InternetAccessManager.h"
+#include "network/RouterHoles.h"
 #include "network/RouterPortAllocator.h"
+#include "network/Tcp443Guard.h"
 #include "backend/ComputerManager.h"
 #include "backend/GamepadDriver.h"
 #include "backend/VirtualDisplay.h"
@@ -36,6 +45,7 @@
 #include "backend/streambackend/NativeHostBackend.h"
 #include "backend/streambackend/NativeProbeService.h"
 #include "streaming/ConsoleSession.h"
+#include "streaming/MicUplink.h"
 #include "server/AudioApps.h"
 #include "streaming/RemoteDesktopReturnPolicy.h"
 #include "streaming/StreamWorkerHost.h"
@@ -50,6 +60,7 @@
 #include "common/Edition.h"
 #include "common/Logger.h"
 #include "common/PairingCrypto.h"
+#include "common/QuitSignals.h"
 #include "common/RunFlags.h"
 
 #include <QCoreApplication>
@@ -68,11 +79,6 @@
 #include <QTimer>
 
 #include <memory>
-
-// Exit code the restart endpoint leaves with so the service supervisor treats it
-// as "come back": NSSM's `AppExit Default Restart` respawns on any code it hasn't
-// been told to Exit on, and only 0 is mapped to a real stop (install-service.bat).
-static constexpr int kServiceRestartExitCode = 79;
 
 // Whether the admin's picture-chain choice means anything on this machine: a
 // Windows host that offers itself, with a GPU whose encoder has a D3D12 route —
@@ -128,7 +134,8 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
                           std::function<bool(const QString& key)> spendHostKey,
                           std::function<void(bool)> onInternetAccessToggled,
                           std::function<QJsonObject()> rendezvousStatus,
-                          std::function<bool(const HttpRequest&)> viewerOnLan)
+                          std::function<bool(const HttpRequest&)> viewerOnLan,
+                          std::function<void(const QString& why)> dropTunnelPeers)
 {
     // API route: get Internet Access status
     // rendezvousStatus captured BY VALUE, like the callbacks below: the
@@ -167,6 +174,19 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
                 !req.viaTunnel && req.hostTrusted && AuthManager::isLanAddress(req.clientAddress);
             if (lanDirect && rendezvousStatus) obj[QStringLiteral("rendezvous")] = rdv;
         }
+        // The router keeps a TCP 443 forward this installation made under an
+        // address this machine no longer has, and will not let it be removed
+        // from here: the admin page says so, in words of its own. A yes or a
+        // no, for whoever holds the admin's privilege and for nobody else.
+        const RouterPortAllocator* ports = internetAccess.routerPorts();
+        mw::tcp443::tellAdmin(obj, req.isLocal, ports && ports->tcp443StaleRemovalRefused());
+        // The same of any other forward this installation made under such an
+        // address: a key of its own, with words of its own on the page.
+        mw::routerholes::tellAdmin(obj, req.isLocal, ports && ports->staleRemovalRefused());
+        // The owner's list of the ports the router may forward
+        // (router_ports_allowed) was refused: nothing is asked of the router.
+        // A yes or a no, for the admin alone; the rule it breaks is in the log.
+        mw::routerports::tellAdmin(obj, req.isLocal);
         return HttpResponse::json(obj);
     });
 
@@ -229,12 +249,32 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
             QTimer::singleShot(4000, waiter, finish);
         });
 
+    // Every way this file turns Internet Access off, in one order
+    // (server/InternetAccessOff.h): the switch and InternetAccessManager now, then
+    // after the answer the browser tunnels already open, the router's holes and
+    // the line. Captured by value by the routes, like the callbacks it holds.
+    const auto turnInternetAccessOff = [&appSettings, &internetAccess, onInternetAccessToggled,
+                                        dropTunnelPeers](const QString& why) {
+        mw::internetoff::Steps steps;
+        steps.writeOff = [&appSettings]() { appSettings.setInternetAccessEnabled(false); };
+        steps.stopAccess = [&internetAccess]() { internetAccess.stop(); };
+        steps.dropTunnels = dropTunnelPeers;
+        steps.switchChanged = [&internetAccess]() {
+            if (RouterPortAllocator* ports = internetAccess.routerPorts()) ports->switchChanged();
+        };
+        steps.lineOff = [onInternetAccessToggled]() {
+            if (onInternetAccessToggled) onInternetAccessToggled(false);
+        };
+        steps.stillOff = [&appSettings]() { return !appSettings.internetAccessEnabled(); };
+        mw::internetoff::turnOff(steps, qApp, why);
+    };
+
     // API route: enable/configure Internet Access
     // onInternetAccessToggled captured BY VALUE: the parameter dies when this
     // registration function returns, but the route lambdas live on — the same
     // reason spendHostKey is captured that way below.
-    server.router()->post("/api/internet/enable", [&, onInternetAccessToggled](
-                                                      const HttpRequest& req) {
+    server.router()->post("/api/internet/enable", [&, onInternetAccessToggled,
+                                                   turnInternetAccessOff](const HttpRequest& req) {
         // Only localhost can modify internet access settings
         if (!req.isLocal)
             return HttpResponse::error(
@@ -257,11 +297,15 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
             appSettings.setAutoIpDetection(body["auto_ip_detection"].toBool());
         if (body.contains("public_ip")) appSettings.setPublicIp(body["public_ip"].toString());
 
-        if (body.contains("internet_access_enabled"))
-            appSettings.setInternetAccessEnabled(body["internet_access_enabled"].toBool());
+        const bool enabled =
+            body.value("internet_access_enabled").toBool(appSettings.internetAccessEnabled());
+        // Off is written by turnInternetAccessOff() below, with all that goes with it.
+        if (enabled && body.contains("internet_access_enabled"))
+            appSettings.setInternetAccessEnabled(true);
         if (body.contains("upnp_enabled"))
             appSettings.setUpnpEnabled(body["upnp_enabled"].toBool());
-        if (RouterPortAllocator* ports = internetAccess.routerPorts()) ports->switchChanged();
+        if (enabled)
+            if (RouterPortAllocator* ports = internetAccess.routerPorts()) ports->switchChanged();
 
         // Legal traceability: record the exact agreement text the user read when
         // they ticked the checkbox. The mechanism is decided here, not by the
@@ -275,9 +319,6 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
                                            QStringLiteral("admin"), QStringLiteral("rendezvous"));
         }
 
-        bool enabled =
-            body.value("internet_access_enabled").toBool(appSettings.internetAccessEnabled());
-
         if (enabled) {
             qInfo() << "[main] POST /api/internet/enable — calling internetAccess.start()...";
             internetAccess.start();
@@ -289,8 +330,7 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
             obj["status"] = "enabled";
             return HttpResponse::json(obj);
         } else {
-            internetAccess.stop();
-            if (onInternetAccessToggled) onInternetAccessToggled(false);
+            turnInternetAccessOff(QStringLiteral("POST /api/internet/enable"));
             QJsonObject obj;
             obj["status"] = "disabled";
             obj["internet_access_enabled"] = false;
@@ -619,6 +659,10 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
                                                    QStringLiteral("rendezvous"));
                     appSettings.setInternetAccessEnabled(true);
                     internetAccess.start();
+                    // Whoever keeps router holes for as long as the server runs
+                    // asks for them from now on, as after the admin's switch.
+                    if (RouterPortAllocator* ports = internetAccess.routerPorts())
+                        ports->switchChanged();
                     // The rendezvous line follows the same switch, and nothing else
                     // throws it: /api/internet/enable calls this, the wizard did not, so
                     // a machine set up here stayed unreachable from the internet until
@@ -817,7 +861,7 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
     server.router()->post("/api/system/open-screen-recording", [&](const HttpRequest& req) {
         if (!req.isLocal) return HttpResponse::error(403, "Only available from localhost");
 #if defined(Q_OS_MACOS)
-        QProcess::startDetached(
+        mw::startDetached(
             QStringLiteral("/usr/bin/open"),
             {QStringLiteral(
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")});
@@ -839,7 +883,7 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
     server.router()->post("/api/system/open-accessibility", [&](const HttpRequest& req) {
         if (!req.isLocal) return HttpResponse::error(403, "Only available from localhost");
 #if defined(Q_OS_MACOS)
-        QProcess::startDetached(
+        mw::startDetached(
             QStringLiteral("/usr/bin/open"),
             {QStringLiteral(
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")});
@@ -972,22 +1016,11 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
     server.router()->post("/api/system/restart", [](const HttpRequest& req) {
         if (!req.isLocal) return HttpResponse::error(403, "Only available from localhost");
 
-        const bool supervised = !qEnvironmentVariableIsEmpty("MW_SERVICE");
-        if (!supervised) {
-            QString appPath = QCoreApplication::applicationFilePath();
-            QStringList args = QCoreApplication::arguments();
-            if (!args.isEmpty()) args.removeFirst(); // argv[0]; startDetached re-adds it
-            mw::startDetached(appPath, args);
-        }
-        Logger::info(QStringLiteral("[System] Restart requested over loopback (%1)")
-                         .arg(supervised ? QStringLiteral("supervisor respawn")
-                                         : QStringLiteral("self relaunch")));
-
-        // Delay the exit so the HTTP response flushes over TLS before the socket
-        // dies under it — otherwise the caller sees a transport error, not a 200.
-        QTimer::singleShot(300, qApp, [supervised]() {
-            QCoreApplication::exit(supervised ? kServiceRestartExitCode : 0);
-        });
+        // A fresh copy that waits for this process to be gone, or the
+        // supervisor's respawn (server/ServerRestart.h). The exit is delayed so
+        // that this answer flushes over TLS before its socket dies.
+        if (!mw::restart::now(QStringLiteral("asked over loopback")))
+            return HttpResponse::error(500, "The server could not start a new copy of itself");
 
         QJsonObject obj;
         obj["status"] = "restarting";
@@ -1003,6 +1036,9 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
     server.router()->post("/api/system/quit", [](const HttpRequest& req) {
         if (!req.isLocal) return HttpResponse::error(403, "Only available from localhost");
         Logger::info(QStringLiteral("[System] Quit requested over loopback"));
+        // From here nothing new starts (common/QuitSignals.h): the 300 ms
+        // below only let this answer leave, they are not a time to launch in.
+        mw::beginQuit();
         QTimer::singleShot(300, qApp, []() { QCoreApplication::exit(0); });
         QJsonObject obj;
         obj["status"] = "quitting";
@@ -1010,22 +1046,18 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
     });
 
     // API route: disable Internet Access
-    server.router()->post(
-        "/api/internet/disable", [&, onInternetAccessToggled](const HttpRequest& req) {
-            // Only localhost can modify internet access settings
-            if (!req.isLocal)
-                return HttpResponse::error(
-                    403, "Internet access settings can only be modified from localhost");
+    server.router()->post("/api/internet/disable", [turnInternetAccessOff](const HttpRequest& req) {
+        // Only localhost can modify internet access settings
+        if (!req.isLocal)
+            return HttpResponse::error(
+                403, "Internet access settings can only be modified from localhost");
 
-            internetAccess.stop();
-            appSettings.setInternetAccessEnabled(false);
-            if (RouterPortAllocator* ports = internetAccess.routerPorts()) ports->switchChanged();
-            if (onInternetAccessToggled) onInternetAccessToggled(false);
+        turnInternetAccessOff(QStringLiteral("POST /api/internet/disable"));
 
-            QJsonObject obj;
-            obj["status"] = "disabled";
-            return HttpResponse::json(obj);
-        });
+        QJsonObject obj;
+        obj["status"] = "disabled";
+        return HttpResponse::json(obj);
+    });
 
     // API route: force refresh (re-detect the public IP, re-test NAT hairpin)
     server.router()->post("/api/internet/refresh", [&](const HttpRequest& req) {
@@ -1060,6 +1092,10 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
         obj["pair_request_internet"] = appSettings.pairRequestInternet();
         // Whether the desktop is told when someone streams this screen.
         obj["stream_notifications"] = appSettings.streamNotifications();
+        // Whether a paired device may let a TV on plain HTTP in for a short
+        // while, and for how many hours (issue #42, AuthManager::mayLetInShortly).
+        obj["lan_http_short_approval"] = appSettings.lanHttpShortApproval();
+        obj["lan_http_short_hours"] = appSettings.lanHttpShortHours();
         // Whether the stream's packets ask the Wi-Fi for its video queue.
         obj["packet_marking"] = appSettings.packetMarking();
         // Whether the other displays go off while a stream runs on the virtual
@@ -1070,6 +1106,7 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
         obj["virtual_display_exclusive_supported"] = false;
 #endif
         obj["virtual_display_exclusive"] = appSettings.virtualDisplayExclusive();
+        obj["virtual_display_exclusive_enforced"] = appSettings.virtualDisplayExclusiveEnforced();
         // A session left by Remote Desktop goes back to this PC's screen,
         // locked: offered where the launcher service can do it, in a version
         // that offers it (RemoteDesktopReturnPolicy::kReturnOffered).
@@ -1125,6 +1162,22 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
         obj["debug_mode_cli"] = mw::run::debugFromCli();
         obj["verbose_logs"] = mw::run::verbose();
         obj["verbose_logs_cli"] = mw::run::verboseFromCli();
+        // How long a remembered device stays signed in (issue #60): the value in
+        // force, set in settings.json only, and the one the owner acknowledged.
+        // The page warns above the default until both are the same.
+        obj["remember_me_days"] = authManager.rememberMeDays();
+        obj["remember_me_days_default"] = AppSettings::kRememberMeDaysDefault;
+        obj["remember_me_days_acknowledged"] = appSettings.rememberMeDaysAcknowledged();
+        // The box of the router's ports (admin > Internet): what the file asks,
+        // as resolved, and whether the shared ports run in this process. "One
+        // shared port for streams" takes effect at the next start. TCP 443 has
+        // no box: it is asked for when a browser needs it. No address and no
+        // port here.
+        obj["ice_udp_mux"] = appSettings.iceUdpMux();
+        obj["shared_ports_running"] = IceMux::shared() != nullptr;
+        // A restart that applies the box waits for the streams and pairings.
+        obj["restart_pending"] =
+            SharedPortsRestart::shared() && SharedPortsRestart::shared()->pending();
         return HttpResponse::json(obj);
     });
 
@@ -1138,6 +1191,23 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
         QJsonObject body = doc.object();
         bool hadChange = false;
         QJsonObject obj;
+
+        // ── The two boxes of admin > Internet: checked before anything is
+        // written (RouterSwitchesWrite.h), written last (below): a value that
+        // is not a boolean refuses the whole body.
+        if (const QString why = mw::routerswitches::adminRefused(body); !why.isEmpty())
+            return HttpResponse::error(400, why);
+
+        // ── How long a remembered device stays signed in (issue #60) ─────
+        // First, so a refused body changes nothing (RememberMeWrite.h).
+        {
+            QString error;
+            switch (writeRememberMe(body, authManager.rememberMeDays(), appSettings, obj, &error)) {
+            case RememberMeWrite::Refused: return HttpResponse::error(400, error);
+            case RememberMeWrite::Written: hadChange = true; break;
+            case RememberMeWrite::None: break;
+            }
+        }
 
         // ── Certificate authentication toggle ────────────────────────────
         if (body.contains("cert_auth_enabled")) {
@@ -1161,6 +1231,27 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
             hadChange = true;
         }
 
+        // ── A TV let in for a short while (issue #42) ────────────────────
+        // The administrator's alone, like every setting here (isLocal above).
+        // Turned off, the TVs let in this way go at once, their streams with
+        // them (S6); the hours apply to the next approvals.
+        // The hours first: refused, nothing of the two is applied.
+        if (body.contains("lan_http_short_hours")) {
+            const QJsonValue v = body["lan_http_short_hours"];
+            if (!v.isDouble() || v.toDouble() != v.toInt() ||
+                !appSettings.setLanHttpShortHours(v.toInt()))
+                return HttpResponse::error(400, "lan_http_short_hours must be 2, 4, 8 or 12");
+            obj["lan_http_short_hours"] = appSettings.lanHttpShortHours();
+            hadChange = true;
+        }
+        if (body.contains("lan_http_short_approval")) {
+            const bool enabled = body["lan_http_short_approval"].toBool();
+            appSettings.setLanHttpShortApproval(enabled);
+            obj["lan_http_short_approval"] = enabled;
+            if (!enabled) authManager.endShortLanHttpSessions();
+            hadChange = true;
+        }
+
         // ── Network priority ─────────────────────────────────────────────
         // Read by each stream as it opens (PacketMarking::apply), so the next
         // stream follows; one already running keeps its marks.
@@ -1178,6 +1269,12 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
             const bool enabled = body["virtual_display_exclusive"].toBool();
             appSettings.setVirtualDisplayExclusive(enabled);
             obj["virtual_display_exclusive"] = enabled;
+            hadChange = true;
+        }
+        if (body.contains("virtual_display_exclusive_enforced")) {
+            const bool enforced = body["virtual_display_exclusive_enforced"].toBool();
+            appSettings.setVirtualDisplayExclusiveEnforced(enforced);
+            obj["virtual_display_exclusive_enforced"] = enforced;
             hadChange = true;
         }
 
@@ -1200,25 +1297,24 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
             hadChange = true;
         }
 
-        // ── Diagnostic modes ─────────────────────────────────────────────
+        // ── Diagnostic mode ──────────────────────────────────────────────
         // In force at once: pages read debug from /api/health when they load,
         // the log switches level on the spot, and the next stream worker is
-        // told through its config line. Echoed back as the mode in force,
+        // told through its config line. Echoed back as the modes in force,
         // which --debug / --verbose may be holding on whatever the box says.
-        if (body.contains("debug_mode")) {
-            const bool enabled = body["debug_mode"].toBool();
+        // verbose_logs is the old second box, now the same one: a page from
+        // before the two merged, still open, is heard as it meant.
+        const QString diagKey = body.contains("debug_mode")     ? QStringLiteral("debug_mode")
+                                : body.contains("verbose_logs") ? QStringLiteral("verbose_logs")
+                                                                : QString();
+        if (!diagKey.isEmpty()) {
+            const bool enabled = body[diagKey].toBool();
             appSettings.setDebugMode(enabled);
             mw::run::setDebugSetting(enabled);
+            mw::run::applyVerboseLogging();
             Logger::info(QStringLiteral("Debug mode %1 from the admin page")
                              .arg(enabled ? QStringLiteral("on") : QStringLiteral("off")));
             obj["debug_mode"] = mw::run::debug();
-            hadChange = true;
-        }
-        if (body.contains("verbose_logs")) {
-            const bool enabled = body["verbose_logs"].toBool();
-            appSettings.setVerboseLogs(enabled);
-            mw::run::setVerboseSetting(enabled);
-            mw::run::applyVerboseLogging();
             obj["verbose_logs"] = mw::run::verbose();
             hadChange = true;
         }
@@ -1287,6 +1383,27 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
             hadChange = true;
         }
 
+        // ── The box of admin > Internet ──────────────────────────────────
+        // Last, after every refusal of the body, so that a body refused above
+        // writes nothing and asks for no restart. The box of the shared ports
+        // takes effect at the next start, router included: nothing here
+        // touches what runs.
+        if (const auto boxes = mw::routerswitches::adminWrite(body, appSettings, obj);
+            boxes.any()) {
+            // The shared ports: by a restart, now or once nothing would be cut
+            // (server/SharedPortsRestart.h). Asked last of all: "now" makes
+            // this answer the last of this process; the page reconnects.
+            if (boxes.sharedPorts) {
+                if (SharedPortsRestart* restart = SharedPortsRestart::shared()) {
+                    restart->asked();
+                    obj["restart"] = mw::quitting()       ? QStringLiteral("now")
+                                     : restart->pending() ? QStringLiteral("after_streams")
+                                                          : QStringLiteral("none");
+                }
+            }
+            hadChange = true;
+        }
+
         if (!hadChange) return HttpResponse::error(400, "No supported settings provided");
 
         return HttpResponse::json(obj);
@@ -1343,6 +1460,9 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
         }
         obj["hdr_enabled"] = appSettings.hdrEnabled();
         obj["mute_host_audio"] = appSettings.muteHostAudio();
+        // Whether this host takes a viewer's microphone (issue #69): Settings
+        // says so beside the list when it does not.
+        obj["viewer_mic_allowed"] = appSettings.viewerMicAllowed();
         obj["audio_source"] = appSettings.audioSource();
         obj["audio_source_focused_supported"] = audioSourceFocusedSupported();
         obj["chroma_444_enabled"] = appSettings.chroma444Enabled();
@@ -1415,9 +1535,17 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
         QJsonObject obj;
         bool hadChange = false;
 
+        // UPnP: a value that is not a boolean refuses the whole body, and so
+        // does a box of admin > Internet, written by POST /api/admin/settings
+        // alone (RouterSwitchesWrite.h).
+        if (const QString why = mw::routerswitches::streamingRefused(body); !why.isEmpty())
+            return HttpResponse::error(400, why);
+
         // First, so that a bad value refuses the whole request before any of
         // its other keys is written. Refused rather than stored: a typo saved
         // would read back as "auto" and hide behind the default.
+        if (body.contains("viewer_mic_allowed") && !body["viewer_mic_allowed"].isBool())
+            return HttpResponse::error(400, "viewer_mic_allowed must be true or false");
         if (body.contains("native_video_pipeline")) {
             if (!appSettings.setNativeVideoPipeline(body["native_video_pipeline"].toString()))
                 return HttpResponse::error(
@@ -1582,6 +1710,24 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
             hadChange = true;
         }
 
+        // The administrator's word on viewers' microphones (issue #69), from
+        // the admin page or --allow-viewer-microphone. The next stream reads it,
+        // and refusing also closes the ones already running.
+        if (body.contains("viewer_mic_allowed")) {
+            const bool allowed = body["viewer_mic_allowed"].toBool();
+            appSettings.setViewerMicAllowed(allowed);
+            // At once, streams already running too: their microphone closes
+            // and the page is told why. Here and in every worker
+            // (MicUplink::refuseAllByHost); allowing again is for new streams.
+            if (allowed)
+                MicUplink::allowAllByHost();
+            else
+                MicUplink::refuseAllByHost();
+            obj["viewer_mic_allowed"] = allowed;
+            obj["status"] = "saved";
+            hadChange = true;
+        }
+
         if (body.contains("audio_source")) {
             appSettings.setAudioSource(body["audio_source"].toString());
             obj["audio_source"] = appSettings.audioSource();
@@ -1589,12 +1735,9 @@ void registerSystemRoutes(HttpServer& server, AppSettings& appSettings, AuthMana
             hadChange = true;
         }
 
-        if (body.contains("upnp_enabled")) {
-            bool enabled = body["upnp_enabled"].toBool();
-            appSettings.setUpnpEnabled(enabled);
+        // UPnP, applied at once.
+        if (mw::routerswitches::streamingWrite(body, appSettings, obj)) {
             if (RouterPortAllocator* ports = internetAccess.routerPorts()) ports->switchChanged();
-            obj["upnp_enabled"] = enabled;
-            obj["status"] = "saved";
             hadChange = true;
         }
 

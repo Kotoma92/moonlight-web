@@ -14,8 +14,14 @@
     stop                  click "Stop streaming"
     stats                 one snapshot of the overlay's numbers, as JSON
     perf <seconds>        collect the once-a-second "[perf] ..." console lines
-    keys <path>           type the keystrokes of a JSON file, as a chosen
-                          client layout — see keyboard-check.ps1
+    --kiosk-pid N --kiosk-display \\\\.\\DISPLAYn keys <path>
+                          type the keystrokes of a JSON file, as a chosen
+                          client layout — see keyboard-check.ps1. Before
+                          each key, the foreground window must be the kiosk's
+                          (process N, a browser window, on that screen);
+                          at the first that is not, it stops, exit code 3
+    insert-stdin          type the first line of stdin into the focused field
+                          (a PIN); prints ok or failed only
     eval "<js>"           evaluate and print
     evalfile <path>       evaluate JS read from a file
     call <Method> [json]  raw CDP call
@@ -73,6 +79,9 @@ class Cdp:
         self.reply_timeout = reply_timeout
         self.ws = page_ws(port)
         self.n = 0
+        # A list while a command needs the events that arrive between replies
+        # (fullscreen: the page's console during the click); None drops them.
+        self.events = None
 
     def call(self, method, **params):
         self.n += 1
@@ -92,6 +101,8 @@ class Cdp:
                 msg = json.loads(self.ws.recv())
             except websocket.WebSocketTimeoutException:
                 continue
+            if self.events is not None and "method" in msg:
+                self.events.append(msg)
             if msg.get("id") == self.n:
                 if "error" in msg:
                     raise RuntimeError(msg["error"])
@@ -107,9 +118,14 @@ class Cdp:
             time.sleep(0.05)
 
     def click_text(self, text, tag_hint=""):
+        # Only an element that is laid out (getClientRects not empty): a hidden
+        # one with the same text answers a zero rectangle, and the click then
+        # lands at the page's corner while the caller believes it went through.
+        # The start-of-stream shortcuts slide carries its own "Fullscreen".
         js = f"""(() => {{
             const els = [...document.querySelectorAll('{tag_hint or "*"}')].filter(e =>
-                e.children.length === 0 && e.textContent.trim() === {json.dumps(text)});
+                e.children.length === 0 && e.getClientRects().length > 0 &&
+                e.textContent.trim() === {json.dumps(text)});
             if (!els.length) return null;
             els[0].scrollIntoView({{block: 'center'}});
             const r = els[0].getBoundingClientRect();
@@ -199,9 +215,70 @@ STATS_JS = """(() => {
 })()"""
 
 
+def foreground_problem(kiosk_pid, kiosk_display):
+    """'' when the window that has the foreground belongs to the process
+    @p kiosk_pid, is a browser window and lies on the screen @p kiosk_display;
+    otherwise which rule failed, with that window's class and process id.
+    Never its title: a window of whoever uses the machine may show anything.
+
+    On a self-stream the host types each key into whatever window has the
+    foreground, so this is asked again before EVERY key: a table takes seconds,
+    and a notification or a click in between would send the rest of it, Enter
+    included, into somebody's terminal."""
+    import ctypes
+    from ctypes import wintypes
+
+    class MonitorInfoEx(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD),
+                    ("szDevice", wintypes.WCHAR * 32)]
+
+    user32 = ctypes.WinDLL("user32")
+    # Handles are pointers: without these, a 64-bit HWND or HMONITOR is cut to an int.
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetClassNameW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR, ctypes.c_int]
+    user32.MonitorFromWindow.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    user32.MonitorFromWindow.restype = ctypes.c_void_p
+    user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(MonitorInfoEx)]
+
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return "the foreground is no window (class -, pid 0)"
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    cls = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, cls, 256)
+    info = MonitorInfoEx()
+    info.cbSize = ctypes.sizeof(MonitorInfoEx)
+    monitor = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+    device = info.szDevice if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)) else ""
+    if pid.value != kiosk_pid:
+        why = "another process"
+    elif cls.value != "Chrome_WidgetWin_1":
+        why = "not a browser window"
+    elif device.lower() != kiosk_display.lower():
+        why = "another screen"
+    else:
+        return ""
+    return f"the foreground is {why} (class {cls.value}, pid {pid.value})"
+
+
 def main():
+    # The page's text may hold a character the console's code page has no byte
+    # for (an emoji on the library page): printed as is, it ended the call with
+    # UnicodeEncodeError, and the PowerShell caller only ever saw the first line
+    # of that traceback. Such a character is written as its escape instead; the
+    # ASCII a caller matches on is unchanged.
+    try:
+        sys.stdout.reconfigure(errors="backslashreplace")
+    except (AttributeError, ValueError):
+        pass
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--port", type=int, default=9333)
+    # keys: the kiosk's browser process and screen (keyboard-check.ps1).
+    parser.add_argument("--kiosk-pid", type=int, default=0)
+    parser.add_argument("--kiosk-display", default="")
     # An evaluation that is SUPPOSED to take long - a probe series of N clicks
     # N x spacing apart - says so, rather than every call waiting longer: 20
     # clicks 1.5 s apart are 30 s, exactly the default, and a series with a few
@@ -230,10 +307,15 @@ def main():
         # patch has to land before the reload, not after. mw-lang is pinned so
         # the overlay's labels — which `stats` scrapes — read the same on every
         # machine of the fleet, and mw_perf_diag so the once-a-second [perf]
-        # line exists to be collected.
+        # line exists to be collected. mw_codec_auto marks the front's one move
+        # of a stored HEVC to Auto as done: a fresh bench profile stores its
+        # first settings here, and without it the reload below turned the
+        # "hevc" just written into "auto" (CodecAuto.js), so the pass would
+        # not have measured the codec it asked for.
         print(c.eval(f"""(() => {{
             const s = JSON.parse(localStorage.getItem('mw-streaming-settings') || '{{}}');
             Object.assign(s, {args[0]});
+            localStorage.setItem('mw_codec_auto', '1');
             localStorage.setItem('mw-streaming-settings', JSON.stringify(s));
             localStorage.setItem('mw-lang', 'en');
             localStorage.setItem('mw_perf_diag', '1');
@@ -257,9 +339,74 @@ def main():
         c.click(*pos)
         print("clicked", args[0], "at", pos)
     elif cmd == "fullscreen":
-        pos = c.click_text("Fullscreen")
-        time.sleep(1.5)
-        print("fullscreen at", pos, "->", c.eval("!!document.fullscreenElement"))
+        # The stream header's own button, by id rather than by its text: the
+        # text also sits in the shortcuts slide, and a click that did not take
+        # went unnoticed until the probe stopped on "not visible and fullscreen"
+        # (15/11/2026). A standby view has a button of its own, so the one laid
+        # out is taken, and the click goes only where that button is the
+        # element under the point. Exits non-zero with what it saw whenever
+        # the page is not fullscreen afterwards.
+        if c.eval("!!document.fullscreenElement"):
+            print("fullscreen: already")
+            return
+        found = c.eval("""(() => {
+            const b = [...document.querySelectorAll('#btn-stream-fs')]
+                .find(e => e.getClientRects().length > 0);
+            if (!b) return {why: 'no fullscreen button laid out'};
+            b.scrollIntoView({block: 'center'});
+            const r = b.getBoundingClientRect();
+            if (r.width < 1 || r.height < 1) return {why: 'the fullscreen button has no size'};
+            const x = r.left + r.width / 2, y = r.top + r.height / 2;
+            const top = document.elementFromPoint(x, y);
+            if (!top || !b.contains(top)) {
+                const t = top ? top.tagName.toLowerCase() + (top.className ? '.' + String(top.className).trim().split(/\\s+/).join('.') : '') : 'nothing';
+                return {why: 'the fullscreen button is covered by ' + t};
+            }
+            return {pos: [x, y]};
+        })()""")
+        state_js = ("JSON.stringify({fs: !!document.fullscreenElement, visibility: document.visibilityState, "
+                    "cssFs: !!document.querySelector('.stream-css-fs')})")
+        if not found or not found.get("pos"):
+            why = (found or {}).get("why", "the page answered nothing")
+            raise SystemExit(f"fullscreen not asked: {why}; page {c.eval(state_js)}")
+        pos = found["pos"]
+        # The page says why a refusal happened only in its console
+        # ("[StreamView] requestFullscreen failed: <Chrome's message>"), so the
+        # console is listened to across the click. Runtime.enable replays the
+        # messages logged before it: only those from the click on are kept, by
+        # the page's own clock (the one the timestamps come from: Chrome may run
+        # on another machine, whose clock is not this one's).
+        c.events = []
+        c.call("Runtime.enable")
+        clicked_ms = c.eval("Date.now()")
+        c.click(*pos)
+        c.ws.settimeout(0.25)  # restored by the next call()
+        end = time.time() + 1.5
+        while time.time() < end:
+            try:
+                c.events.append(json.loads(c.ws.recv()))
+            except Exception:
+                continue
+        said = []
+        for msg in c.events:
+            p = msg.get("params") or {}
+            if msg.get("method") != "Runtime.consoleAPICalled" or p.get("timestamp", 0) < clicked_ms:
+                continue
+            text = " ".join(str(a.get("value", a.get("description", ""))) for a in p.get("args", []))
+            # Only the page's own fullscreen lines, on one line each and short:
+            # nothing else of the console (an address, a link) is ever carried.
+            if "requestFullscreen" in text or "exitFullscreen" in text:
+                said.append(" ".join(text.split())[:300])
+        c.events = None
+        c.call("Runtime.disable")
+        state = c.eval(state_js)
+        if not c.eval("!!document.fullscreenElement"):
+            # cssFs true: requestFullscreen was refused and the page fell back
+            # to filling itself (StreamViewFullscreen._requestFullscreen).
+            console = " | ".join(said) if said else "no requestFullscreen line"
+            raise SystemExit(f"fullscreen refused after the click at {pos}: page {state}; "
+                             f"its console said: {console}")
+        print("fullscreen at", pos, "->", True, state)
     elif cmd == "exitfs":
         c.key_combo("x", "KeyX", 1 | 2 | 8)
         time.sleep(1)
@@ -294,15 +441,29 @@ def main():
         # focus: a keystroke dispatched at a hidden tab is delivered, but the
         # host is then being typed at by a page nobody is looking at, and a
         # local <input> would swallow it before StreamView ever sees it
-        # (isLocalKeyboardTarget). Both are asserted rather than assumed.
+        # (isLocalKeyboardTarget). Both are asserted rather than assumed, and
+        # neither is TAKEN: no Page.bringToFront, which asks Chrome to activate
+        # its window over whatever the person at the machine is using. A kiosk
+        # without the foreground is stopped by the check below, as it should be.
+        # And no key without the kiosk it must land in: its process and screen.
+        if ns.kiosk_pid <= 0 or not ns.kiosk_display:
+            raise SystemExit("keys needs --kiosk-pid and --kiosk-display: no key is typed without them")
         with open(args[0], encoding="utf-8") as f:
             plan = json.load(f)
-        c.call("Page.bringToFront")
         focus = c.eval("document.activeElement && document.activeElement.tagName")
         if focus in ("INPUT", "TEXTAREA"):
             raise SystemExit(f"a local {focus} has the focus — the stream would never see a key")
         gap = float(plan.get("gapMs", 120)) / 1000.0
         for k in plan["keys"]:
+            # A batch of one key, with no tolerance: the first foreground that
+            # is not the kiosk's stops the table before that key is sent. On
+            # stdout and by the exit code, never stderr (which PowerShell 5.1
+            # turns into a throw that would lose the line).
+            problem = foreground_problem(ns.kiosk_pid, ns.kiosk_display)
+            if problem:
+                print(json.dumps({"aborted": problem, "before": k["code"]}))
+                sys.stdout.flush()
+                sys.exit(3)
             c.type_key(k["code"], k["key"], int(k.get("vk", 0)), bool(k.get("shift")))
             print(json.dumps({"code": k["code"], "key": k["key"],
                               "shift": bool(k.get("shift")), "us": k.get("us", "")}))
@@ -368,6 +529,50 @@ def main():
             print(c.eval(f.read()))
     elif cmd == "nav":
         print(c.call("Page.navigate", url=args[0]))
+    elif cmd == "eval-stdin":
+        # The script read from standard input, for one that carries a value no
+        # command line may (a share's PIN). Prints its answer, as eval does: the
+        # script is to answer nothing of what it was given.
+        print(c.eval(sys.stdin.read()))
+    elif cmd == "insert-stdin":
+        # The first line of standard input typed into the page's focused field
+        # (Input.insertText), for a value no command line and no script may
+        # carry: a PIN. Prints only ok or failed, never the text nor an error.
+        # A PowerShell that pipes in UTF-8 puts a byte order mark first: it is
+        # no part of the PIN.
+        text = sys.stdin.readline().rstrip("\r\n").lstrip("﻿")
+        ok = False
+        if text:
+            try:
+                c.call("Input.insertText", text=text)
+                ok = True
+            except (Exception, SystemExit):
+                ok = False
+        text = None
+        print("ok" if ok else "failed")
+    elif cmd == "nav-stdin":
+        # The address read from standard input (its last line that is not
+        # empty), for one that must not be on a command line: a share link names
+        # its token, the owner's link its key (owner_kiosk.py). An origin given
+        # as the argument (https://127.0.0.1:8443) takes the place of the link's
+        # own, the rest kept. Prints only whether it went.
+        # The byte order mark a PowerShell piping in UTF-8 puts first is no part
+        # of the address either.
+        lines = [line.strip().lstrip("﻿") for line in sys.stdin.read().splitlines()
+                 if line.strip().lstrip("﻿")]
+        url = lines[-1] if lines else ""
+        lines = None
+        if url and args:
+            import urllib.parse
+            p, o = urllib.parse.urlsplit(url), urllib.parse.urlsplit(args[0])
+            url = urllib.parse.urlunsplit((o.scheme, o.netloc, p.path, p.query, p.fragment)) if o.scheme and o.netloc else ""
+        try:
+            r = c.call("Page.navigate", url=url) if url else {"errorText": "no address"}
+        except Exception:
+            # The browser's own error may repeat the address: none of it is shown.
+            r = {"errorText": "failed"}
+        url = None
+        print("navigated" if not r.get("errorText") else "not navigated")
     elif cmd == "call":
         params = json.loads(args[1]) if len(args) > 1 else {}
         print(c.call(args[0], **params))

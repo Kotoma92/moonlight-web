@@ -70,9 +70,9 @@
 //
 // xdg-desktop-portal learns who is calling by opening /proc/<pid>/root of the
 // caller (1.18, Ubuntu 24.04), and the kernel lets it only if its own
-// capabilities cover the caller's: the package's worker holds CAP_SYS_ADMIN
-// and CAP_SYS_NICE (moonlightweb-launch), the portal holds none, so every call
-// came back "Portal operation not allowed: Unable to open /proc/<pid>/root"
+// capabilities cover the caller's: the package's worker holds CAP_SYS_NICE
+// (moonlightweb-launch; CAP_SYS_ADMIN too, then), the portal holds none, so
+// every call came back "Portal operation not allowed: Unable to open /proc/<pid>/root"
 // (the .deb on the UM790Pro, 30/09/2026). A process that holds capabilities
 // therefore asks through a helper of its own making — the same binary, exec'd
 // with every capability dropped and none to regain — which holds the portal
@@ -113,6 +113,11 @@ struct PortalStream
     /// The node is on the session's own PipeWire, reached without a
     /// descriptor: KWin's virtual output (setKwinVirtualOutput) streams there.
     bool sessionPipeWire = false;
+
+    /// The cursor_mode the portal was asked for (portalCursorMode): 2, the
+    /// pointer painted into the pictures, also when METADATA was wanted and the
+    /// portal does not offer it. 0 on the routes that ask no portal for one.
+    uint32_t cursorMode = 0;
 
     bool valid() const { return nodeId != 0 && (pipewireFd >= 0 || sessionPipeWire); }
 };

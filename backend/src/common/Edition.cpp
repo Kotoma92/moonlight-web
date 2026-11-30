@@ -154,6 +154,7 @@ bool stdoutIsPayload(int argc, char** argv)
                                          "--worker-service",
                                          "--worker-service-install",
                                          "--worker-service-remove",
+                                         "--owner-record",
                                          "--native-probe",
                                          "--vdisplay-apply",
                                          "--vdisplay-guard",
@@ -167,15 +168,19 @@ bool stdoutIsPayload(int argc, char** argv)
                                          "--clear-admin-password",
                                          "--open-link",
                                          "--print-link",
+                                         "--wait-link",
                                          "--help",
                                          "--help-all",
                                          "-h",
                                          "-?",
                                          "--version",
                                          "-v"};
-    // The stream limits: operator commands too, given with a value.
+    // The stream limits and the viewers' microphone: operator commands too,
+    // given with a value. And a script's request to the running server: its
+    // answer is the output.
     static const char* const kWithValue[] = {"--max-allowed-frame-rate", "--max-allowed-bitrate",
-                                             "--max-allowed-stream-resolution"};
+                                             "--max-allowed-stream-resolution",
+                                             "--allow-viewer-microphone", "--local-request"};
     for (int i = 1; i < argc; ++i) {
         for (const char* mode : kModes)
             if (std::strcmp(argv[i], mode) == 0) return true;
@@ -184,6 +189,27 @@ bool stdoutIsPayload(int argc, char** argv)
             if (std::strncmp(argv[i], mode, n) == 0 && (argv[i][n] == '\0' || argv[i][n] == '='))
                 return true;
         }
+    }
+    return false;
+}
+
+bool isTransientCommand(const char* arg)
+{
+    // Both spellings: --status and --native-bench=<spec>. Matching the bare
+    // prefix would also swallow a future --status-something, so the word ends
+    // there or at its '='.
+    static const char* const kTransient[] = {
+        "--native-bench", "--status", "--new-pin", "--set-admin-password", "--clear-admin-password",
+        "--enable-internet", "--update-apply", "--open-on-desktop", "--owner-record",
+        "--remove-host-data",
+        // A script's request to the running server, and the commands that hand
+        // out or open a link to it: each runs beside a server that already
+        // writes moonlightweb.log, and a run of its own there read as a start.
+        "--local-request", "--print-link", "--open-link", "--wait-link"};
+    if (!arg) return false;
+    for (const char* flag : kTransient) {
+        const std::size_t n = std::strlen(flag);
+        if (std::strncmp(arg, flag, n) == 0 && (arg[n] == '\0' || arg[n] == '=')) return true;
     }
     return false;
 }

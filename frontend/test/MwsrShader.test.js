@@ -5,6 +5,7 @@ import {
     MWSR_DOWN_TAPS,
     MWSR_DOWN_TAPS_SRGB,
     MWSR_LAW,
+    MWSR_MODES,
     MWSR_OVERRIDES,
     MWSR_OVERRIDE_SPEC,
     MWSR_UNIFORM_FLOATS,
@@ -18,6 +19,7 @@ import {
     mwsrRegime,
     mwsrRegimeKey,
     mwsrRegimes,
+    mwsrSharpen,
     mwsrUniforms,
     mwsrWgsl,
 } from '../js/stream/renderers/MwsrShader.js';
@@ -737,7 +739,8 @@ describe('the mwsr shader text', () => {
     });
 
     it('gives the kernel its values by the scale, the force of the eye over the fit', () => {
-        const at = (s) => mwsrLaw(1000, 1000, 1000 * s, 1000 * s);
+        // the quality mode's kernel: the force from 1, the law as Bruno's eye set it
+        const at = (s) => mwsrLaw(1000, 1000, 1000 * s, 1000 * s, { mode: 'quality' });
         const { curves, force, ft, kwc } = MWSR_LAW;
         const fit = (c, s) => {
             const x = Math.log(s);
@@ -765,9 +768,9 @@ describe('the mwsr shader text', () => {
         expect(at(1.02)).toEqual(at(MWSR_LAW.scale[0]));
         expect(at(9)).toEqual(at(MWSR_LAW.scale[1]));
         // a reduction is held at the lowest scale: it does not read these values
-        expect(mwsrLaw(2560, 1440, 1280, 720)).toEqual(at(MWSR_LAW.scale[0]));
+        expect(mwsrLaw(2560, 1440, 1280, 720, { mode: 'quality' })).toEqual(at(MWSR_LAW.scale[0]));
         // the smaller axis decides; the surface's size does not enter
-        expect(mwsrLaw(1280, 720, 2560, 1000)).toEqual(at(1000 / 720));
+        expect(mwsrLaw(1280, 720, 2560, 1000, { mode: 'quality' })).toEqual(at(1000 / 720));
         expect(mwsrLaw(1920, 1080, 3840, 2160)).toEqual(mwsrLaw(1280, 720, 2560, 1440));
         // sane over the whole measured range
         for (const s of [1.07, 1.15, 1.25, 4 / 3, 1.5, 1.75, 2, 2.5, 3, 4]) {
@@ -786,5 +789,77 @@ describe('the mwsr shader text', () => {
         }
         // the kernel ramps from 1:1 to the law's first scale
         expect(MWSR_CONSTANTS.S_FULL).toBeLessThanOrEqual(MWSR_LAW.scale[0]);
+    });
+
+    it('has two modes for the setting: the kernel pushed alone, the default, or the kernel and a pass after it', () => {
+        const at = (s, mode, hdr = false) => mwsrLaw(1000, 1000, 1000 * s, 1000 * s, { mode, hdr });
+        const { force } = MWSR_LAW;
+        const perf = MWSR_MODES.performance.force;
+        expect(perf).toBe(1.15);
+        expect(MWSR_MODES.quality.force).toBe(1);
+        // the default is performance: without a mode, or with one it does not know
+        for (const s of [1.07, 1.2, 4 / 3, 1.5, 2, 3]) {
+            expect(at(s, null)).toEqual(at(s, 'performance'));
+            expect(at(s, undefined)).toEqual(at(s, 'performance'));
+            expect(at(s, 'nonsense')).toEqual(at(s, 'performance'));
+            expect(at(s, 'toString')).toEqual(at(s, 'performance'));
+            // an HDR feed: the force from 1 in either mode, the quality mode's kernel
+            expect(at(s, 'performance', true)).toEqual(at(s, 'quality'));
+            expect(at(s, null, true)).toEqual(at(s, 'quality'));
+            expect(at(s, 'quality', true)).toEqual(at(s, 'quality'));
+        }
+        // performance: the force from 1.15, on kg and kl only, up to ×4/3
+        for (const s of [1.07, 1.2, 4 / 3]) {
+            expect(at(s, 'performance').kg).toBeCloseTo(at(s, 'quality').kg * perf, 12);
+            expect(at(s, 'performance').kl).toBeCloseTo(at(s, 'quality').kl * perf, 12);
+            expect(at(s, 'performance').kc).toBe(at(s, 'quality').kc);
+            expect(at(s, 'performance').kr).toBe(at(s, 'quality').kr);
+            expect(at(s, 'performance').ft).toBe(at(s, 'quality').ft);
+            expect(at(s, 'performance').kwc).toBe(at(s, 'quality').kwc);
+        }
+        // then a straight line in ln(s) to the force 1.35 at ×2, and the same picture from there
+        const mid = Math.sqrt(force.from * force.to);
+        const qMid = 1 + (force.top - 1) / 2;
+        expect(at(mid, 'performance').kg / at(mid, 'quality').kg).toBeCloseTo(
+            (perf + (force.top - perf) / 2) / qMid,
+            10,
+        );
+        for (const s of [2, 2.5, 4]) expect(at(s, 'performance')).toEqual(at(s, 'quality'));
+        // the uniform block takes the mode, performance by default: kg at its place (10), kl at its place (20)
+        const block = (mode, hdr) => mwsrUniforms(1920, 1080, 2560, 1440, { mode, hdr });
+        expect(Array.from(block())).toEqual(Array.from(block('performance')));
+        expect(block()[10]).toBeCloseTo(block('quality')[10] * perf, 6);
+        expect(block()[20]).toBeCloseTo(block('quality')[20] * perf, 6);
+        // on HDR the block is the quality mode's kernel, without its margin
+        expect(Array.from(block(null, true))).toEqual(Array.from(block('quality', true)));
+        expect(block(null, true)[10]).toBeCloseTo(block('quality')[10], 6);
+
+        // the pass after the kernel: quality only, by the scale
+        const sh = (s, opts) => mwsrSharpen(1000, 1000, 1000 * s, 1000 * s, opts);
+        const q = { mode: 'quality' };
+        expect(sh(4 / 3, q)).toBeCloseTo(0.3, 12);
+        expect(sh(1.2, q)).toBeCloseTo(0.3, 12);
+        expect(sh(1.5, q)).toBeCloseTo(0.15, 12);
+        expect(sh(2, q)).toBe(0);
+        expect(sh(3, q)).toBe(0);
+        // straight lines in ln(s) between its points
+        expect(sh(Math.sqrt((4 / 3) * 1.5), q)).toBeCloseTo(0.225, 10);
+        expect(sh(Math.sqrt(1.5 * 2), q)).toBeCloseTo(0.075, 10);
+        // it never grows with the scale
+        const scales = [1.07, 1.1, 1.2, 4 / 3, 1.4, 1.5, 1.6, 1.8, 2, 2.5];
+        for (let i = 1; i < scales.length; i++)
+            expect(sh(scales[i], q), `${scales[i]}`).toBeLessThanOrEqual(sh(scales[i - 1], q));
+        // none at 1:1, whole from S_FULL on, like the kernel's sharpening
+        expect(sh(1, q)).toBe(0);
+        expect(sh(1 + (MWSR_CONSTANTS.S_FULL - 1) / 2, q)).toBeCloseTo(0.15, 10);
+        expect(sh(MWSR_CONSTANTS.S_FULL, q)).toBeCloseTo(0.3, 12);
+        // a reduction, an HDR feed and every other mode: no pass
+        expect(sh(0.75, q)).toBe(0);
+        expect(sh(4 / 3, { mode: 'quality', hdr: true })).toBe(0);
+        expect(sh(4 / 3, { mode: 'performance' })).toBe(0);
+        expect(sh(4 / 3)).toBe(0);
+        expect(sh(4 / 3, { mode: 'nonsense' })).toBe(0);
+        // the smaller axis decides, as for the law
+        expect(mwsrSharpen(1280, 720, 2560, 1000, q)).toBeCloseTo(sh(1000 / 720, q), 12);
     });
 });

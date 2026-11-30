@@ -44,7 +44,15 @@
  *               regime, the one to run picked per frame by the frame and
  *               canvas sizes. Bilinear taps and screen derivatives only, no
  *               gather to emulate. The reduction averages in software light:
- *               a WebGL2 drawing buffer has no sRGB view.
+ *               a WebGL2 drawing buffer has no sRGB view. The kernel alone,
+ *               in the `performance` mode, the module's default: the
+ *               product's sessions name it (opts.mwsrMode).
+ *   'gl-mwsr-q' — the same kernel in its `quality` mode (MwsrShader's
+ *               MWSR_MODES): drawn into gl-fsr1's intermediate framebuffer,
+ *               then a sharpening pass from there to the canvas
+ *               (MwsrShader's MWSR_SHARPEN_GLSL, the WGSL text's twin), where
+ *               the stream is scaled up by less than ×2. A pass of its own
+ *               name, so that the ladder steps from it down to 'gl-mwsr'.
  *
  * GLSL ES 3.00 (WebGL2) has no textureGather: every gather is four texelFetch
  * on the 2×2 footprint a bilinear tap would cover, in the same component
@@ -65,13 +73,16 @@ import { VideoRenderer } from './VideoRenderer.js';
 import { nisConfig, nisCoefTexture, readNisSharpness, nisScaleInRange } from './NisTables.js';
 import { fitOutputSize, isIdentityScale } from './scaleRegime.js';
 import {
+    MWSR_SHARPEN_GLSL,
     mwsrClassOverrides,
     mwsrGlsl,
     mwsrRegime,
     mwsrRegimeKey,
     mwsrRegimes,
+    mwsrSharpen,
     mwsrUniforms,
 } from './MwsrShader.js';
+import { mwsrQuadProbeWebGl } from './mwsrQuadProbe.js';
 import { GazeZone } from '../GazeZone.js';
 import { IS_HANDHELD } from '../../util/BrowserDetect.js';
 
@@ -297,6 +308,10 @@ void main() {
     oColor = vec4(c, 1.0);
 }
 `;
+
+// gl-mwsr's `quality` mode: the pass after the kernel, MwsrShader's
+// MWSR_SHARPEN_GLSL, the pass mwsr/ ships.
+const MWSR_SHARPEN_FS = MWSR_SHARPEN_GLSL;
 
 // SGSRv1 — Qualcomm (BSD-3-Clause), mode 1, green as luma. Same constants as
 // the WebGPU port (EdgeThreshold 6/255, EdgeSharpness 1.5).
@@ -679,7 +694,10 @@ void main() {
 }
 `;
 
-export const WEBGL_ALGOS = ['gl-fsr1', 'gl-sgsr', 'gl-nis', 'gl-mwsr'];
+export const WEBGL_ALGOS = ['gl-fsr1', 'gl-sgsr', 'gl-nis', 'gl-mwsr-q', 'gl-mwsr'];
+
+/** Both of mwsr's passes draw with the kernel's programs. */
+const isMwsr = (algo) => algo === 'gl-mwsr' || algo === 'gl-mwsr-q';
 
 /**
  * A draw's fence is looked at once it is this old (takeGpuBehind): at the next
@@ -707,6 +725,19 @@ export class WebGlRenderer extends VideoRenderer {
         this._mwsr = null;
         this._mwsrUni = null;
         this._mwsrUniKey = '';
+        /**
+         * The vote's slopes: 'emulate' where this GPU takes dFdx per pixel
+         * (mwsrQuadProbe.js), else 'native'; null until mwsr's programs are
+         * first built, then kept, through a lost context too.
+         * @type {'native'|'emulate'|null}
+         */
+        this._mwsrQuad = null;
+        /** opts.mwsrMode 'performance': 'gl-mwsr' names that mode; else the module's default, the same. */
+        this._mwsrPerf = false;
+        /** @type {{prog: WebGLProgram, u: Object}|null} `quality`: the pass after the kernel. */
+        this._mwsrSharpen = null;
+        /** The last draw ran it. */
+        this._mwsrSharpened = false;
         /** gl-mwsr's gaze zone (setMwsrZone): null, none; else its values over MWSR_ZONE's. */
         this._mwsrZone = null;
         /** Its weight pinned by setMwsrGaze (the lab), or null: the stream's motion decides. */
@@ -838,6 +869,9 @@ export class WebGlRenderer extends VideoRenderer {
         r.videoCodec = opts.videoCodec;
         r._algo = WEBGL_ALGOS.includes(opts.algo) || opts.algo === 'off' ? opts.algo : 'gl-fsr1';
         r._yuv444 = opts.yuv444 === true;
+        // The product's sessions: 'gl-mwsr' is the `performance` mode. Without
+        // it (the laboratory) 'gl-mwsr' draws by the module's default, the same mode.
+        r._mwsrPerf = opts.mwsrMode === 'performance';
         // The gaze zone the caller wants (BrowserDetect.mwsrGazeWanted): the
         // kernel's programs take it, its weight follows the stream's motion.
         if (opts.gazeZone) r.setMwsrZone({});
@@ -909,11 +943,23 @@ export class WebGlRenderer extends VideoRenderer {
         return this._passthrough;
     }
 
+    /**
+     * mwsr's mode (MwsrShader's MWSR_MODES) as this renderer draws it now:
+     * 'quality' on the pass 'gl-mwsr-q', 'performance' on 'gl-mwsr' in a
+     * session of the product (opts.mwsrMode), null otherwise: the module's
+     * default, `performance`.
+     * @returns {'quality'|'performance'|null}
+     */
+    get mwsrMode() {
+        if (this._algo === 'gl-mwsr-q') return 'quality';
+        return this._algo === 'gl-mwsr' && this._mwsrPerf ? 'performance' : null;
+    }
+
     /** Effective algorithm name for the overlay. */
     get algoName() {
         if (this._algo === 'gl-nis') return 'WebGL NIS';
         if (this._algo === 'gl-sgsr') return 'WebGL SGSR';
-        if (this._algo === 'gl-mwsr') return 'WebGL MWSR';
+        if (isMwsr(this._algo)) return 'WebGL MWSR';
         if (this._algo === 'off') return 'WebGL';
         return 'WebGL FSR1';
     }
@@ -936,6 +982,8 @@ export class WebGlRenderer extends VideoRenderer {
             return false;
         }
         this._algo = algo;
+        // mwsr's two passes share the kernel's block: the mode changes its values
+        this._mwsrUniKey = '';
         console.log('[WebGlRenderer] algo → ' + algo);
         return true;
     }
@@ -981,7 +1029,7 @@ export class WebGlRenderer extends VideoRenderer {
         if (gl && !this.isContextLost())
             for (const p of this._mwsr.values()) gl.deleteProgram(p.prog);
         this._mwsr = null;
-        if (this._algo === 'gl-mwsr' && gl && !this.isContextLost()) this._buildAlgo('gl-mwsr');
+        if (isMwsr(this._algo) && gl && !this.isContextLost()) this._buildAlgo(this._algo);
     }
 
     /**
@@ -1005,7 +1053,7 @@ export class WebGlRenderer extends VideoRenderer {
         if (gl && !this.isContextLost())
             for (const p of this._mwsr.values()) gl.deleteProgram(p.prog);
         this._mwsr = null;
-        if (this._algo === 'gl-mwsr' && gl && !this.isContextLost()) this._buildAlgo('gl-mwsr');
+        if (isMwsr(this._algo) && gl && !this.isContextLost()) this._buildAlgo(this._algo);
     }
 
     /**
@@ -1090,6 +1138,7 @@ export class WebGlRenderer extends VideoRenderer {
         // Whatever a lost context held is gone with it.
         this._easu = this._rcas = this._sgsr = this._nis = this._blit = null;
         this._mwsr = null;
+        this._mwsrSharpen = null;
         this._intermTex = this._fbo = this._coefTex = null;
         this._buildAlgo(this._algo);
         this._buildAlgo('off');
@@ -1106,14 +1155,18 @@ export class WebGlRenderer extends VideoRenderer {
             if (this._easu) return;
             this._easu = this._program(EASU_FS, ['uTex', 'uRes']);
             this._rcas = this._program(RCAS_FS, ['uTex', 'uRes']);
-            this._intermTex = this._texture(gl.LINEAR);
-            this._intermW = 0;
-            this._intermH = 0;
-            this._fbo = gl.createFramebuffer();
+            this._buildInterm();
         } else if (algo === 'gl-sgsr') {
             if (!this._sgsr) this._sgsr = this._program(SGSR_FS, ['uTex', 'uView']);
-        } else if (algo === 'gl-mwsr') {
+        } else if (isMwsr(algo)) {
+            // `quality`: the pass after the kernel, and the framebuffer between them.
+            if (algo === 'gl-mwsr-q' && !this._mwsrSharpen) {
+                this._mwsrSharpen = this._program(MWSR_SHARPEN_FS, ['uTex', 'uGain']);
+                this._buildInterm();
+            }
             if (this._mwsr) return;
+            // Before the first of them, once: whether the vote's quad is emulated.
+            if (this._mwsrQuad === null) this._mwsrQuad = mwsrQuadProbeWebGl(gl, VS);
             // One program per regime, all built here so that nothing compiles
             // while the stream runs; the overrides baked into each text.
             const programs = new Map();
@@ -1129,15 +1182,23 @@ export class WebGlRenderer extends VideoRenderer {
                         : { R_DOWN: reg.rDown, LINEAR_LIGHT: reg.linearLight };
                 programs.set(
                     mwsrRegimeKey(reg),
-                    this._program(mwsrGlsl({ mode: reg.mode, taps: reg.taps, overrides }), [
-                        'uTex',
-                        'uTexelScale',
-                        'uDimsAcross',
-                        'uKernel',
-                        'uZone',
-                        'uZoneBonus',
-                        'uBound',
-                    ]),
+                    this._program(
+                        mwsrGlsl({
+                            mode: reg.mode,
+                            taps: reg.taps,
+                            overrides,
+                            quad: this._mwsrQuad,
+                        }),
+                        [
+                            'uTex',
+                            'uTexelScale',
+                            'uDimsAcross',
+                            'uKernel',
+                            'uZone',
+                            'uZoneBonus',
+                            'uBound',
+                        ],
+                    ),
                 );
             }
             this._mwsr = programs;
@@ -1184,6 +1245,18 @@ export class WebGlRenderer extends VideoRenderer {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, inW, inH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
         this._inW = inW;
         this._inH = inH;
+    }
+
+    // The intermediate picture at the output size and its framebuffer: gl-fsr1's
+    // (EASU's target, RCAS's source) and gl-mwsr's `quality` mode's (the
+    // kernel's target, its pass's source). One for both, sized by the draw.
+    _buildInterm() {
+        if (this._intermTex) return;
+        const gl = this.gl;
+        this._intermTex = this._texture(gl.LINEAR);
+        this._intermW = 0;
+        this._intermH = 0;
+        this._fbo = gl.createFramebuffer();
     }
 
     _ensureInterm(w, h) {
@@ -1308,7 +1381,7 @@ export class WebGlRenderer extends VideoRenderer {
                 gl.uniform1i(this._sgsr.u.uTex, 0);
                 gl.uniform4f(this._sgsr.u.uView, 1 / inW, 1 / inH, inW, inH);
                 gl.drawArrays(gl.TRIANGLES, 0, 3);
-            } else if (pass === 'gl-mwsr') {
+            } else if (isMwsr(pass)) {
                 // The regime by the frame and canvas sizes — never 'copy', the
                 // 1:1 frame took the plain copy; the uniform block of the WGSL
                 // twin, kept while the sizes hold, in six vec4.
@@ -1317,16 +1390,28 @@ export class WebGlRenderer extends VideoRenderer {
                 // The gaze zone's weight for this draw, 0 without a zone: it
                 // moves in steps of 1/64, so the block is remade rarely.
                 const gaze = this._mwsrGazeFor(inW * inH);
-                const uniKey = inW + 'x' + inH + '>' + cw + 'x' + ch + '@' + gaze;
+                // The mode this frame is drawn in (null: the default, performance).
+                const mode = this.mwsrMode;
+                const uniKey = inW + 'x' + inH + '>' + cw + 'x' + ch + '@' + gaze + (mode || '');
                 if (this._mwsrUniKey !== uniKey) {
                     this._mwsrUniKey = uniKey;
                     this._mwsrUni = mwsrUniforms(inW, inH, cw, ch, {
                         ...(this._mwsrTuning || {}),
                         gaze,
                         zone: this._mwsrZone || undefined,
+                        mode,
                     });
                 }
-                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                // `quality`: the gain of the pass after the kernel at this
+                // scale; 0 (a reduction, ×2 and beyond), the kernel's one pass
+                // is the whole picture and goes straight to the canvas.
+                const sharpen =
+                    this._mwsrSharpen && reg.mode === 'up'
+                        ? mwsrSharpen(inW, inH, cw, ch, { mode })
+                        : 0;
+                this._mwsrSharpened = sharpen > 0;
+                if (sharpen > 0) this._ensureInterm(cw, ch);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, sharpen > 0 ? this._fbo : null);
                 gl.viewport(0, 0, cw, ch);
                 gl.useProgram(p.prog);
                 gl.activeTexture(gl.TEXTURE0);
@@ -1341,6 +1426,16 @@ export class WebGlRenderer extends VideoRenderer {
                 gl.uniform4fv(p.u.uZoneBonus, this._mwsrUni.subarray(16, 20));
                 gl.uniform4fv(p.u.uBound, this._mwsrUni.subarray(20, 24));
                 gl.drawArrays(gl.TRIANGLES, 0, 3);
+                if (sharpen > 0) {
+                    // Pass 2: the `quality` mode's sharpening, interm → canvas.
+                    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+                    gl.viewport(0, 0, cw, ch);
+                    gl.useProgram(this._mwsrSharpen.prog);
+                    gl.bindTexture(gl.TEXTURE_2D, this._intermTex);
+                    gl.uniform1i(this._mwsrSharpen.u.uTex, 0);
+                    gl.uniform1f(this._mwsrSharpen.u.uGain, sharpen);
+                    gl.drawArrays(gl.TRIANGLES, 0, 3);
+                }
             } else if (pass === 'off') {
                 gl.bindFramebuffer(gl.FRAMEBUFFER, null);
                 gl.viewport(0, 0, cw, ch);
@@ -1393,7 +1488,15 @@ export class WebGlRenderer extends VideoRenderer {
         }
 
         this._rendered++;
-        this._noteDraw(drawStart, waitMs, (this._passthrough ? '1:1' : this._algo) + ':' + path);
+        this._noteDraw(
+            drawStart,
+            waitMs,
+            (this._passthrough
+                ? '1:1'
+                : this._algo + (isMwsr(pass) && this._mwsrSharpened ? '+sharp' : '')) +
+                ':' +
+                path,
+        );
     }
 
     /** Record the draw split for PipelineDiag (see VideoRenderer.lastDraw). */
@@ -1414,7 +1517,14 @@ export class WebGlRenderer extends VideoRenderer {
                 if (this._vao) gl.deleteVertexArray(this._vao);
                 for (const f of this._fences) gl.deleteSync(f.sync);
                 this._fences = [];
-                for (const p of [this._easu, this._rcas, this._sgsr, this._nis, this._blit])
+                for (const p of [
+                    this._easu,
+                    this._rcas,
+                    this._sgsr,
+                    this._nis,
+                    this._blit,
+                    this._mwsrSharpen,
+                ])
                     if (p) gl.deleteProgram(p.prog);
                 if (this._mwsr) for (const p of this._mwsr.values()) gl.deleteProgram(p.prog);
                 const ext = gl.getExtension('WEBGL_lose_context');

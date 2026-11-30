@@ -53,7 +53,7 @@ QString LogArchive::kindOf(const QString& fileName)
 
 QList<QFileInfo> LogArchive::latestPerKind(const QList<QFileInfo>& files)
 {
-    QHash<QString, QFileInfo> latest;
+    QHash<QString, QList<QFileInfo>> byKind;
     for (const QFileInfo& listed : files) {
         // Asked again by its path, not taken from the directory listing. On
         // Windows the listing says what the file was when its writer last
@@ -63,11 +63,35 @@ QList<QFileInfo> LogArchive::latestPerKind(const QList<QFileInfo>& files)
         // in this run (a first install, a rotation) is the same.
         const QFileInfo f(listed.absoluteFilePath());
         if (!f.isFile() || f.size() == 0) continue;
-        const QString kind = kindOf(f.fileName());
-        auto it = latest.find(kind);
-        if (it == latest.end() || f.lastModified() > it->lastModified()) latest[kind] = f;
+        byKind[kindOf(f.fileName())].append(f);
     }
-    QList<QFileInfo> out = latest.values();
+    QList<QFileInfo> out;
+    for (auto it = byKind.begin(); it != byKind.end(); ++it) {
+        QList<QFileInfo>& kind = it.value();
+        std::sort(kind.begin(), kind.end(), [](const QFileInfo& a, const QFileInfo& b) {
+            return a.lastModified() > b.lastModified();
+        });
+        // A log that rotates is one file in several generations: the live one,
+        // named as its kind, and its `<kind>.<stamp>` archives. One generation
+        // can be a few minutes of a busy host with Debug on, which left a
+        // morning's attempts out of the archive (issue #48, 09/11/2026), so the
+        // last few go in. The files of a kind named after each run (`-*`) are
+        // other runs, not earlier parts of this one: only the last.
+        const QString& name = kind.first().fileName();
+        const bool generations = name == it.key() || name.startsWith(it.key() + QLatin1Char('.'));
+        // Files from several directories can share a name (the server's log,
+        // from a run with its user's rights and from an elevated one): the
+        // newest is the one that goes in, an archive holds each name once.
+        QList<QFileInfo> kept;
+        for (const QFileInfo& f : kind) {
+            if (kept.size() >= (generations ? kGenerationsKept : 1)) break;
+            const bool named = std::any_of(kept.cbegin(), kept.cend(), [&f](const QFileInfo& k) {
+                return k.fileName() == f.fileName();
+            });
+            if (!named) kept.append(f);
+        }
+        out.append(kept);
+    }
     std::sort(out.begin(), out.end(), [](const QFileInfo& a, const QFileInfo& b) {
         return a.lastModified() < b.lastModified();
     });
@@ -77,6 +101,13 @@ QList<QFileInfo> LogArchive::latestPerKind(const QList<QFileInfo>& files)
 bool LogArchive::start(const QString& logDir, const QString& extraFile, const QByteArray& about,
                        const QString& fileName, const LogScrubber& scrubber)
 {
+    return start(QStringList{logDir}, extraFile, about, fileName, scrubber);
+}
+
+bool LogArchive::start(const QStringList& logDirs, const QString& extraFile,
+                       const QByteArray& about, const QString& fileName,
+                       const LogScrubber& scrubber)
+{
     QMutexLocker lock(&m_Mutex);
     if (m_Status.state == QLatin1String("running")) return false;
     if (m_Thread) {
@@ -85,13 +116,19 @@ bool LogArchive::start(const QString& logDir, const QString& extraFile, const QB
         m_Thread = nullptr;
     }
 
-    QList<QFileInfo> files =
-        latestPerKind(QDir(logDir).entryInfoList(QDir::Files | QDir::NoDotAndDotDot));
+    // One list across the directories: a kind found in two of them (a worker
+    // run with its user's rights, and one run as SYSTEM) is judged as one.
+    QList<QFileInfo> listed;
+    bool extraListed = false;
+    const QFileInfo extra(extraFile);
+    for (const QString& dir : logDirs) {
+        listed += QDir(dir).entryInfoList(QDir::Files | QDir::NoDotAndDotDot);
+        if (extra.absolutePath() == QDir(dir).absolutePath()) extraListed = true;
+    }
+    QList<QFileInfo> files = latestPerKind(listed);
     // A server logging elsewhere (--log) has its own log in the archive, in
     // place of the directory's, which an earlier run wrote.
-    const QFileInfo extra(extraFile);
-    if (!extraFile.isEmpty() && extra.isFile() && extra.size() > 0 &&
-        extra.absolutePath() != QDir(logDir).absolutePath()) {
+    if (!extraFile.isEmpty() && extra.isFile() && extra.size() > 0 && !extraListed) {
         files.removeIf([](const QFileInfo& f) {
             return LogArchive::kindOf(f.fileName()) == QLatin1String("moonlightweb.log");
         });

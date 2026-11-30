@@ -19,18 +19,25 @@
 
 #include "../Session.h"
 #include "../../common/LoopbackKey.h"
+#include "../IceMuxClient.h"
+#include "../MuxRefuse.h"
+#include "../InputActivity.h"
 #include "../InputMessageCodec.h"
+#include "../TakeoverNotice.h"
 #include "../../server/AppSettings.h"
 #include "mw/native/FeedArbiter.h"
 #include "mw/native/NativeHost.h"
 #include "CoopSessionResolver.h"
+#include "RelayGraphWatch.h"
 #include "../../backend/streambackend/StreamBackendRegistry.h"
 #include "../../backend/streambackend/StreamBackendSetup.h"
 #include "../DataChannelRelay.h"
 #include "../FeedPublisher.h"
+#include "../FrameSender.h"
 #include "../NativeMediaEngine.h"
 #include "../../backend/streambackend/NativeHostBackend.h"
 #include "../MediaTrackRelay.h"
+#include "../MicUplink.h"
 #include "../StreamRelay.h"
 #include "../SignalingServer.h"
 #include "../IMediaEngine.h"
@@ -44,15 +51,20 @@
 #include "../../common/Types.h"
 #include "../../common/RunFlags.h"
 
+#include <atomic>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QNetworkAccessManager>
+#include <QElapsedTimer>
 #include <QPointer>
 #include <QTimer>
 #include <QDebug>
 
+#include <rtc/global.hpp>
+
 #include <chrono>
+#include <future>
 #include <cstdio>
 #include <iostream>
 #include <memory>
@@ -64,7 +76,46 @@
 #include <unistd.h>
 #endif
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h> // SetPriorityClass: a guest's worker yields to the owner
+#endif
+
 namespace {
+
+/// A TV on plain HTTP (issue #42): set from the config, read by the stdin
+/// pump, which refuses a policy change for such a stream.
+std::atomic<bool> g_PlainHttp{false};
+
+/// A guest's worker on the guests' shared feed: it forwards the feed's frames
+/// to one browser, and on a host that cannot carry everything it waits for the
+/// owner's stream, as the feed itself does (StreamPriority's Feed role; 25-35 %
+/// of an N95's CPU with one guest, 21/11/2026): the BELOW_NORMAL CPU class,
+/// and no MMCSS on its senders. MW_FEED_PRIORITY=same keeps the owner's
+/// standing, for a bench's before. Only this worker's process: a guest's
+/// stream always runs in a worker of its own.
+void yieldGuestWorkerToOwner()
+{
+    if (qEnvironmentVariable("MW_FEED_PRIORITY")
+            .compare(QLatin1String("same"), Qt::CaseInsensitive) == 0) {
+        qInfo() << "[StreamWorker] MW_FEED_PRIORITY=same — the guest's worker keeps the owner's "
+                   "standing";
+        return;
+    }
+    FrameSender::setYieldsToOwner(true);
+#ifdef _WIN32
+    if (::SetPriorityClass(::GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS))
+        qInfo() << "[StreamWorker] guest's worker: CPU priority class BELOW_NORMAL, senders "
+                   "without MMCSS (it yields to the owner)";
+    else
+        qInfo() << "[StreamWorker] guest's worker: CPU priority class BELOW_NORMAL refused (error"
+                << ::GetLastError() << ") — senders without MMCSS";
+#else
+    qInfo() << "[StreamWorker] guest's worker: senders without MMCSS (it yields to the owner)";
+#endif
+}
 
 /// Write one protocol event line on stdout (the only stdout writer in worker
 /// mode — all logging goes to the log file / stderr).
@@ -193,21 +244,28 @@ void relayMouseKeys(IMediaEngine* engine)
 
 /// Mirror of the /quit teardown in main.cpp: stop the shim FIRST (so moonlight
 /// stops calling back into a relay about to be destroyed), then stop + delete
-/// the relay. Exits the process once done (short grace for the relay thread).
-void teardownAndExit(int notify /*0=none, 1=takenOver, 2=revoked, 3=sessionEnded*/)
+/// the relay. Exits the process once the relay graphs are gone, 3 s after this
+/// began at the latest (RelayGraphWatch).
+/// @p takeoverDetail: what a take-over notice says beyond itself (TakeoverNotice).
+void teardownAndExit(int notify /*0=none, 1=takenOver, 2=revoked, 3=sessionEnded*/,
+                     const QJsonObject& takeoverDetail = QJsonObject())
 {
     if (!g_State || g_State->exiting) return;
     g_State->exiting = true;
+    QElapsedTimer since;
+    since.start();
 
     QJsonObject hold;
+    RelayGraphWatch graph;
 
     if (g_State->relay) {
         DataChannelRelay* r = g_State->relay;
         g_State->relay = nullptr;
-        if (notify == 1 && r->isConnected()) r->notifyClientTakenOver();
+        if (notify == 1 && r->isConnected()) r->notifyClientTakenOver(takeoverDetail);
         if (notify == 2) r->notifyClientRevoked();
         if (notify == 3) r->notifyClientSessionEnded();
         QObject::disconnect(r, &DataChannelRelay::sessionEnded, nullptr, nullptr);
+        graph.watch(r, r->mediaEngine());
         if (r->mediaEngine()) {
             r->mediaEngine()->stopConnection();
             hold = r->mediaEngine()->captureHoldReport();
@@ -218,10 +276,11 @@ void teardownAndExit(int notify /*0=none, 1=takenOver, 2=revoked, 3=sessionEnded
     if (g_State->mediaRelay) {
         MediaTrackRelay* r = g_State->mediaRelay;
         g_State->mediaRelay = nullptr;
-        if (notify == 1 && r->isConnected()) r->notifyClientTakenOver();
+        if (notify == 1 && r->isConnected()) r->notifyClientTakenOver(takeoverDetail);
         if (notify == 2) r->notifyClientRevoked();
         if (notify == 3) r->notifyClientSessionEnded();
         QObject::disconnect(r, &MediaTrackRelay::sessionEnded, nullptr, nullptr);
+        graph.watch(r, r->mediaEngine());
         if (r->mediaEngine()) {
             r->mediaEngine()->stopConnection();
             hold = r->mediaEngine()->captureHoldReport();
@@ -232,10 +291,11 @@ void teardownAndExit(int notify /*0=none, 1=takenOver, 2=revoked, 3=sessionEnded
     if (g_State->streamRelay) {
         StreamRelay* r = g_State->streamRelay;
         g_State->streamRelay = nullptr;
-        if (notify == 1 && r->isClientConnected()) r->notifyClientTakenOver();
+        if (notify == 1 && r->isClientConnected()) r->notifyClientTakenOver(takeoverDetail);
         if (notify == 2) r->notifyClientRevoked();
         if (notify == 3) r->notifyClientSessionEnded();
         QObject::disconnect(r, &StreamRelay::sessionEnded, nullptr, nullptr);
+        graph.watch(r, r->mediaEngine());
         if (r->mediaEngine()) {
             r->mediaEngine()->stopConnection();
             hold = r->mediaEngine()->captureHoldReport();
@@ -275,13 +335,35 @@ void teardownAndExit(int notify /*0=none, 1=takenOver, 2=revoked, 3=sessionEnded
         emitEvent({{QStringLiteral("event"), QStringLiteral("ended")}});
     }
 
-    // The relay graph tears down asynchronously on its own thread; give it a
-    // moment before the process exits (LiStopConnection can take a while).
-    // Whatever an engine parked on its way down meanwhile goes too.
-    QTimer::singleShot(3000, qApp, [shipKept]() {
-        shipKept();
-        QCoreApplication::quit();
-    });
+    // The relay graph tears down asynchronously on its own thread
+    // (LiStopConnection can take a while): the process exits once all of it is
+    // gone, engines included, and 3 s after this began at the latest, inside
+    // the server's 5 s. Whatever an engine parked on its way down meanwhile
+    // goes too.
+    const bool watched = !graph.empty();
+    if (watched) {
+        // And libdatachannel's end of it: a PeerConnection the relay let go of
+        // finishes closing on libdatachannel's threads (the SCTP shutdown that
+        // carries an exit notice's last retransmission, DTLS). Cleanup() drops
+        // the library's own hold: its future is ready once the last connection
+        // and transport are gone and its threads joined.
+        auto rtcDown = std::make_shared<std::shared_future<void>>(rtc::Cleanup());
+        graph.until("libdatachannel", [rtcDown]() {
+            return rtcDown->wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        });
+    }
+    graph.whenGone(qApp, since, RelayGraphWatch::kBoundMs,
+                   [shipKept, watched](bool inTime, qint64 elapsedMs, const QString& left) {
+                       if (!inTime)
+                           qWarning().noquote()
+                               << "[StreamWorker] Relay graph still not down after" << elapsedMs
+                               << "ms (left:" << left << ") — exiting anyway";
+                       else if (watched)
+                           qInfo() << "[StreamWorker] Relay graph down in" << elapsedMs
+                                   << "ms — exiting";
+                       shipKept();
+                       QCoreApplication::quit();
+                   });
 }
 
 /// The guests' shared feed (plan « flux commun des invités »): a worker with no
@@ -407,6 +489,11 @@ int runFeedWorker(const QJsonObject& cfg)
     p.fps = cfg["fps"].toInt(60);
     p.maxFps = p.fps;
     p.bitrateKbps = cfg["bitrateKbps"].toInt(10000);
+    // The feed's rate is the server's estimate for its height, never a hand's.
+    p.bitrateFollowsFrame = true;
+    // A second capture and encode of the owner's display: it waits for the
+    // owner's session on a host that cannot carry both (StreamPriority).
+    p.yieldsToOwner = true;
     // HEVC with H.264 behind it, or H.264 alone once a guest has said it
     // decodes nothing else (VIDEO_FORMAT_* masks, as the owner's /start).
     p.clientVideoFormats = cfg["h264"].toBool() ? 0x000F : (0x0F00 | 0x000F);
@@ -468,6 +555,10 @@ int runStreamWorker(QCoreApplication& app)
     Q_UNUSED(app);
     qInfo() << "[StreamWorker] Worker process started, waiting for config on stdin";
 
+    // Nothing that starts a process may run before the iceMux block below.
+    // Outside Windows a worker can be started with the server's shared
+    // sockets, and it keeps them from its own children only there.
+
     // Ctrl+Alt+Suppr: Windows takes it from a service in session 0 only, and
     // this worker runs in the console session, SYSTEM as it may be. The
     // launcher service it came from presses it on its behalf (design §31.7).
@@ -492,6 +583,32 @@ int runStreamWorker(QCoreApplication& app)
                    {QStringLiteral("body"),
                     QJsonObject{{QStringLiteral("error"), QStringLiteral("bad worker config")}}}});
         return 1;
+    }
+
+    // The UDP ports the server shares between its streams, when it does, and
+    // before anything else of the config. A worker that was started with them
+    // (outside Windows) keeps them, here, from whatever it starts: nothing
+    // above started a process, and nothing below may before this. A worker
+    // the server could not hand them to takes them out of the server its
+    // pipes lead to (none for a plain child: it was handed them).
+    // A worker that refuses what it was given goes on a socket of its own, and
+    // says so once, with nothing else in the word: the server then claims the
+    // slot's own router hole and answers with it (streaming/MuxRefuse.h). One
+    // the server could not hand anything is told so in its config line.
+    bool lateHole = cfg[QStringLiteral("iceMuxLateHole")].toBool(false);
+    if (cfg.contains(QStringLiteral("iceMux"))) {
+        const bool shared =
+            mw::icemuxclient::configure(cfg["iceMux"].toObject(), ConsoleSession::workerServerPid(),
+                                        &ConsoleSession::isThisExecutable, emitEvent,
+                                        cfg[QStringLiteral("debugIceMuxRefuse")].toBool(false));
+        // And which of them the router forwards, for what the stream announces.
+        if (shared) {
+            mw::icemuxclient::setPublic(cfg["iceMuxPublic"].toObject());
+        } else {
+            emitEvent({{QStringLiteral("event"), QStringLiteral("iceMux")},
+                       {QStringLiteral("op"), QStringLiteral("refused")}});
+            lateHole = true;
+        }
     }
 
     // The server's --config, before the first AppSettings below: this process
@@ -549,6 +666,31 @@ int runStreamWorker(QCoreApplication& app)
                     QJsonObject{{QStringLiteral("error"),
                                  QStringLiteral("the sign-in screen streams on its own")}}}});
         return 1;
+    }
+
+    // A TV on plain HTTP (issue #42): one webrtc-media stream of its own, a
+    // <video> picture and its input on that stream's data channel. Anything
+    // else in its config is refused here rather than half followed.
+    if (cfg[QStringLiteral("plainHttp")].toBool(false)) {
+        bool mediaOnly =
+            cfg[QStringLiteral("role")].toString() != QLatin1String("feed") &&
+            cfg[QStringLiteral("feedPipe")].toString().isEmpty() &&
+            cfg[QStringLiteral("internalTransport")].toString() == QLatin1String("webrtc-media") &&
+            cfg[QStringLiteral("transportMode")].toString().startsWith(
+                QLatin1String("webrtc-media"));
+        for (const QJsonValue& v : cfg[QStringLiteral("transportChain")].toArray())
+            if (!v.toString().startsWith(QLatin1String("webrtc-media"))) mediaOnly = false;
+        if (!mediaOnly) {
+            qWarning() << "[StreamWorker] plain HTTP: refused a config that is not one "
+                          "webrtc-media stream of its own";
+            emitEvent(
+                {{QStringLiteral("event"), QStringLiteral("response")},
+                 {QStringLiteral("code"), 403},
+                 {QStringLiteral("body"),
+                  QJsonObject{{QStringLiteral("error"),
+                               QStringLiteral("plain HTTP streams over webrtc-media only")}}}});
+            return 1;
+        }
     }
 
     // The guests' shared feed: an engine and a pipe, nothing a browser meets.
@@ -645,11 +787,13 @@ int runStreamWorker(QCoreApplication& app)
     session->setHttpsPort(static_cast<quint16>(cfg["serverHttpsPort"].toInt(443)));
     session->setStreamRelayPort(static_cast<quint16>(cfg["streamRelayPort"].toInt(48002)));
     session->setMediaPort(static_cast<quint16>(cfg["mediaPort"].toInt(48550)));
-    session->setMediaBasePort(static_cast<quint16>(cfg["mediaBasePort"].toInt(48550)));
     // The router hole the parent claimed for this slot, if any. Absent (no
     // gateway, UPnP off, a guest) → STUN only, as before.
     session->setUpnpMapping(cfg["upnpPublicIp"].toString(),
                             static_cast<quint16>(cfg["upnpExternalPort"].toInt(0)));
+    // Counted on the shared ports and on a socket of its own after all: the
+    // server's answer for that socket's hole is on its way (iceMuxHole).
+    session->setLateHoleExpected(lateHole);
     session->setTransportMode(cfg["transportMode"].toString());
     session->setEnableIceTcp(cfg["iceTcp"].toBool());
     session->setIceTcpPassive(cfg["iceTcpPassive"].toBool(true));
@@ -675,6 +819,11 @@ int runStreamWorker(QCoreApplication& app)
     }
     // Absent (an older parent, a guest) → no microphone.
     session->setMicRequested(cfg["mic"].toBool(false));
+    // Absent from an older host's config: it had no such switch, so allowed.
+    // The process state too, before anything can start a microphone; the
+    // server's micAllowed command may change it after.
+    session->setMicAllowed(cfg["micAllowed"].toBool(true));
+    MicUplink::applyHostState(cfg["micAllowed"].toBool(true));
     session->setMicDevice(cfg["micDevice"].toString());
     // Absent (an older parent) → off, which is exactly today's behaviour.
     session->setRideOutLoss(cfg["rideOutLoss"].toBool(false));
@@ -715,6 +864,7 @@ int runStreamWorker(QCoreApplication& app)
     // A guest on the guests' shared feed: absent → this session captures.
     session->setSharedFeed(cfg["feedPipe"].toString(), cfg["feedToken"].toString().toLatin1(),
                            cfg["feedSlot"].toInt(-1));
+    if (!cfg["feedPipe"].toString().isEmpty()) yieldGuestWorkerToOwner();
     session->setClientPresentation(cfg["clientRefreshMilliHz"].toInt(0),
                                    cfg["clientVsync"].toBool(false),
                                    cfg["clientTearingReal"].toBool(false));
@@ -727,6 +877,8 @@ int runStreamWorker(QCoreApplication& app)
     session->setFollowDisplayShape(cfg["followDisplayShape"].toBool(false));
     // Absent (an older parent) → the codec named is the codec kept.
     session->setCodecAuto(cfg["codecAuto"].toBool(false));
+    // Absent (an older parent) → the rate set is the rate kept.
+    session->setBitrateFollowsFrame(cfg["bitrateFollowsFrame"].toBool(false));
     // Absent (an older parent) → the height is kept, today's behaviour.
     session->setFrameFit(cfg["fitRequestedBox"].toBool(false), cfg["allowUpscale"].toBool(false),
                          cfg["matchClientDisplay"].toBool(false), cfg["fallbackWidth"].toInt(0),
@@ -781,6 +933,28 @@ int runStreamWorker(QCoreApplication& app)
         session->setMicRequested(false);
         qInfo() << "[StreamWorker] sign-in screen: keyboardMouse=" << policy.keyboardMouse
                 << ", no gamepad, no HID, no clipboard, no microphone, no audio";
+    }
+    // A TV on plain HTTP (issue #42): what its page could send that acts on this
+    // machine is named one by one (InputMsg::allowedPlainHttp), with no HID
+    // device and no microphone, and no clipboard either: such a session is
+    // never unrestricted. Its input travels on its stream's data channel only
+    // and acts on the user's own desktop only (Session::setPlainHttp). Fixed
+    // here, at the start: no later setPolicy lifts it.
+    if (cfg[QStringLiteral("plainHttp")].toBool(false)) {
+        const QJsonObject pol = cfg["inputPolicy"].toObject();
+        InputMsg::Policy policy;
+        policy.gamepad = pol["gamepad"].toBool(false);
+        policy.keyboardMouse = pol["keyboardMouse"].toBool(false);
+        policy.hid = false;
+        policy.plainHttp = true;
+        session->setInputPolicy(policy);
+        session->setMicRequested(false);
+        session->setPlainHttp(true);
+        g_PlainHttp.store(true);
+        qInfo() << "[StreamWorker] plain HTTP: gamepad=" << policy.gamepad
+                << "keyboardMouse=" << policy.keyboardMouse
+                << ", named messages only, its data channel only, the user's desktop only;"
+                   " no HID, no clipboard, no microphone";
     }
     // What the media path revealed about the host's OS. Only the parent keeps a
     // host list, so this is the only way the observation outlives the stream —
@@ -837,22 +1011,47 @@ int runStreamWorker(QCoreApplication& app)
 
     // ── Relay tracking: unexpected end → "ended" event + teardown + exit ─────
     // (The parent owns the Sunshine /cancel, keyed by this session's uniqueid.)
-    QObject::connect(session, &StreamSession::relayCreated, qApp, [&state](DataChannelRelay* r) {
-        state.relay = r;
-        QObject::connect(r, &DataChannelRelay::sessionEnded, qApp, []() { teardownAndExit(0); });
-        relayMouseKeys(r->mediaEngine());
-    });
+    // The browser's end is up: told once, whichever relay carries the stream
+    // (StreamWorkerHost::viewerConnected).
+    static bool viewerUpSent = false;
+    const auto viewerUp = []() {
+        if (viewerUpSent) return;
+        viewerUpSent = true;
+        emitEvent({{QStringLiteral("event"), QStringLiteral("viewerUp")}});
+    };
+    QObject::connect(session, &StreamSession::relayCreated, qApp,
+                     [&state, viewerUp](DataChannelRelay* r) {
+                         state.relay = r;
+                         QObject::connect(r, &DataChannelRelay::sessionEnded, qApp,
+                                          []() { teardownAndExit(0); });
+                         QObject::connect(r, &RelayBase::dataChannelsOpen, qApp, viewerUp);
+                         relayMouseKeys(r->mediaEngine());
+                     });
+    QObject::connect(session, &StreamSession::mediaTrackRelayCreated, qApp,
+                     [&state, viewerUp](MediaTrackRelay* r) {
+                         state.mediaRelay = r;
+                         QObject::connect(r, &MediaTrackRelay::sessionEnded, qApp,
+                                          []() { teardownAndExit(0); });
+                         QObject::connect(r, &RelayBase::dataChannelsOpen, qApp, viewerUp);
+                         relayMouseKeys(r->mediaEngine());
+                     });
     QObject::connect(
-        session, &StreamSession::mediaTrackRelayCreated, qApp, [&state](MediaTrackRelay* r) {
-            state.mediaRelay = r;
-            QObject::connect(r, &MediaTrackRelay::sessionEnded, qApp, []() { teardownAndExit(0); });
+        session, &StreamSession::streamRelayCreated, qApp, [&state, viewerUp](StreamRelay* r) {
+            state.streamRelay = r;
+            QObject::connect(r, &StreamRelay::sessionEnded, qApp, []() { teardownAndExit(0); });
+            QObject::connect(r, &StreamRelay::clientConnected, qApp, viewerUp);
             relayMouseKeys(r->mediaEngine());
         });
-    QObject::connect(session, &StreamSession::streamRelayCreated, qApp, [&state](StreamRelay* r) {
-        state.streamRelay = r;
-        QObject::connect(r, &StreamRelay::sessionEnded, qApp, []() { teardownAndExit(0); });
-        relayMouseKeys(r->mediaEngine());
+    // Somebody used the stream since the last beat: the server keeps when, for
+    // a booth whose streams have PINs (its idle take-over). One line per beat
+    // at most, and none while nobody touches anything.
+    auto* activityBeat = new QTimer(qApp);
+    activityBeat->setInterval(InputActivity::kReportMs);
+    QObject::connect(activityBeat, &QTimer::timeout, qApp, []() {
+        if (InputActivity::take())
+            emitEvent({{QStringLiteral("event"), QStringLiteral("inputSeen")}});
     });
+    activityBeat->start();
     // Session failed before any relay existed (Sunshine rejection, bind failure):
     // the response event already carried the error — just exit.
     QObject::connect(session, &StreamSession::sessionFailed, qApp, [](const QString& err) {
@@ -861,7 +1060,7 @@ int runStreamWorker(QCoreApplication& app)
     });
 
     // ── stdin command pump (blocking reads on a plain thread — portable) ─────
-    std::thread stdinThread([]() {
+    std::thread stdinThread([session]() {
         std::string line;
         while (readServerLine(line)) {
             const QJsonObject msg =
@@ -870,11 +1069,44 @@ int runStreamWorker(QCoreApplication& app)
             if (cmd == QLatin1String("quit")) {
                 QMetaObject::invokeMethod(qApp, []() { teardownAndExit(0); }, Qt::QueuedConnection);
             } else if (cmd == QLatin1String("takenOver")) {
-                QMetaObject::invokeMethod(qApp, []() { teardownAndExit(1); }, Qt::QueuedConnection);
+                // How it was let go, in a booth whose streams have PINs: only
+                // what a notice may carry reaches the page.
+                const QJsonObject detail = TakeoverNotice::clean(msg);
+                QMetaObject::invokeMethod(
+                    qApp, [detail]() { teardownAndExit(1, detail); }, Qt::QueuedConnection);
             } else if (cmd == QLatin1String("revoked")) {
                 QMetaObject::invokeMethod(qApp, []() { teardownAndExit(2); }, Qt::QueuedConnection);
             } else if (cmd == QLatin1String("sessionEnded")) {
                 QMetaObject::invokeMethod(qApp, []() { teardownAndExit(3); }, Qt::QueuedConnection);
+            } else if (cmd == QLatin1String("micAllowed")) {
+                // The host's word on viewers' microphones (issue #69), given as
+                // this worker joined the pool and at each change: refused, the
+                // one this stream carries closes now and its relay tells the
+                // page. Any thread will do (MicUplink::applyHostState).
+                const bool allowed = msg["allowed"].toBool(false);
+                qInfo() << "[StreamWorker] viewers' microphones allowed by the host:" << allowed;
+                MicUplink::applyHostState(allowed);
+            } else if (cmd == QLatin1String("iceMuxTcp")) {
+                // A TCP connection the server took for this stream on a
+                // shared port: to the agent it is for, here and now
+                mw::icemuxclient::takeConnection(msg);
+            } else if (cmd == QLatin1String("iceMuxHole")) {
+                // The server's answer for this stream's own router hole, when
+                // it was counted on the shared ports and is on a socket of its
+                // own (streaming/MuxRefuse.h): read strictly, then on the
+                // session's thread, where the next connection reads it.
+                QString ip;
+                quint16 port = 0;
+                if (!mw::muxrefuse::parseHoleCommand(msg, &ip, &port)) {
+                    qWarning() << "[IceMux] a malformed answer for this stream's own hole: ignored";
+                } else {
+                    QMetaObject::invokeMethod(
+                        session, [session, ip, port]() { session->lateHole(ip, port); },
+                        Qt::QueuedConnection);
+                }
+            } else if (cmd == QLatin1String("setPolicy") && g_PlainHttp.load()) {
+                // A TV on plain HTTP: its policy is fixed at the start.
+                qWarning() << "[StreamWorker] plain HTTP: a policy change refused";
             } else if (cmd == QLatin1String("setPolicy") &&
                        mw::native::NativeHost::signInScreenOnly()) {
                 // The sign-in screen's policy is fixed at the start, and can

@@ -24,6 +24,7 @@
 #include "../SystemMouse.h"
 #include "../VirtualHid.h"
 #include "../../core/ClickTrace.h"
+#include "../../core/DesktopGate.h"
 #include "VigemGamepad.h"
 #include "WinTextKeys.h"
 
@@ -84,6 +85,8 @@ public:
     void inject(const InputEvent& event) override;
     void setDisplayRect(int left, int top, int right, int bottom) override;
     void setAllowElevated(bool allow) override;
+    void setDesktopGate(std::shared_ptr<DesktopGate> gate) override;
+    void releaseForGate() override;
     void setGateCallback(InputGateCallback callback) override;
     bool releaseBlock() override;
 
@@ -171,7 +174,8 @@ private:
     // device to say it: a report travels the HID stack and lands after a
     // SendInput sent at the same moment, so a click right after a placement
     // goes the same way as the placement, or it would land before it. A
-    // button is released the way it was pressed.
+    // button is released the way it was pressed. While another session has the
+    // console, it is quiet (systemmouse::ConsoleGuard) and everything is SendInput.
     //
     // Made in start() when it can be (a worker elevated or SYSTEM, the driver
     // 0.1.2.0 or later); when it cannot, everything is SendInput as before
@@ -180,8 +184,8 @@ private:
     /// Makes it, per m_MouseMode. Said in the log either way.
     void startVirtualMouse();
     /// One movement through it, with the buttons it holds. Under m_HeldMutex.
-    /// False when the device refused it — then it is let go of, and the
-    /// caller does it through SendInput instead.
+    /// False when the device refused it — then it is let go of — or when the
+    /// console is another session's; the caller does it through SendInput instead.
     bool sendThroughMouseLocked(int dx, int dy, int notches, int panNotches);
     /// The device let go of, after a refusal: what it held is released with it.
     void dropVirtualMouseLocked();
@@ -190,6 +194,8 @@ private:
     std::unique_ptr<IVirtualHid> m_Mouse;
     /// Its buttons down (systemmouse::buttonBit). Under m_HeldMutex.
     uint8_t m_MouseButtons = 0;
+    /// Whether its reports may go out. Under m_HeldMutex.
+    systemmouse::ConsoleGuard m_MouseConsole;
     /// Whether the viewer's last motion was relative: buttons and wheels go
     /// through the device then. Input-thread only.
     bool m_Relative = false;
@@ -270,8 +276,14 @@ private:
     std::condition_variable m_KeyboardWake;
     std::thread m_KeyboardThread;
 
-    /// Release everything still recorded as held. Called by stop().
-    void releaseAll();
+    /// Release everything still recorded as held. Called by stop(), and when
+    /// the desktop gate closes (releaseHeldForGate); @p when ends the log line.
+    void releaseAll(const char* when = "at session end");
+
+    /// The desktop gate closed since the viewer's input was last let go of:
+    /// keys, buttons and pads let go of now, once per close (GateCloses).
+    /// Under the session's input lock, like injectNow().
+    void releaseHeldForGate();
 
 public:
     /// What a window's process runs as — see standingOf() in the .cpp. Public
@@ -337,6 +349,11 @@ private:
     StandingCache m_Focused;     ///< the foreground window — keyboard's target
     StandingCache m_UnderCursor; ///< the window under the pointer — a click's
     bool m_AllowElevated = true;
+    /// SessionConfig::defaultDesktopOnly's gate, shared with the session's
+    /// pictures and its watcher (core/DesktopGate.h); null for every other
+    /// stream. And which of its closes the viewer's input was let go of for.
+    std::shared_ptr<DesktopGate> m_DesktopGate;
+    GateCloses m_GateCloses;
     InputGateCallback m_OnGate;
     /// The gate's last reported state, and the window it named. Guarded because
     /// the unblock thread reports too — see reportGate.
@@ -344,7 +361,9 @@ private:
     bool m_GateBlocked = false;
     std::string m_GateWindow;
     void* m_GateHwnd = nullptr;
-    std::atomic<uint64_t> m_Gated{0}; ///< presses dropped at the gate
+    /// Events dropped: every event at the desktop gate and on the sign-in screen,
+    /// a press at the input gate (InputGate), a Ctrl+Alt+Suppr held back.
+    std::atomic<uint64_t> m_Gated{0};
 
     /// releaseBlock's worker: COM into the shell, then a wait, so it cannot run
     /// on the thread that asked. Joined by stop().

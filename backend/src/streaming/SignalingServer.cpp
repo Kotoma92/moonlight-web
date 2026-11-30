@@ -25,10 +25,13 @@ extern "C" {
 #include "Limelight.h"
 }
 #include "IMediaEngine.h"
+#include "IceMuxClient.h"
 #include "IceUdpDrop.h"
+#include "InputActivity.h"
 #include "InputMessageCodec.h"
 #include "SdpFingerprint.h"
 #include "SignalingWait.h"
+#include "common/ChildStdio.h"
 #include "common/Edition.h"
 #include "common/PairingCrypto.h"
 #include "network/RouterPortPools.h"
@@ -52,26 +55,34 @@ extern "C" {
 #include <QMap>
 #include <memory>
 
-// The media block, as the packages' firewall rule and the log name it.
-static QString mediaBlockString(uint16_t basePort)
+// The first port of the stream block a slot's own port is in: a DEV
+// identity's or the installed host's (RouterPortPools.h). Read from the port
+// the server handed this stream, which knows whose ports the run walks.
+static uint16_t mediaBlockBase(uint16_t own)
 {
-    return QStringLiteral("%1-%2/udp")
-        .arg(basePort)
-        .arg(basePort + mw::routerports::kMediaPortCount - 1);
+    return mw::routerports::mediaBasePort(mw::routerports::inMediaBlock(true, own));
+}
+
+// That block, as the packages' firewall rules and the log name it.
+static QString mediaBlockText(uint16_t own)
+{
+    const uint16_t base = mediaBlockBase(own);
+    return QStringLiteral("%1-%2/udp").arg(base).arg(base + mw::routerports::kMediaPortCount - 1);
 }
 
 // The port this slot's media socket pins: its own when free, else another of
-// the block — still open in the firewall, where a random one would not be.
+// its block — still open in the firewall, where a random one would not be.
 // Something else on the machine can hold one: a second instance streaming on
-// the same slot (production next to --dev), or on Linux a program that got it
-// as an ephemeral port where the packages could not reserve it. The walk runs
-// from the top of the block down, away from the low slots that are always in
-// use. 0 when the whole block is held.
-static uint16_t freeMediaPort(uint16_t own, uint16_t basePort)
+// the same slot, or on Linux a program that got it as an ephemeral port where
+// the packages could not reserve it. The walk runs from the top of the block
+// down, away from the low slots that are always in use. 0 when the whole
+// block is held.
+static uint16_t freeMediaPort(uint16_t own)
 {
     if (mw::relaystart::udpPortFree(own)) return own;
+    const uint16_t base = mediaBlockBase(own);
     for (int i = mw::routerports::kMediaPortCount - 1; i >= 0; --i) {
-        const auto port = static_cast<uint16_t>(basePort + i);
+        const auto port = static_cast<uint16_t>(base + i);
         if (port != own && mw::relaystart::udpPortFree(port)) return port;
     }
     return 0;
@@ -91,6 +102,7 @@ static QString hostFirewallName()
             return QStringLiteral("ufw");
     }
     QProcess systemctl;
+    mw::passOnlyStdio(systemctl);
     systemctl.start(
         QStringLiteral("systemctl"),
         {QStringLiteral("is-active"), QStringLiteral("--quiet"), QStringLiteral("firewalld")});
@@ -216,6 +228,8 @@ void SignalingServer::stop()
     qInfo() << "[SignalingServer::stop] ENTER, signalingComplete=" << m_SignalingComplete
             << "dataChannelsOpen=" << m_DataChannelsOpen;
     m_Running = false;
+    // On the server's shared UDP ports, this connection's agent is over.
+    mw::icemuxclient::closeAgent();
 
     if (m_WsClient) {
         qInfo() << "[SignalingServer] Closing WS client"
@@ -379,6 +393,46 @@ void SignalingServer::onNewWsConnection()
             });
 #endif
 
+    // Counted on the server's shared ports and on a socket of its own after
+    // all: the server's answer for this socket's own hole is on its way, and
+    // what the browser is told depends on it. It waits a little for it, never
+    // longer (streaming/MuxRefuse.h).
+    if (m_HoleAwaited) {
+        const quint64 generation = ++m_IceWait.generation;
+        m_IceWait.pending = true;
+        m_IceWait.isInternet = isInternet;
+        m_IceWait.clientIsLocal = clientIsLocal;
+        qInfo() << "[SignalingServer] waiting for this stream's own router hole, at most"
+                << kLateHoleWaitMs << "ms";
+        QTimer::singleShot(kLateHoleWaitMs, this, [this, generation]() {
+            if (!m_IceWait.pending || m_IceWait.generation != generation) return;
+            m_IceWait.pending = false;
+            // One wait per connection server: a browser that comes again here
+            // waits no more, and the next rung's server decides for itself
+            m_HoleAwaited = false;
+            qInfo() << "[SignalingServer] no answer for this stream's own router hole in time:"
+                    << "this connection goes on without it";
+            beginIce(m_IceWait.isInternet, m_IceWait.clientIsLocal);
+        });
+        return;
+    }
+    beginIce(isInternet, clientIsLocal);
+}
+
+void SignalingServer::lateHole(const QString& publicIp, uint16_t externalPort)
+{
+    setPresetMapping(publicIp, externalPort);
+    m_HoleAwaited = false;
+    if (!m_IceWait.pending) return;
+    m_IceWait.pending = false;
+    beginIce(m_IceWait.isInternet, m_IceWait.clientIsLocal);
+}
+
+void SignalingServer::beginIce(bool isInternet, bool clientIsLocal)
+{
+    // The browser may have gone while this waited for the hole
+    if (!m_WsClient || !m_WsClient->isValid()) return;
+
     // Send ICE server configuration to the browser first, so the frontend
     // knows which STUN server to use before creating its RTCPeerConnection —
     // and how long it may wait for ICE, which depends on the same peer
@@ -401,16 +455,49 @@ void SignalingServer::onNewWsConnection()
                    << "is taken — this stream does not use the router's hole";
     rtc::Configuration config =
         buildIceConfig(isInternet, mapped, m_MediaPort, lanOnly ? QString() : m_StunServerUrl,
-                       m_ForceIceTcp, m_IceTcpPassive, m_MediaBasePort);
+                       m_ForceIceTcp, m_IceTcpPassive);
+    // The server's shared ports instead of a socket of our own, when it gave
+    // this worker some. A rung that also listens in TCP goes there when the
+    // server listens for it and can hand this worker what it takes; otherwise
+    // it keeps its own socket, which is what its listener sits on.
+    bool muxed = false;
+    const bool muxTcp = m_ForceIceTcp && m_IceTcpPassive && mw::icemuxclient::tcpAvailable();
+    if ((!m_ForceIceTcp || muxTcp) && mw::icemuxclient::available()) {
+        if (auto shared = mw::icemuxclient::openAgent(muxTcp)) {
+            config.iceSharedSockets = std::move(*shared);
+            muxed = true;
+            qInfo() << "[SignalingServer] ICE on the server's shared"
+                    << (muxTcp ? "UDP and TCP" : "UDP")
+                    << "port(s): the media port named above is not bound";
+        }
+    }
     if (m_DebugIceDropUdp)
         qWarning() << "[SignalingServer] DEBUG debug_ice_drop_udp is ON: every UDP candidate is"
                    << "dropped, ours and the browser's — only passive ICE-TCP can connect";
+
+    // On the shared ports, the holes are the server's: the relay announces
+    // each shared port the router forwards at the public address, on its own
+    // number, with the rules of a stream's own hole below (no internal
+    // address to a public peer, the LAN candidate to a peer of our network).
+    // None forwarded: the candidates go out as they are, as without a hole.
+    if (muxed) {
+        const mw::icemuxclient::Public forwarded = mw::icemuxclient::publicPorts();
+        const bool any = !forwarded.ip.empty() && !forwarded.ports.empty();
+        if (any)
+            m_Relay->setSharedPublicPorts(forwarded.ip, forwarded.ports, forwarded.tcpPorts,
+                                          forwarded.tcp443);
+        m_Relay->setForceHostCandidatePublic(any);
+        m_Relay->setSuppressIPv6Candidates(any);
+        m_Relay->setEmitLanHostCandidate(any && clientIsLocal);
+    }
 
     // With a router hole, tell the relay to rewrite host candidates with the
     // public IP and EXTERNAL port so the browser sees a "host" candidate at
     // PUBLIC_IP:<external> instead of 192.168.x.x:48010. The two ports differ
     // when a neighbour on the LAN holds this slot's own number.
-    if (mapped) {
+    // (Not on the shared ports: the hole is this slot's own port, which the
+    // agent does not bind there.)
+    if (mapped && !muxed) {
         m_Relay->setPublicAddress(m_UpnpPublicIP.toStdString(), m_UpnpExternalPort);
         m_Relay->setForceHostCandidatePublic(true);
         // Withhold non-global IPv6 candidates (ULA / mesh VPN / link-local) —
@@ -439,6 +526,16 @@ void SignalingServer::onNewWsConnection()
         }
         emit sessionEnded();
         return;
+    }
+
+    // The connections the server takes for this agent reach it through its
+    // PeerConnection, which exists from here on
+    if (muxed && muxTcp) {
+        const std::weak_ptr<rtc::PeerConnection> agent = m_Relay->peerConnection();
+        mw::icemuxclient::setAgentOffer([agent](uintptr_t socket, const char* frame, size_t size) {
+            const auto pc = agent.lock();
+            return pc && pc->offerIceTcp(socket, frame, size);
+        });
     }
 
     qInfo() << "[SignalingServer] Client connected, waiting for SDP offer from libdatachannel";
@@ -659,8 +756,7 @@ void SignalingServer::onRelayIceTimedOut()
     const QString firewall = hostFirewallName();
     if (!firewall.isEmpty())
         qWarning().noquote() << "[SignalingServer]" << firewall
-                             << "is active on this host: it must let"
-                             << mediaBlockString(m_MediaBasePort)
+                             << "is active on this host: it must let" << mediaBlockText(m_MediaPort)
                              << "through (the packages open it), or no stream reaches this "
                                 "machine over UDP";
 
@@ -680,6 +776,11 @@ void SignalingServer::onRelayIceTimedOut()
 
 void SignalingServer::startWsFallback()
 {
+    if (m_PlainHttp) {
+        qWarning() << "[SignalingServer] plain HTTP: no WebSocket fallback, the session ends";
+        emit sessionEnded();
+        return;
+    }
     if (!m_WsClient || !m_WsClient->isValid() || !m_Shim) {
         qWarning() << "[SignalingServer] Cannot start WS fallback:"
                    << "WS client valid=" << (m_WsClient && m_WsClient->isValid())
@@ -925,7 +1026,9 @@ void SignalingServer::forwardAudioViaWs(const QByteArray& data)
 
 void SignalingServer::handleWsFallbackInput(const QString& message)
 {
-    if (m_Stopping.load() || !m_Shim) return;
+    // A TV on plain HTTP sends input on its stream's data channel and nowhere
+    // else (setPlainHttp).
+    if (m_Stopping.load() || !m_Shim || m_PlainHttp) return;
 
     QJsonDocument doc = QJsonDocument::fromJson(message.toUtf8());
     if (!doc.isObject()) {
@@ -939,6 +1042,8 @@ void SignalingServer::handleWsFallbackInput(const QString& message)
     // The fallback path bypasses the relay's own switch, so it has to apply the
     // same policy — read from the relay so the two can never drift apart.
     if (m_Relay && !InputMsg::allowed(type, m_Relay->inputPolicy())) return;
+    // Somebody using the stream, for a booth's idle take-over (InputActivity).
+    InputActivity::noteIfActivity(type);
 
     // Same input handling as DataChannelRelay::onInputMessage
     if (type == "keydown" || type == "keyup") {
@@ -1158,7 +1263,7 @@ void SignalingServer::onDataChannelsOpen()
 
 rtc::Configuration SignalingServer::buildIceConfig(bool isInternet, bool mapped, uint16_t mediaPort,
                                                    const QString& stunServerUrl, bool forceIceTcp,
-                                                   bool iceTcpPassive, uint16_t mediaBasePort)
+                                                   bool iceTcpPassive)
 {
     // What the log lines below name: the port the socket binds, which is the
     // one the router forwards to when there is a mapping.
@@ -1186,7 +1291,7 @@ rtc::Configuration SignalingServer::buildIceConfig(bool isInternet, bool mapped,
     if (mapped) {
         config.portRangeBegin = mediaPort;
         config.portRangeEnd = mediaPort;
-    } else if (const uint16_t pinned = freeMediaPort(mediaPort, mediaBasePort)) {
+    } else if (const uint16_t pinned = freeMediaPort(mediaPort)) {
         // Without a router hole too, pin a port of the media block. An
         // ephemeral port cannot be allowed through a port-based firewall: ufw
         // and firewalld on Linux — which the packages open the block in — and
@@ -1203,8 +1308,7 @@ rtc::Configuration SignalingServer::buildIceConfig(bool isInternet, bool mapped,
     } else {
         // The whole block is held: an ephemeral port still works wherever the
         // firewall is program-scoped or off.
-        qWarning().noquote() << "[SignalingServer] UDP media ports"
-                             << mediaBlockString(mediaBasePort)
+        qWarning().noquote() << "[SignalingServer] UDP media ports" << mediaBlockText(mediaPort)
                              << "are all taken — using an ephemeral port, which a "
                                 "port-based firewall will block";
     }

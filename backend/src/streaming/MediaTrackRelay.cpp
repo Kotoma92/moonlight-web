@@ -17,6 +17,7 @@
 
 #include "MediaTrackRelay.h"
 #include "ClipboardBridge.h"
+#include "InputActivity.h"
 #include "InputMessageCodec.h"
 #include "PacketMarking.h"
 #include "IMediaEngine.h"
@@ -256,6 +257,7 @@ bool MediaTrackRelay::prepare(const rtc::Configuration& config, bool isInternet)
     // RelayBase::kIceTimeoutInternetMs.
     m_IceTimeoutMs = isInternet ? kIceTimeoutInternetMs : kIceTimeoutLocalMs;
 
+    forgetPublicCopies();
     setupPeerConnection(config);
     return true;
 }
@@ -854,6 +856,8 @@ void MediaTrackRelay::onInputMessage(const std::string& message)
 
     // An invited player only gets what the owner ticked. Dropped in silence.
     if (!InputMsg::allowed(type, m_InputPolicy)) return;
+    // Somebody using the stream, for a booth's idle take-over (InputActivity).
+    InputActivity::noteIfActivity(type);
 
     if (type == "keydown" || type == "keyup") {
         bool down = (type == "keydown");
@@ -865,7 +869,7 @@ void MediaTrackRelay::onInputMessage(const std::string& message)
         // filtered by the guest's policy, or a viewer could press keys with it.
         const InputMsg::HeldState held = InputMsg::readHeldState(
             msg, m_Shim->keyboardMode(), m_Shim->layoutFidelity(), m_InputPolicy);
-        m_Shim->syncHeldInputs(held.keys, held.buttons, held.buttonsHold);
+        m_Shim->syncHeldInputs(held.keys, held.buttons, held.buttonsHold, held.clientMs);
     } else if (type == "mousemove") {
         // Absolute mouse position (non-gaming mode)
         if (msg.contains("x") && msg.contains("y") && msg.contains("referenceWidth") &&
@@ -891,6 +895,9 @@ void MediaTrackRelay::onInputMessage(const std::string& message)
     } else if (type == "mousehwheel") {
         short delta = static_cast<short>(msg["delta"].toInt(0));
         m_Shim->sendMouseHScroll(delta);
+    } else if (type == "pen") {
+        // As DataChannelRelay: to a host that takes a pen, under the mouse's rights.
+        InputMsg::sendPen(*m_Shim, msg);
     } else if (type == "secureattention") {
         // Ctrl+Alt+Suppr: the one combination a browser can never deliver — the
         // OS running the viewer eats it first — so it arrives as a message of
@@ -1126,9 +1133,9 @@ void MediaTrackRelay::onIceCheckTimeout()
 
 // ── Stop ────────────────────────────────────────────────────────────────────────
 
-void MediaTrackRelay::notifyClientTakenOver()
+void MediaTrackRelay::notifyClientTakenOver(const QJsonObject& detail)
 {
-    sendExitNotice("takeover");
+    sendExitNotice("takeover", detail);
 }
 
 void MediaTrackRelay::notifyClientRevoked()
@@ -1141,14 +1148,16 @@ void MediaTrackRelay::notifyClientSessionEnded()
     sendExitNotice("session-ended");
 }
 
-void MediaTrackRelay::sendExitNotice(const char* type)
+void MediaTrackRelay::sendExitNotice(const char* type, const QJsonObject& detail)
 {
     // Exit notice on the input DC before stop() closes it, so the browser can
     // show a graceful exit instead of a generic disconnect. Flushed
     // synchronously: stop() follows immediately and its close() would otherwise
     // be free to discard the still-queued message (see ExitNotice.h).
     if (!m_InputDc || m_Stopping.load()) return;
-    QByteArray json = QJsonDocument(QJsonObject{{"type", type}}).toJson(QJsonDocument::Compact);
+    QJsonObject notice = detail;
+    notice.insert(QStringLiteral("type"), QString::fromLatin1(type));
+    QByteArray json = QJsonDocument(notice).toJson(QJsonDocument::Compact);
     if (!exitnotice::sendAndFlush(m_InputDc, std::string(json.constData(), json.size()))) {
         qWarning() << "[MediaTrackRelay] Exit notice" << type << "not flushed before teardown";
     }
@@ -1164,10 +1173,19 @@ void MediaTrackRelay::sendHidCaps()
     } catch (const std::exception&) {}
 }
 
+void MediaTrackRelay::sendMicOff(const QString& why)
+{
+    if (!m_InputDc || !m_InputDc->isOpen() || m_Stopping.load()) return;
+    const QByteArray j = micOffMessage(why);
+    try {
+        m_InputDc->send(std::string(j.constData(), j.size()));
+    } catch (const std::exception&) {}
+}
+
 void MediaTrackRelay::sendInputCaps()
 {
     if (!m_InputDc || !m_InputDc->isOpen() || m_Stopping.load()) return;
-    const QByteArray j = inputCapsMessage(m_InputPolicy);
+    const QByteArray j = inputCapsMessage(m_InputPolicy, m_Shim);
     try {
         m_InputDc->send(std::string(j.constData(), j.size()));
     } catch (const std::exception&) {}

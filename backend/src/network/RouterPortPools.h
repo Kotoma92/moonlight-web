@@ -87,11 +87,13 @@ constexpr uint16_t kDevTunnelPoolEnd = 46095;
 // ── The stream ──────────────────────────────────────────────────────────────
 //
 // Each stream slot binds 48550 + slot locally, and that never changes: the
-// packages' firewall rule, the --dev one and every diagnostic know the block.
-// What the ROUTER forwards to it is negotiated — the slot's own number first,
-// so a lone host looks exactly as it always did, then a pool for the host whose
-// neighbour got there first. A router forwards any external port to any
-// internal one; the browser is told the external, the socket keeps the internal.
+// packages' firewall rule and every diagnostic know the block. What the ROUTER
+// forwards to it is negotiated — the slot's own number first, so a lone host
+// looks exactly as it always did, then a pool for the host whose neighbour got
+// there first. A router forwards any external port to any internal one; the
+// browser is told the external, the socket keeps the internal.
+//
+// A DEV identity has a block and a pool of its own, below.
 //
 // Where the block sits is chosen for the machines it runs on, which also run
 // the streaming servers. Sunshine and Apollo own 47984-48010 (48010 is their
@@ -108,6 +110,107 @@ constexpr uint16_t kMediaBasePort = 48550;
 constexpr int kMediaPortCount = 24;
 constexpr uint16_t kMediaPoolBegin = 46100;
 constexpr uint16_t kMediaPoolEnd = 46199;
+
+// A DEV identity's stream block and media pool (the DEV build, or --dev;
+// PortIdentity.h), and nobody else's.
+//
+// A DEV identity used to bind the installed host's block and draw from its
+// pool. Two editions on one machine are one address to the router, and they
+// asked it for the same numbers: a release and a DEV on one PC both held
+// 46100 -> 48550 for their slot 0, each wrote the entry as its own, and the
+// DEV's quit took the release's off the router. With blocks and pools apart
+// they never ask for one number, and an entry each writes leads to a port
+// only it binds. Same size as the installed host's block, right above it:
+// still below Windows' and macOS' ephemeral ports, and away from the streaming
+// servers'. The DEV package opens it and reserves it from Linux's ephemeral
+// ports, as production's package does its own.
+constexpr uint16_t kDevMediaBasePort = 48574;
+constexpr uint16_t kDevMediaPoolBegin = 46200;
+constexpr uint16_t kDevMediaPoolEnd = 46231;
+
+/// The first port of an identity's stream block.
+constexpr uint16_t mediaBasePort(bool devInstance)
+{
+    return devInstance ? kDevMediaBasePort : kMediaBasePort;
+}
+
+/// Whether `port` is one of an identity's stream block.
+constexpr bool inMediaBlock(bool devInstance, int port)
+{
+    const int base = mediaBasePort(devInstance);
+    return port >= base && port < base + kMediaPortCount;
+}
+
+/// Whether `port` is one of an identity's media pool.
+constexpr bool inMediaPool(bool devInstance, int port)
+{
+    return devInstance ? port >= kDevMediaPoolBegin && port <= kDevMediaPoolEnd
+                       : port >= kMediaPoolBegin && port <= kMediaPoolEnd;
+}
+
+static_assert(kDevMediaBasePort == kMediaBasePort + kMediaPortCount,
+              "a DEV identity's block starts where the installed host's ends");
+static_assert(kMediaPoolEnd < kDevMediaPoolBegin, "the two media pools never meet");
+
+// ── The streams' shared ports (ice_udp_mux) ─────────────────────────────────
+//
+// With the mux on, the streams of one host no longer bind a port each: they
+// share two, held by the main process from start to stop. The router forwards
+// each to itself — external and internal are one number, as for the tunnel: a
+// router that has seen the host send from a port keeps translating to that
+// number, so a port is only worth advertising if the socket really binds it.
+//
+//   the first comes from the conferencing list at the top of this file, the
+//   ports a corporate network lets out. The tunnel draws from the same list;
+//   one allocator hands them out, so a port is never given twice.
+//
+//   the second is the head of the stream block: 48550, the port a manual
+//   forward on a router without UPnP has always pointed at, and one the
+//   packages' firewall rules already open. A neighbour on it, and the walk
+//   goes on up the block — never to the media pool, which is external only.
+//
+// A DEV identity holds one port, walked down from the top of its own block
+// (48597), and never a conferencing port, for the reason its tunnel has a
+// block of its own.
+constexpr int kMuxBlockSpan = 12;
+
+/// Whether `port` is in the stretch of an identity's stream block the mux's
+/// block port is drawn from: the foot of the installed host's block, the top
+/// of a DEV identity's.
+constexpr bool inMuxBlockStretch(bool devInstance, int port)
+{
+    const int first = mediaBasePort(devInstance);
+    const int last = first + kMediaPortCount - 1;
+    return devInstance ? port > last - kMuxBlockSpan && port <= last
+                       : port >= first && port < first + kMuxBlockSpan;
+}
+
+/// Whether `port` is in the stretch a DEV identity drew its shared port from
+/// when it bound the installed host's block: the top of that block, 48562 to
+/// 48573. What it wrote on the router there is still its own to take back
+/// (RouterHoles::allowed), by its tag, and never asked for again.
+constexpr bool inEarlierDevMuxStretch(int port)
+{
+    const int last = kMediaBasePort + kMediaPortCount - 1;
+    return port > last - kMuxBlockSpan && port <= last;
+}
+
+/// The port a stream slot binds when it has a socket of its own.
+///
+/// Without the mux, the identity's block base + slot. With it, a stream still
+/// binds one where it cannot share (a connection that also listens in TCP, a
+/// worker the shared sockets could not be handed to), and the router hole made
+/// for it leads to that port: it must never be one the mux holds, or the hole
+/// would lead to the mux. So the slots start at the other end of the block
+/// from the mux's stretch: 48562 for the installed host, 48574 as ever for a
+/// DEV identity. Only a thirteenth slot comes round to the stretch; what the
+/// mux really holds there is refused when the hole is asked for
+/// (RouterPortAllocator).
+constexpr uint16_t slotMediaPort(int slot, bool muxInUse, bool devInstance)
+{
+    const int start = muxInUse && !devInstance ? kMuxBlockSpan : 0;
+    return static_cast<uint16_t>(mediaBasePort(devInstance) + (slot + start) % kMediaPortCount);
+}
 
 // ── Leases ──────────────────────────────────────────────────────────────────
 //

@@ -2,8 +2,12 @@
  * MoonlightWeb — TNR suite. Copyright (C) 2026 Bruno Martin. GPLv3.
  */
 #include "test_framework.h"
+#include "network/RouterPortPools.h"
 #include "server/SessionPool.h"
+#include "server/ShareManager.h"
+#include "server/SlotPortPlan.h"
 
+#include <QList>
 #include <QObject>
 
 void run_session_pool_tests()
@@ -321,5 +325,115 @@ void run_session_pool_tests()
         CHECK(pool.quitReachesAppSlot(player, host, QStringLiteral("UID-P"), QString(), player));
         pool.at(second).worker = nullptr;
         CHECK(!pool.quitReachesAppSlot(second, host, derived, b, second));
+    }
+
+    // Who started a stream (issue #68): read from the request, kept on the slot.
+    {
+        SECTION("StreamOwner");
+        using K = StreamOwner::Kind;
+        const StreamOwner machine = StreamOwner::of(true, QString());
+        const StreamOwner alice = StreamOwner::of(false, QStringLiteral("token-alice"));
+        const StreamOwner alice2 = StreamOwner::of(false, QStringLiteral("token-alice"));
+        const StreamOwner bob = StreamOwner::of(false, QStringLiteral("token-bob"));
+        const StreamOwner unknown = StreamOwner::of(false, QString());
+        CHECK(machine.kind == K::ThisMachine);
+        CHECK(machine.token.isEmpty());
+        CHECK(alice.kind == K::Session);
+        // No session and not this machine: Unknown, never "this machine".
+        CHECK(unknown.kind == K::Unknown);
+        // This machine wins over a cookie it may carry: on this machine the
+        // session gate is skipped, so that cookie was never checked.
+        const StreamOwner machineWithCookie = StreamOwner::of(true, QStringLiteral("token-bob"));
+        CHECK(machineWithCookie.kind == K::ThisMachine);
+        CHECK(machineWithCookie.token.isEmpty());
+        CHECK(!machineWithCookie.sameAs(bob));
+
+        // The table: who is the same owner as whom.
+        CHECK(machine.sameAs(machine));
+        CHECK(machine.sameAs(machineWithCookie));
+        CHECK(alice.sameAs(alice2));
+        CHECK(!alice.sameAs(bob));
+        CHECK(!alice.sameAs(machine));
+        CHECK(!machine.sameAs(alice));
+        // Unknown is nobody's equal, its own included.
+        CHECK(!unknown.sameAs(unknown));
+        CHECK(!unknown.sameAs(machine));
+        CHECK(!machine.sameAs(unknown));
+        CHECK(!alice.sameAs(unknown));
+        // A token that is a prefix of another is not the same.
+        CHECK(!alice.sameAs(StreamOwner::of(false, QStringLiteral("token-alic"))));
+        // A Session kind with no token (built by hand) matches nobody.
+        StreamOwner hollow;
+        hollow.kind = K::Session;
+        CHECK(!hollow.sameAs(hollow));
+
+        CHECK(QString::fromLatin1(StreamOwner::kindName(K::Unknown)) == QStringLiteral("unknown"));
+        CHECK(QString::fromLatin1(StreamOwner::kindName(K::ThisMachine)) ==
+              QStringLiteral("this-machine"));
+        CHECK(QString::fromLatin1(StreamOwner::kindName(K::Session)) == QStringLiteral("session"));
+
+        // A slot starts Unknown, keeps what it is given, and forgets it when freed.
+        SessionPool owners(48001, 48024, 2, 5);
+        CHECK(owners.at(0).owner.kind == K::Unknown);
+        owners.at(0).owner = alice;
+        CHECK(owners.at(0).owner.sameAs(alice2));
+        const int extra = owners.acquire();
+        owners.at(extra).owner = machine;
+        owners.release(extra);
+        CHECK(owners.at(extra).owner.kind == K::Unknown);
+        owners.release(0);
+        CHECK(owners.at(0).owner.kind == K::Unknown);
+    }
+
+    // The slots the server reserves (the owner's two, a guest's four) as the
+    // plan places them, for production and --dev: every port they use stays
+    // off the TURN/STUN range (3478-3481), off the streaming servers' blocks,
+    // below 49152 where Windows hands out ephemeral ports and Hyper-V, WSL and
+    // Docker reserve whole blocks at boot, off both editions' media blocks,
+    // and each slot's media port inside the block the packages open.
+    {
+        SECTION("SessionPool — the reserved slots' ports, as the server plans them");
+        const int reserved = 2 + ShareManager::kSlotCount;
+        CHECK_EQ(reserved, 6);
+        const int ceiling = mw::routerports::kMediaPortCount;
+        for (const quint16 base : {quint16(48001), quint16(48501)}) {
+            // Production's signaling base, and the DEV identity's
+            const quint16 media = mw::routerports::mediaBasePort(base == 48501);
+            const SlotPortPlan plan = planSlotPorts(base, ceiling);
+            CHECK(plan.maxSlots >= reserved);
+            SessionPool planned(base, plan.extraBase, reserved, plan.maxSlots);
+            // Slot 0 keeps its historical ports (signaling, relay, control),
+            // which sit inside Sunshine's stock range on purpose: the plan
+            // moves the other slots past the foreign blocks, not this one.
+            const QList<int> slot0{base, base + 1, base + 2};
+            QList<int> planned_ports;
+            for (int i = 1; i < reserved; ++i) {
+                planned_ports << planned.signalingPort(i) << planned.signalingPort(i) + 1;
+            }
+            for (int i = 0; i < reserved; ++i)
+                planned_ports << media + i;
+            for (const int p : slot0 + planned_ports) {
+                CHECK(p < 3478 || p > 3481);
+                CHECK(p < 49152);
+            }
+            for (const int p : planned_ports) {
+                CHECK(p < 47984 || p > 48010);
+                CHECK(p < 48095 || p > 48399);
+            }
+            // The signaling ports never land in either edition's media block:
+            // a stream socket of the other edition listens there in TCP too.
+            for (int i = 1; i < reserved; ++i) {
+                const int s = planned.signalingPort(i);
+                for (const bool dev : {false, true}) {
+                    CHECK(!mw::routerports::inMediaBlock(dev, s));
+                    CHECK(!mw::routerports::inMediaBlock(dev, s + 1));
+                }
+            }
+            // Each slot's media port is the block's, one each.
+            CHECK(media + reserved - 1 <= media + ceiling - 1);
+        }
+        // Production and --dev as the plan's comment says they land.
+        CHECK_EQ(planSlotPorts(48001, ceiling).extraBase, quint16(48011));
+        CHECK_EQ(planSlotPorts(48501, ceiling).extraBase, quint16(48598));
     }
 }

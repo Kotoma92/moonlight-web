@@ -1,0 +1,136 @@
+diff --git a/include/rtc/configuration.hpp b/include/rtc/configuration.hpp
+index dc003fb8..5672d1b8 100644
+--- a/include/rtc/configuration.hpp
++++ b/include/rtc/configuration.hpp
+@@ -63,6 +63,24 @@ enum class CertificateType {
+ 
+ enum class TransportPolicy { All = RTC_TRANSPORT_POLICY_ALL, Relay = RTC_TRANSPORT_POLICY_RELAY };
+ 
++// MoonlightWeb patch, libjuice only: the ICE agent runs on UDP sockets another process holds and
++// reads (juice_set_shared_sockets). All handles are borrowed: the caller closes them, after the
++// connection is gone.
++struct IceSharedSockets {
++	uintptr_t feed = 0;          // datagram socket the agent reads its datagrams from
++	std::vector<uintptr_t> send; // bound UDP sockets it sends on, the preferred one first
++	// The agent's own credentials, when the caller chooses them (both or neither)
++	string ufrag;
++	string pwd;
++	// For a bench: called with the timestamp the feed gives each datagram
++	// (juice_set_feed_timestamp_handler, one handler for the whole process)
++	void (*feedTimestamp)(uint64_t timestamp) = nullptr;
++	// TCP connections to these ports are accepted elsewhere in this process and given with
++	// PeerConnection::offerIceTcp(): with enableIceTcp and enableIceTcpPassive, the agent then
++	// offers passive TCP candidates while it checks, though it listens nowhere itself
++	bool tcp = false;
++};
++
+ struct RTC_CPP_EXPORT Configuration {
+ 	// ICE settings
+ 	std::vector<IceServer> iceServers;
+@@ -76,6 +94,8 @@ struct RTC_CPP_EXPORT Configuration {
+ 	// MoonlightWeb patch, libjuice only: with enableIceTcp, also listen on the TCP port of the ICE
+ 	// socket while the checks run, for a peer that only dials (a browser on a network without UDP)
+ 	bool enableIceTcpPassive = false;
++	// MoonlightWeb patch, libjuice only: see IceSharedSockets. The port range is then unused.
++	optional<IceSharedSockets> iceSharedSockets;
+ 	bool enableIceUdpMux = false; // libjuice only
+ 	bool disableAutoNegotiation = false;
+ 	bool disableAutoGathering = false;
+diff --git a/include/rtc/peerconnection.hpp b/include/rtc/peerconnection.hpp
+index f7a76a16..0ed5a0d1 100644
+--- a/include/rtc/peerconnection.hpp
++++ b/include/rtc/peerconnection.hpp
+@@ -95,6 +95,12 @@ public:
+ 	optional<string> remoteAddress() const;
+ 	uint16_t maxDataChannelId() const;
+ 	bool getSelectedCandidatePair(Candidate *local, Candidate *remote);
++	// MoonlightWeb patch, libjuice only: a TCP connection accepted for this connection by
++	// another socket of the process, with the first RFC 4571 frame read from it: on a shared
++	// port (IceSharedSockets::tcp), or, while the ICE agent listens itself
++	// (enableIceTcpPassive), on another port that leads here. True when the ICE agent took the
++	// socket, which is then its own to close; false leaves it the caller's.
++	bool offerIceTcp(uintptr_t socket, const char *frame, size_t size);
+ 
+ 	void setLocalDescription(Description::Type type = Description::Type::Unspec, LocalDescriptionInit init = {});
+ 	void gatherLocalCandidates(std::vector<IceServer> additionalIceServers = {});
+diff --git a/src/impl/icetransport.cpp b/src/impl/icetransport.cpp
+index e5e8c117..73047c30 100644
+--- a/src/impl/icetransport.cpp
++++ b/src/impl/icetransport.cpp
+@@ -130,6 +130,26 @@ IceTransport::IceTransport(const Configuration &config, candidate_callback candi
+ 	if (!mAgent)
+ 		throw std::runtime_error("Failed to create the ICE agent");
+ 
++	// Sockets another process holds, and the credentials that go with them
++	if (config.iceSharedSockets) {
++		const auto &given = *config.iceSharedSockets;
++		juice_shared_sockets_t shared = {};
++		if (given.send.empty() || given.send.size() > JUICE_SHARED_SOCKETS_MAX)
++			throw std::invalid_argument("Invalid count of shared ICE sockets");
++		shared.feed = given.feed;
++		shared.send_count = int(given.send.size());
++		for (size_t i = 0; i < given.send.size(); ++i)
++			shared.send[i] = given.send[i];
++		shared.tcp = given.tcp;
++		if (juice_set_shared_sockets(mAgent.get(), &shared) < 0)
++			throw std::runtime_error("Failed to give the ICE agent its shared sockets");
++		if (!given.ufrag.empty() &&
++		    juice_set_local_ice_attributes(mAgent.get(), given.ufrag.c_str(), given.pwd.c_str()) < 0)
++			throw std::invalid_argument("Invalid ICE attributes");
++		if (given.feedTimestamp)
++			juice_set_feed_timestamp_handler(given.feedTimestamp);
++	}
++
+ 	// ICE-TCP
+ 	juice_set_ice_tcp_mode(mAgent.get(), !config.enableIceTcp      ? JUICE_ICE_TCP_MODE_NONE
+ 	                                     : config.enableIceTcpPassive ? JUICE_ICE_TCP_MODE_ACTIVE_PASSIVE
+@@ -266,6 +286,10 @@ optional<string> IceTransport::getRemoteAddress() const {
+ 	return nullopt;
+ }
+ 
++bool IceTransport::offerTcp(uintptr_t socket, const char *frame, size_t size) {
++	return juice_tcp_passive_offer(mAgent.get(), socket, frame, size) == JUICE_ERR_SUCCESS;
++}
++
+ bool IceTransport::getSelectedCandidatePair(Candidate *local, Candidate *remote) {
+ 	char sdpLocal[JUICE_MAX_CANDIDATE_SDP_STRING_LEN];
+ 	char sdpRemote[JUICE_MAX_CANDIDATE_SDP_STRING_LEN];
+@@ -930,6 +954,10 @@ void IceTransport::LogCallback(const gchar * /*logDomain*/, GLogLevelFlags logLe
+ 	PLOG(severity) << "nice: " << message;
+ }
+ 
++bool IceTransport::offerTcp(uintptr_t, const char *, size_t) {
++	return false; // libjuice only
++}
++
+ bool IceTransport::getSelectedCandidatePair(Candidate *local, Candidate *remote) {
+ 	NiceCandidate *niceLocal, *niceRemote;
+ 	if (!nice_agent_get_selected_pair(mNiceAgent.get(), mStreamId, 1, &niceLocal, &niceRemote))
+diff --git a/src/impl/icetransport.hpp b/src/impl/icetransport.hpp
+index 5d74aaba..608fcb3c 100644
+--- a/src/impl/icetransport.hpp
++++ b/src/impl/icetransport.hpp
+@@ -59,6 +59,7 @@ public:
+ 	bool send(message_ptr message) override; // false if dropped
+ 
+ 	bool getSelectedCandidatePair(Candidate *local, Candidate *remote);
++	bool offerTcp(uintptr_t socket, const char *frame, size_t size); // MoonlightWeb patch
+ 
+ private:
+ 	bool outgoing(message_ptr message) override;
+diff --git a/src/peerconnection.cpp b/src/peerconnection.cpp
+index e7660ea8..25d13781 100644
+--- a/src/peerconnection.cpp
++++ b/src/peerconnection.cpp
+@@ -383,6 +383,11 @@ void PeerConnection::onSignalingStateChange(std::function<void(SignalingState st
+ 
+ void PeerConnection::resetCallbacks() { impl()->resetCallbacks(); }
+ 
++bool PeerConnection::offerIceTcp(uintptr_t socket, const char *frame, size_t size) {
++	auto iceTransport = impl()->getIceTransport();
++	return iceTransport ? iceTransport->offerTcp(socket, frame, size) : false;
++}
++
+ bool PeerConnection::getSelectedCandidatePair(Candidate *local, Candidate *remote) {
+ 	auto iceTransport = impl()->getIceTransport();
+ 	return iceTransport ? iceTransport->getSelectedCandidatePair(local, remote) : false;

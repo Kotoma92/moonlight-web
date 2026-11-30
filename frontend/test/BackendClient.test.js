@@ -20,12 +20,15 @@ function jsonResponse(body, { ok = true, status = 200 } = {}) {
 // non-token calls via `apiCalls()`. The sharing board's challenge is a probe of
 // the same kind (shareOwnerProof.test.js covers it): left out of apiCalls() too.
 const PROBES = ['/api/admin/token', '/api/share/owner-proof'];
+// And so are a launch's or a Stop's, and a stream's quit ticket (launchProof.test.js).
+const isProbe = (path) =>
+    PROBES.includes(path) || /^\/api\/hosts\/[^/]+\/(launch-proof|quit-ticket)$/.test(path);
 function mockFetch(handler, { adminKey = 'ADMIN-KEY' } = {}) {
     const fetchMock = vi.fn().mockImplementation((path, init) => {
         if (path === '/api/admin/token') return Promise.resolve(jsonResponse({ token: adminKey }));
         return typeof handler === 'function' ? handler(path, init) : Promise.resolve(handler);
     });
-    fetchMock.apiCalls = () => fetchMock.mock.calls.filter((c) => !PROBES.includes(c[0]));
+    fetchMock.apiCalls = () => fetchMock.mock.calls.filter((c) => !isProbe(c[0]));
     vi.stubGlobal('fetch', fetchMock);
     return fetchMock;
 }
@@ -124,6 +127,40 @@ describe('BackendClient', () => {
             message: 'boom',
             statusCode: 500,
         });
+    });
+
+    it("says a coded host refusal in the viewer's language, not the server's English", async () => {
+        const cases = [
+            ['host_add_failed', 400, 'hosts.addFailed'],
+            ['too_many_attempts', 429, 'hosts.tooManyAttempts'],
+            ['restart_too_soon', 429, 'hosts.restartTooSoon'],
+            ['pairing_in_progress', 409, 'hosts.pairingInProgress'],
+        ];
+        for (const [code, status, key] of cases) {
+            vi.stubGlobal(
+                'fetch',
+                vi
+                    .fn()
+                    .mockResolvedValue(
+                        jsonResponse({ code, message: 'English' }, { ok: false, status }),
+                    ),
+            );
+            await expect(BackendClient.getHosts()).rejects.toMatchObject({
+                message: key,
+                statusCode: status,
+                responseBody: { code },
+            });
+        }
+        // A code the page does not know keeps the server's words.
+        vi.stubGlobal(
+            'fetch',
+            vi
+                .fn()
+                .mockResolvedValue(
+                    jsonResponse({ code: 'other', message: 'English' }, { ok: false, status: 409 }),
+                ),
+        );
+        await expect(BackendClient.getHosts()).rejects.toMatchObject({ message: 'English' });
     });
 
     it('does not reload on a 401 from an auth endpoint', async () => {
@@ -536,6 +573,72 @@ describe('BackendClient request shaping', () => {
             aspect: '16:9',
             ride_out_loss: true,
         });
+    });
+
+    // Auto (issue #67) names no height: the host works it out from the screen,
+    // which is all the page says — and a screen it could not read is left out.
+    it('playerJoin sends Auto as the screen and no height', async () => {
+        const auto = mockFetch(jsonResponse({ ok: true }));
+        await BackendClient.playerJoin('tok', 'auto', undefined, 0, undefined, false, undefined, {
+            screen: '2560x1440',
+            tv: false,
+        });
+        expect(JSON.parse(auto.apiCalls()[0][1].body)).toEqual({
+            token: 'tok',
+            auto: true,
+            screen: '2560x1440',
+            ride_out_loss: true,
+        });
+
+        const tv = mockFetch(jsonResponse({ ok: true }));
+        await BackendClient.playerJoin('tok', 'auto', undefined, 2, undefined, false, undefined, {
+            screen: null,
+            tv: true,
+        });
+        expect(JSON.parse(tv.apiCalls()[0][1].body)).toEqual({
+            token: 'tok',
+            auto: true,
+            tv: true,
+            transport_index: 2,
+            ride_out_loss: true,
+        });
+
+        // A rung sends its height, whatever screen came along.
+        const rung = mockFetch(jsonResponse({ ok: true }));
+        await BackendClient.playerJoin('tok', 1440, undefined, 0, undefined, false, undefined, {
+            screen: '2560x1440',
+            tv: false,
+        });
+        expect(JSON.parse(rung.apiCalls()[0][1].body)).toEqual({
+            token: 'tok',
+            height: 1440,
+            ride_out_loss: true,
+        });
+    });
+
+    // A step of the guest's ladder (issue #67, step 2): the step alone, 0
+    // included (a climb back to the top), never a height or a bitrate of its own.
+    it('playerJoin sends a ladder step, and only an integer one', async () => {
+        const step = mockFetch(jsonResponse({ ok: true }));
+        await BackendClient.playerJoin('tok', 'auto', undefined, 1, undefined, false, undefined, {
+            screen: '1920x1080',
+            tv: false,
+            degrade: 0,
+        });
+        expect(JSON.parse(step.apiCalls()[0][1].body)).toEqual({
+            token: 'tok',
+            auto: true,
+            screen: '1920x1080',
+            transport_index: 1,
+            degrade: 0,
+            ride_out_loss: true,
+        });
+
+        const none = mockFetch(jsonResponse({ ok: true }));
+        await BackendClient.playerJoin('tok', 720, undefined, 0, undefined, false, undefined, {
+            degrade: '2',
+        });
+        expect(JSON.parse(none.apiCalls()[0][1].body)).not.toHaveProperty('degrade');
     });
 
     // A guest of a Linux host encodes on its own: without the wish, its stream

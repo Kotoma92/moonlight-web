@@ -16,6 +16,7 @@
  */
 
 #include "NativeMediaEngine.h"
+#include "common/PrivilegedPlace.h"
 #include "AudioPathLog.h"
 #include "FeedInfo.h"
 #include "FeedPublisher.h"
@@ -247,6 +248,8 @@ void NativeMediaEngine::startCapture(const StartParams& params)
     config.fps = params.fps;
     config.maxFps = params.maxFps;
     config.bitrateKbps = params.bitrateKbps;
+    config.bitrateFollowsFrame = params.bitrateFollowsFrame;
+    config.yieldsToOwner = params.yieldsToOwner;
     config.clientCodecs = codecsFromMask(params.clientVideoFormats);
     config.codecAuto = params.codecAuto;
     config.hdr = params.hdr;
@@ -267,6 +270,7 @@ void NativeMediaEngine::startCapture(const StartParams& params)
         VirtualDisplay::refreshForStream(params.fps, qEnvironmentVariableIntValue("MW_VDD_REFRESH"),
                                          VirtualDisplay::kFasterThanStream);
     config.allowElevatedInput = params.viewerAdmin;
+    config.defaultDesktopOnly = params.defaultDesktopOnly;
     config.muteHostAudio = params.muteHostAudio;
     config.audioSource = mw::native::parseAudioSource(params.audioSource);
     config.onAudioAppChanged = params.onAudioAppChanged;
@@ -411,11 +415,12 @@ void NativeMediaEngine::startCapture(const StartParams& params)
         }
         emit mouseKeysChanged(on, state);
     });
-    // The relay's send queue, for linkhold=: its video channel may well be
-    // made before the session.
+    // The relay's send queue, for linkhold= and the governor: its video
+    // channel may well be made before the session.
     {
         std::lock_guard<std::mutex> lk(m_LinkProbeMutex);
         if (m_LinkBusyProbe) m_Session->setLinkBusyProbe(m_LinkBusyProbe);
+        if (m_SendBacklogProbe) m_Session->setSendBacklogProbe(m_SendBacklogProbe);
     }
 
     if (!m_Session->start(error)) {
@@ -532,6 +537,7 @@ void NativeMediaEngine::startSubscriber(const StartParams& params)
     config.externalRight = feed.desktopRight;
     config.externalBottom = feed.desktopBottom;
     config.allowElevatedInput = params.viewerAdmin;
+    config.defaultDesktopOnly = params.defaultDesktopOnly;
     config.muteHostAudio = params.muteHostAudio;
     config.audioSource = mw::native::parseAudioSource(params.audioSource);
     config.onAudioAppChanged = params.onAudioAppChanged;
@@ -903,8 +909,12 @@ void NativeMediaEngine::writeClickTrace()
     // where the bench picks it up.
     const std::string csv = m_Session ? m_Session->clickTraceCsv() : std::string();
     if (csv.empty()) return;
-    const QString logFile = Logger::instance()->logFilePath();
-    const QString dir = logFile.isEmpty() ? QDir::tempPath() : QFileInfo(logFile).absolutePath();
+    const QString dir = mw::place::traceDir(Logger::instance()->logFilePath());
+    if (dir.isEmpty()) {
+        qInfo() << "[NativeMediaEngine] click trace not written: this process has no log "
+                   "directory";
+        return;
+    }
     const QString path = dir + QStringLiteral("/click-trace-%1-%2.csv")
                                    .arg(QCoreApplication::applicationPid())
                                    .arg(QDateTime::currentMSecsSinceEpoch());
@@ -1087,6 +1097,14 @@ void NativeMediaEngine::setLinkBusyProbe(std::function<bool()> probe)
     std::lock_guard<std::mutex> lk(m_LinkProbeMutex);
     m_LinkBusyProbe = std::move(probe);
     if (m_Session) m_Session->setLinkBusyProbe(m_LinkBusyProbe);
+}
+
+void NativeMediaEngine::setSendBacklogProbe(std::function<int64_t()> probe)
+{
+    if (m_Subscriber) return; // a guest's link speaks to the feed through its reports
+    std::lock_guard<std::mutex> lk(m_LinkProbeMutex);
+    m_SendBacklogProbe = std::move(probe);
+    if (m_Session) m_Session->setSendBacklogProbe(m_SendBacklogProbe);
 }
 
 void NativeMediaEngine::setClientVsyncGrid(double periodUs, int64_t phaseUs, int64_t leadUs,
@@ -1479,7 +1497,7 @@ QString NativeMediaEngine::hidAttach(int slot, const QJsonObject& message)
     device.collections =
         collectionsFromJson(message.value(QStringLiteral("collections")).toArray(), &error);
     if (!error.isEmpty()) return QStringLiteral("unreadable collections: ") + error;
-    device.name = message.value(QStringLiteral("productName")).toString().left(120).toStdString();
+    device.name = deviceNameFromJson(message);
     device.vendorId = static_cast<uint16_t>(message.value(QStringLiteral("vendorId")).toInt());
     device.productId = static_cast<uint16_t>(message.value(QStringLiteral("productId")).toInt());
     device.forceFeedback =
@@ -1576,7 +1594,7 @@ void NativeMediaEngine::syncLockKeys(bool numLock, bool capsLock, bool scrollLoc
 }
 
 void NativeMediaEngine::syncHeldInputs(const QVector<HeldKey>& keys, quint32 buttonMask,
-                                       bool buttonsHold)
+                                       bool buttonsHold, qint64 clientMs)
 {
     if (!m_Session) return;
 
@@ -1586,7 +1604,7 @@ void NativeMediaEngine::syncHeldInputs(const QVector<HeldKey>& keys, quint32 but
     // A resync press is still marked as such, so the input backend can tell
     // it apart from the user acting: re-applying a press that never went away
     // is an extra character on the keyboard and a second click on the mouse.
-    const InputWatchdog::SyncDiff diff = m_Watchdog->sync(keys, buttonMask, buttonsHold);
+    const InputWatchdog::SyncDiff diff = m_Watchdog->sync(keys, buttonMask, buttonsHold, clientMs);
 
     for (const HeldKey& key : diff.release) {
         mw::native::InputEvent event;

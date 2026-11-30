@@ -60,6 +60,7 @@ if(WIN32)
         src/platform/windows/DisplayOutputs.cpp
         src/platform/windows/WindowsSession.cpp
         src/platform/windows/InputDesktop.cpp
+        src/platform/windows/SessionLockWatch.cpp
         src/platform/windows/CrossGpuBridge.cpp
         src/platform/windows/StreamPriority.cpp
         src/platform/windows/Win32PointerSystem.cpp
@@ -223,6 +224,7 @@ else()
         # a host with none of them still runs — it simply finds nothing.
         target_sources(mw-native-host PRIVATE
             src/input/linux/EiInput.cpp
+            src/input/linux/GnomeNaturalScroll.cpp
             src/input/linux/UinputGamepad.cpp
             src/input/linux/UinputInput.cpp
             src/input/linux/WaylandLayout.cpp
@@ -255,6 +257,7 @@ else()
                 src/platform/linux/LinuxSession.cpp
                 src/platform/linux/SleepInhibit.cpp
                 src/capture/linux/KmsCapture.cpp
+                src/capture/linux/KmsHelperClient.cpp
                 src/capture/linux/X11Damage.cpp
                 src/convert/linux/GlConvert.cpp
                 src/convert/linux/CpuConvert.cpp
@@ -572,6 +575,7 @@ if(MW_BUILD_TESTS)
         tests/test_pointer_clamp.cpp
         tests/test_recentre_detector.cpp
         tests/test_wheel_carry.cpp
+        tests/test_natural_scroll.cpp
         tests/test_xkb_text_map.cpp
         tests/test_absolute_map.cpp
         tests/test_wayland_layout.cpp
@@ -611,6 +615,7 @@ if(MW_BUILD_TESTS)
         tests/test_deadline_cadence.cpp
         tests/test_click_trace.cpp
         tests/test_restart_backoff.cpp
+        tests/test_desktop_gate.cpp
         tests/test_rate_control.cpp
         tests/test_qp_rate_controller.cpp
         tests/test_virtual_display.cpp
@@ -626,6 +631,7 @@ if(MW_BUILD_TESTS)
         tests/test_video_pipeline_choice.cpp
         tests/test_d3d12_fault.cpp
         tests/test_linux_route_choice.cpp
+        tests/test_portal_cursor_mode.cpp
         tests/test_reference_slots.cpp
         tests/test_intra_refresh_sweep.cpp
         tests/test_audio_pacer.cpp
@@ -633,14 +639,19 @@ if(MW_BUILD_TESTS)
         tests/test_audio_focus_target.cpp
         tests/test_cursor_blend.cpp
         tests/test_frame_fit.cpp
+        tests/test_display_away.cpp
         tests/test_painted_pointer.cpp
         tests/test_output_match.cpp
         tests/test_display_rotation.cpp
+        tests/test_mf_start_ladder.cpp
+        tests/test_orientation.cpp
+        tests/test_turn_watch.cpp
         tests/test_display_mode_hold.cpp
         tests/test_cursor_position_gate.cpp
         tests/test_pointer_presence.cpp
         tests/test_feed_header.cpp
         tests/test_feed_arbiter.cpp
+        tests/test_kms_verdict_cache.cpp
     )
     set_target_properties(mw-native-tests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
     target_link_libraries(mw-native-tests PRIVATE mw-native-host)

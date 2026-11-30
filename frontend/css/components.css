@@ -526,6 +526,22 @@ body.ios .settings-checkbox-label input[type='checkbox']:checked::before {
     margin-top: var(--space-1);
     line-height: 1.45;
 }
+/* A change that waits for Apply, just under its box (the shared port box). */
+.settings-confirm {
+    margin: var(--space-2) 0 var(--space-1);
+    padding: var(--space-2) var(--space-3);
+    background: var(--accent-soft);
+    border-left: 3px solid var(--accent-1);
+}
+.settings-confirm .settings-hint {
+    margin: 0 0 var(--space-2);
+    color: var(--text-1);
+}
+.settings-confirm-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+}
 .settings-hint a {
     color: var(--accent-1);
     text-decoration: none;
@@ -951,6 +967,57 @@ body.ios .settings-checkbox-label input[type='checkbox']:checked::before {
 .backend-field select:disabled {
     opacity: 0.6;
 }
+/* Send feedback (Admin → Feedback): the backend dialog's form, with a message
+   box, its count under it on the right, and a trap field no person sees. */
+.feedback-field textarea {
+    width: 100%;
+    padding: var(--space-2);
+    background-color: var(--surface-1);
+    color: var(--text-1);
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+    border-radius: 0;
+    font-size: var(--fs-sm);
+    font-family: inherit;
+    line-height: 1.5;
+    resize: vertical;
+    min-height: 7.5em;
+    max-height: 50vh;
+}
+.feedback-field textarea:disabled {
+    opacity: 0.6;
+}
+.backend-field > .feedback-count {
+    margin: var(--space-1) 0 0;
+    text-align: right;
+    font-size: var(--fs-xs);
+    color: var(--text-3);
+}
+.feedback-include {
+    margin-bottom: var(--space-3);
+}
+.feedback-notice {
+    line-height: 1.5;
+}
+.feedback-status {
+    min-height: 1.5em;
+    margin-top: var(--space-3);
+    font-size: var(--fs-sm);
+    color: var(--text-2);
+}
+.feedback-status.err {
+    color: var(--c-danger-text);
+}
+.feedback-trap {
+    position: absolute;
+    left: -10000px;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+}
+.feedback-dialog {
+    max-height: 90vh;
+    overflow-y: auto;
+}
 .backend-status-text {
     font-size: var(--fs-sm);
     line-height: 1.5;
@@ -1233,6 +1300,37 @@ body.ios .settings-checkbox-label input[type='checkbox']:checked::before {
 .session-name-edit:focus {
     background: rgba(255, 255, 255, 0.08);
     box-shadow: 0 0 0 1px var(--c-accent, var(--border-1));
+}
+
+/* A TV signed in over plain HTTP (issue #42). */
+.session-plain-http-badge {
+    display: inline-block;
+    margin-left: var(--space-2);
+    padding: 1px 8px;
+    border-radius: var(--radius-pill);
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--c-warning-text);
+    background: var(--c-warning-soft);
+    vertical-align: middle;
+    white-space: nowrap;
+}
+
+/* A TV let in for a short while by a paired device (issue #42): by whom, until when. */
+.session-short-tv {
+    margin-top: var(--space-1);
+    font-size: var(--fs-xs);
+    color: var(--text-2);
+}
+
+/* The connection history's link under Active Sessions: discreet (issue #42). */
+.admin-connection-history {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    align-items: baseline;
+    margin: var(--space-3) 0 0;
+    font-size: 0.85rem;
 }
 
 .session-streaming-badge {

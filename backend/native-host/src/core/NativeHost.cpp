@@ -18,6 +18,7 @@
 #include "mw/native/NativeHost.h"
 
 #include "../input/IInputSink.h"
+#include "KmsVerdictCache.h"
 #include "Log.h"
 #include "Probe.h"
 #include "Selector.h"
@@ -97,6 +98,23 @@ std::unique_ptr<Session> NativeHost::createSession(const SessionConfig& config,
                                                    RumbleCallback onRumble, CursorCallback onCursor,
                                                    SessionEndedCallback onEnded, std::string& error)
 {
+    // A stream held to the user's own desktop (a TV on plain HTTP) is kept off
+    // the lock screen by the session's lock state, which this module reads on
+    // Windows only (platform/windows/SessionLockWatch). Anywhere else it is
+    // refused rather than streamed with nothing to hold it; the server refuses
+    // it first (LanHttp::hostAllowed). Nor does it ever take the guests'
+    // shared feed, whose pictures it could not hold back.
+#ifndef _WIN32
+    if (config.defaultDesktopOnly) {
+        error = "a stream held to the user's own desktop is offered on Windows only";
+        return nullptr;
+    }
+#endif
+    if (config.defaultDesktopOnly && config.videoSource == VideoSource::External) {
+        error = "a stream held to the user's own desktop never takes the shared feed's pictures";
+        return nullptr;
+    }
+
     if (config.videoSource == VideoSource::External) {
         SessionCallbacks callbacks;
         callbacks.onAudio = std::move(onAudio);
@@ -113,6 +131,9 @@ std::unique_ptr<Session> NativeHost::createSession(const SessionConfig& config,
     // Probe again rather than caching: displays are hot-pluggable, and a
     // session built on a display list from minutes ago can name a monitor that
     // has since been unplugged. The probe is cheap by design for this reason.
+    // Linux keeps its KMS verdicts a few seconds for the status route; they
+    // are dropped here, so the capture is chosen on the answer of now.
+    kmsVerdicts().clear();
     Capabilities caps = mw::native::probe();
     if (!caps.available) {
         error = caps.diagnostic.empty() ? toString(caps.reason) : caps.diagnostic;
@@ -183,6 +204,8 @@ std::unique_ptr<Session> NativeHost::createSession(const SessionConfig& config,
     // the display had before.
     resolved.requestedWidth = asked.width;
     resolved.requestedHeight = asked.height;
+    // The rate for that frame, not for the one asked (bitrateForFrame).
+    resolved.bitrateKbps = selection.bitrateKbps;
     resolved.fps = selection.fps;
     resolved.hdr = selection.hdr;
     resolved.yuv444 = selection.yuv444;

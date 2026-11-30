@@ -15,6 +15,8 @@
  * this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "../../capture/linux/CompositorTransform.h"
+#include "../../capture/linux/TurnWatch.h"
 #include "../../capture/linux/KmsCapture.h"
 #include "../../capture/linux/X11Damage.h"
 #if defined(MW_NATIVE_LINUX_PORTAL)
@@ -73,6 +75,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -688,6 +691,19 @@ public:
                           ", its shape");
         }
 #endif
+        // A scanout turned a quarter against its panel, which the Selector may
+        // have shaped on the panel (a probe that could not ask the compositor):
+        // the frame takes the desktop's shape. Nothing moves when it had it.
+        if (m_Scanout && m_Scanout->panelTransform().swapsAxes()) {
+            const FrameSize shaped = frameForDisplay({m_Capture->width(), m_Capture->height()},
+                                                     frame, policyOf(m_Config));
+            if (shaped.width != frame.width || shaped.height != frame.height)
+                log::info("[native] the display stands " + std::to_string(m_Capture->width()) +
+                          "x" + std::to_string(m_Capture->height()) + " — streaming " +
+                          std::to_string(shaped.width) + "x" + std::to_string(shaped.height) +
+                          ", its shape");
+            frame = shaped;
+        }
         if (!buildPipeline(frame.width, frame.height, error)) return false;
 
         // Input: keyboard and mouse through uinput, the gamepad beside them.
@@ -1009,7 +1025,21 @@ public:
         m_ClientRefreshDirty.store(true);
     }
 
+    void setSendBacklogProbe(SendBacklogProbe probe) override
+    {
+        std::lock_guard<std::mutex> lk(m_BacklogProbeMutex);
+        m_SendBacklogProbe = std::move(probe);
+    }
+
 private:
+    /// The relay's send buffer, for the governor (see setSendBacklogProbe):
+    /// how long it has stayed backed up, 0 when drained or unknown.
+    int64_t sendBacklogMs()
+    {
+        std::lock_guard<std::mutex> lk(m_BacklogProbeMutex);
+        return m_SendBacklogProbe ? m_SendBacklogProbe() : 0;
+    }
+
     /// Where the pictures come from, as the session's line names it.
     const char* captureName() const
     {
@@ -1031,6 +1061,8 @@ private:
 
     bool openCapture(std::string& error)
     {
+        m_TurnWatch.reset();
+        m_Scanout = nullptr;
 #if defined(MW_NATIVE_LINUX_PORTAL)
         if (m_Target.gamescopeSteam || m_Target.gamescopeApp) return openGamescope(error);
         if (m_Target.capture == CaptureApi::PipeWire) {
@@ -1188,9 +1220,88 @@ private:
 #if defined(MW_NATIVE_LINUX_PORTAL)
         m_PortalCapture = nullptr;
 #endif
+        // How the compositor turns the desktop onto this panel (issue #54):
+        // the scanout is turned with it, and only the compositor says so. The
+        // connector is identified once a capture: listing connectors probes
+        // them — the monitor's EDID read over the wire — and the compositor
+        // is asked again on a thread of its own (TurnWatch.h).
+        m_ScanoutIdentity = scanoutIdentity();
+        m_PanelTransform = readPanelTransform();
+        if (m_PanelTransform.known)
+            scanout.setDesktopTransform(m_PanelTransform.orientation, m_PanelTransform.source);
         m_Capture = std::move(kms);
         if (!m_Capture->start(error)) return false;
+        m_Scanout = &scanout;
+        // Not where the compositor never answered at the start: nothing there
+        // to ask. A thread the system will not give is no reason to fail the
+        // capture: it goes on without the watch, as before it had one.
+        if (m_PanelTransform.known) {
+            try {
+                m_TurnWatch = std::make_unique<capture::TurnWatch>(
+                    [identity = m_ScanoutIdentity, connector = m_ConnectorName] {
+                        return capture::readCompositorTransform(identity, connector);
+                    },
+                    scanout.panelTransform(), kTurnWatchMs);
+            } catch (const std::system_error& e) {
+                log::warning("[native] " + m_ConnectorName + ": no thread to watch for a turn (" +
+                             e.what() + ") — a turn during the stream will not be seen");
+            }
+        }
         watchInPlaceDrawing(scanout);
+        return true;
+    }
+
+    /// The captured connector as KMS knows it, for X's layout to recognise
+    /// (X11Layout.h's findX11Output). Empty when the card no longer lists it.
+    input::KmsIdentity scanoutIdentity() const
+    {
+        input::KmsIdentity identity;
+        std::string listError;
+        for (const capture::KmsOutput& out :
+             capture::KmsCapture::listOutputs(m_CardPath, listError)) {
+            if (m_ConnectorId == 0 || out.connectorId != m_ConnectorId) continue;
+            identity.edid = out.edid;
+            identity.connectorId = out.connectorId;
+            identity.x = out.x;
+            identity.y = out.y;
+            identity.width = out.width;
+            identity.height = out.height;
+        }
+        return identity;
+    }
+
+    /// The compositor's transform of the scanout's display, read now
+    /// (CompositorTransform.h). Said once a session when X also reflects it,
+    /// which is not undone.
+    capture::CompositorTransform readPanelTransform()
+    {
+        const capture::CompositorTransform t =
+            capture::readCompositorTransform(m_ScanoutIdentity, m_ConnectorName);
+        if (t.reflectionIgnored && !m_SaidReflection) {
+            m_SaidReflection = true;
+            log::warning("[native] " + m_ConnectorName + " is reflected by X (" + t.source +
+                         ") — its turn is undone, the reflection is not");
+        }
+        return t;
+    }
+
+    /// How often the compositor is asked whether the scanout's display was
+    /// turned (TurnWatch.h): a turned stream is put right within this.
+    static constexpr int kTurnWatchMs = 400;
+
+    /// Whether the scanout's display was turned since its capture started, as
+    /// its watch saw it: the compositor's transform against the one the
+    /// capture stood its pictures upright by. Never waits on the compositor.
+    /// Said in the log when it was.
+    bool displayTurned()
+    {
+        if (!m_Scanout || !m_TurnWatch) return false;
+        capture::CompositorTransform now;
+        if (!m_TurnWatch->take(now)) return false;
+        const capture::Orientation was = m_Scanout->panelTransform();
+        log::info("[native] " + m_ConnectorName + " was turned: " + std::to_string(was.degrees()) +
+                  "° -> " + std::to_string(now.orientation.degrees()) + "° against its panel (" +
+                  now.source + ") — the capture starts over");
         return true;
     }
 
@@ -1456,6 +1567,8 @@ private:
     void releaseCapture(bool locked)
     {
         m_Pipeline.reset();
+        m_TurnWatch.reset();
+        m_Scanout = nullptr;
 #if defined(MW_NATIVE_LINUX_PORTAL)
         m_PortalCapture = nullptr;
         const std::string made = m_OnMutter && m_MadeMonitor ? m_VirtualConnector : std::string();
@@ -1501,7 +1614,13 @@ private:
     /// compositor and a headless host flip, and have none of this to ask.
     void watchInPlaceDrawing(capture::KmsCapture& scanout)
     {
-        const capture::DesktopRect r = scanout.desktopRect();
+        // Over the display's own rectangle of the root. A turned screen's CRTC
+        // scans out X's turned copy of that rectangle, from the copy's origin,
+        // so its place is X's to say (CompositorTransform.h).
+        const capture::DesktopRect r =
+            m_PanelTransform.haveRect && !m_PanelTransform.orientation.upright()
+                ? m_PanelTransform.rect
+                : scanout.desktopRect();
         if (!m_Damage) m_Damage = std::make_shared<capture::X11Damage>();
         std::string why;
         if (!m_Damage->watch(r.left, r.top, r.right, r.bottom, why)) {
@@ -2322,6 +2441,30 @@ private:
             log::info("[native] rate governor: also cuts at " +
                       std::to_string(governor.retransCut()) +
                       " SCTP chunks retransmitted in a thousand (bench retrcut=)");
+        // The relay's shed frames, the climb near the rate that overflowed and
+        // the host's own backlog: the Windows host's rule since 21/10/2026,
+        // here too since DebitRemonte3 (14/11/2026) — a 5G link overflows
+        // without retransmitting, and only the shed frames say so. ovfgood=0
+        // the bench's "before".
+        governor.setOverflowLowersGood(overflowLowersGoodByDefault(m_Config.tuning.overflowGood));
+        if (governor.overflowLowersGood())
+            log::info("[native] rate governor: a frame shed off the send buffer lowers the "
+                      "link's last good rate, the climb near the rate that overflowed goes one "
+                      "step every few seconds, and a send buffer backed up past a second cuts "
+                      "without a report (ovfgood=0 takes all three out)");
+        else
+            log::info("[native] rate governor: shed frames move nothing (bench ovfgood=0)");
+        // The session's account of the link, however the loop ends.
+        struct GovernorSummary
+        {
+            const encode::RateGovernor& g;
+            ~GovernorSummary()
+            {
+                if (g.changes() == 0) return;
+                log::info("[native] rate governor this session: " +
+                          g.summaryLine(steadyNowUs() / 1000));
+            }
+        } governorSummary{governor};
         int baseKbps = governor.targetKbps();
         m_LinkKbps = baseKbps;
         bool boosted = false;
@@ -2334,15 +2477,19 @@ private:
         };
         int cadenceLogged = 0;
         int governorLogged = 0;
+        // Every cut is written, the raises thinned out: the first ten, then
+        // one move in ten (DebitRemonte2, as on Windows).
         auto applyGovernor = [&](const char* why) {
+            const bool cut = governor.targetKbps() < baseKbps;
             baseKbps = governor.targetKbps();
             m_LinkKbps = baseKbps;
             applyBitrate(boosted ? encode::stillBitrateKbps(baseKbps) : baseKbps);
-            if (governorLogged < 10 || governor.changes() % 10 == 0) {
-                governorLogged++;
+            if (cut || governorLogged < 10 || governor.changes() % 10 == 0) {
+                if (!cut) governorLogged++;
                 log::info("[native] link: " + std::string(why) + " — encoding at " +
                           std::to_string(baseKbps) + " kbps of the " +
-                          std::to_string(governor.settingKbps()) + " set");
+                          std::to_string(governor.settingKbps()) + " set" +
+                          (cut ? governor.overflowNote() : std::string()));
             }
         };
         auto closeBurst = [&](const char* how) {
@@ -2445,7 +2592,9 @@ private:
                     if (governor.report(fb, nowMs))
                         applyGovernor(
                             fb.resumed ? "the receiver is back from the background"
-                            : fb.gaps > 0 || fb.evictions > 0                  ? "frames lost"
+                            : fb.gaps > 0 || fb.evictions > 0 ? "frames lost"
+                            : fb.overflows > 0 && governor.overflowLowersGood()
+                                ? "send buffer overflowed"
                             : fb.owdRiseMs >= encode::RateGovernor::kOveruseMs ? "delay rising"
                             : governor.retransCut() > 0 &&
                                     fb.retransPermille >= governor.retransCut()
@@ -2455,6 +2604,12 @@ private:
                 } else if (governor.tick(nowMs)) {
                     applyGovernor("no report from the receiver");
                 }
+                // The host's own look at its send buffer (RateGovernor::backlog).
+                if (governor.backlog(sendBacklogMs(), nowMs))
+                    applyGovernor("send buffer backed up for over a second");
+                encode::RateGovernor::BacklogEpisode ep;
+                if (governor.takeEndedBacklog(ep))
+                    log::info("[native] link: " + governor.drainedLine(ep));
             }
 
             const int64_t sinceRealUs = steadyNowUs() - lastRealUs;
@@ -2566,16 +2721,21 @@ private:
                 reopenPortal = false;
                 portalModeChanged = true;
             }
+            // The scanout's display was turned against its panel, or back (its
+            // watch's word, a flag): a new configuration, taken up as a mode
+            // change is — the capture starts over and stands the new turn
+            // upright, the rest is rebuilt for its size.
+            const bool turned = displayTurned();
 
 #if defined(MW_NATIVE_LINUX_PORTAL)
             followPointerForDmabuf();
 #endif
             capture::KmsFrame fresh;
             const int64_t acquireStartUs = steadyNowUs();
-            const capture::AcquireStatus status = portalModeChanged
-                                                      ? capture::AcquireStatus::Lost
-                                                      : m_Capture->acquire(timeoutMs, fresh);
-            if (m_Config.tuning.clickTrace && !portalModeChanged)
+            const bool lostByCheck = portalModeChanged || turned;
+            const capture::AcquireStatus status =
+                lostByCheck ? capture::AcquireStatus::Lost : m_Capture->acquire(timeoutMs, fresh);
+            if (m_Config.tuning.clickTrace && !lostByCheck)
                 traceCapture(status, fresh, acquireStartUs, steadyNowUs());
 
             if (status != capture::AcquireStatus::Timeout && boosted) {
@@ -3087,6 +3247,17 @@ private:
     /// An X server's damage on the captured display, for the scanout reader
     /// (X11Damage): shared with the capture, which asks it at each vblank.
     std::shared_ptr<capture::X11Damage> m_Damage;
+    /// m_Capture when it is the scanout reader, and how the compositor turned
+    /// the desktop onto its panel when it opened (CompositorTransform.h): what
+    /// the capture stood its pictures upright by. m_TurnWatch asks the
+    /// compositor again on its own thread, and the loop takes its word.
+    capture::KmsCapture* m_Scanout = nullptr;
+    capture::CompositorTransform m_PanelTransform;
+    std::unique_ptr<capture::TurnWatch> m_TurnWatch;
+    /// The scanout's connector as KMS knew it when its capture opened.
+    input::KmsIdentity m_ScanoutIdentity;
+    /// X reflects the display too, which is said once (readPanelTransform).
+    bool m_SaidReflection = false;
 
     /// The bench's click trace (EncoderTuning::clickTrace). Capture thread,
     /// and the input's. Ahead of the sinks, which write to it.
@@ -3253,6 +3424,9 @@ private:
     std::mutex m_LinkMutex;
     LinkFeedback m_LinkFeedback;
     bool m_LinkPending = false;
+    /// The relay's send buffer for the governor — see setSendBacklogProbe.
+    std::mutex m_BacklogProbeMutex;
+    SendBacklogProbe m_SendBacklogProbe;
     encode::LinkOccupancy m_Link;
     int m_LinkKbps = 0;
 

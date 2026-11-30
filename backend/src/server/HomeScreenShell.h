@@ -61,12 +61,117 @@ QString shownMachineName(const QString& machineName, bool signedIn);
 /// opens (only when @p hostId is a rendezvous identifier) — carrying
 /// @p handoffKey in its fragment when there is one — and each icon whose bytes
 /// are given inlined. Returned unchanged if it is not a JSON object.
+///
+/// With @p appLink, an alias of a link straight to one app (server/AppLinks.h),
+/// the address also carries `go=<alias>` in its fragment, and the application's
+/// `id` names it in a query: a shortcut to one app is an application of its
+/// own, not the machine's front door replaced. Without a rendezvous identifier
+/// that address is this origin's own "/". The alias is written only when it has
+/// an alias's shape, and nothing about what it points at is: not its app's
+/// name, not its icon — a manifest is fetched without the session. Such a
+/// manifest names nothing of its own, not even the machine or the edition: its
+/// only names are @p names, the ones the signed-in page that made the icon wrote
+/// into the request (AppIconNames). Nothing is looked up to write them.
+struct AppIconNames;
 QByteArray manifest(const QByteArray& json, const QString& title, const QString& hostId,
-                    const QString& handoffKey, const QByteArray& icon192,
-                    const QByteArray& icon512);
+                    const QString& handoffKey, const QByteArray& icon192, const QByteArray& icon512,
+                    const QString& appLink = QString());
+QByteArray manifest(const QByteArray& json, const QString& title, const QString& hostId,
+                    const QString& handoffKey, const QByteArray& icon192, const QByteArray& icon512,
+                    const QString& appLink, const AppIconNames& names);
 
 /// The shell with @p title as its apple-mobile-web-app-title and @p icon180
 /// inlined as its apple-touch-icon. Anything it does not find is left as it is.
 QByteArray shell(const QByteArray& html, const QString& title, const QByteArray& icon180);
+
+/*
+ * A link straight to one app made into a home-screen icon, off the tunnel
+ * (issue #63). A phone makes the icon from the manifest of the page as it was
+ * loaded, never from one the page points at later; so the page reloads on
+ * "/?icon=<alias>&n=<name>&s=<short name>", and the shell it gets names, from
+ * the start, the manifest that opens the link:
+ * "/manifest.webmanifest?go=<alias>&n=<name>&s=<short name>".
+ *
+ * Both answers depend on the request alone: the alias's shape, and the names
+ * the page wrote — the app, the host and the edition as the icon's name, and
+ * as its short name too unless an icon made before asks for one of its own —
+ * given back as they were. No store is asked, no session
+ * read, no host named, so they tell nobody whether an alias exists, nor what it
+ * opens; whoever learns the name wrote it. Through the tunnel neither applies —
+ * there the page writes that manifest into the service worker's cache, and no
+ * alias ever travels in an address the introduction server could see.
+ */
+
+/// The longest name an icon is given, in code points.
+inline constexpr qsizetype kAppIconNameMax = 64;
+/// Past this many bytes, percent-encoded, a name is not read at all; and past
+/// this many for the two together, neither is.
+inline constexpr qsizetype kAppIconNameQueryMax = 512;
+inline constexpr qsizetype kAppIconNamesQueryMax = 768;
+
+/// @p name when it holds as the name of an icon: not blank, at most
+/// kAppIconNameMax code points, and without a control character, a character
+/// that reorders or hides text, a line or paragraph separator, a byte-order
+/// mark or U+FFFD (an invalid sequence decoded). Empty otherwise: refused whole,
+/// never cleaned.
+QString appIconName(const QString& name);
+
+/// The name a request's `n` asks for, from its value as HttpParser keeps it
+/// (QUrl::PrettyDecoded, a few escapes left in): decoded the rest of the way,
+/// or empty, unread, past kAppIconNameQueryMax bytes once encoded. Still to be
+/// checked by appIconName.
+QString appIconNameAsked(const QString& queryValue);
+
+/// The two names of an icon, each one checked on its own (appIconName): empty
+/// when it does not hold. A short name refused counts as none at all.
+struct AppIconNames
+{
+    QString name;      ///< n: the icon's name, "app - host - edition"
+    QString shortName; ///< s: only an icon made before I63FULL asks for one
+
+    /// The manifest's short_name, the name a phone proposes for the icon: the
+    /// short name when there is one, else the name whole (I63FULL). Never the
+    /// other way round: a short name never stands for the name.
+    QString shown() const;
+};
+
+/// The names a request asks for, from its `n` and `s` as HttpParser keeps them
+/// (appIconNameAsked for each). A key given more than once (@p nRepeated,
+/// @p sRepeated) counts as not given; past kAppIconNamesQueryMax bytes for the
+/// two together, encoded, neither is read.
+AppIconNames appIconNamesAsked(const QString& n, bool nRepeated, const QString& s, bool sRepeated);
+
+/// How a request reached this host, as far as an icon is concerned. Only the
+/// direct way in — one of this host's own listening sockets, where the origin
+/// is the machine — may get the icon's shell and manifest. Every other way —
+/// the tunnel, a TV on plain HTTP, any way in added later — is Elsewhere and
+/// gets the ordinary files. The caller decides in one place, by equality with
+/// its one direct arrival, so that a new way in is Elsewhere until said
+/// otherwise.
+enum class IconReach
+{
+    DirectToHost,
+    Elsewhere
+};
+
+/// Which of the two a request asks for. None unless the request came the
+/// direct way in (@p reach), the alias has an alias's shape, and it asks for the
+/// shell ("/" or "/index.html", with `icon`) or the manifest
+/// ("/manifest.webmanifest", with `go`).
+enum class AppIconPart
+{
+    None,
+    Shell,
+    Manifest
+};
+AppIconPart appIconPart(const QString& path, const QString& icon, const QString& go,
+                        IconReach reach);
+
+/// The shell whose manifest link opens the link to @p alias, and carries each of
+/// @p names that holds (appIconName) as `n` and `s`, percent-encoded: in that
+/// address and nowhere else in the page. Returned unchanged, byte for byte,
+/// when @p alias does not have an alias's shape.
+QByteArray appIconShell(const QByteArray& html, const QString& alias,
+                        const AppIconNames& names = AppIconNames());
 
 } // namespace mw::homescreen

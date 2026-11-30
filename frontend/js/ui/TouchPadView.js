@@ -29,25 +29,71 @@
  * to take it too (`ignoreOutside`). The stream still sees those fingers in the
  * touches of its own events, hence withoutOwnFingers.
  */
-import { PAD, buttonsAt, layoutTouchPad, stickAt } from '../stream/TouchPadState.js';
+import {
+    PAD,
+    buttonsAt,
+    layoutOrientation,
+    layoutTouchPad,
+    stickAt,
+} from '../stream/TouchPadState.js';
 
 /** Fingers down, at most this long, that are a tap of the whole hand. */
 const FOUR_FINGER_TAP_MS = 600;
 
+/**
+ * What each button wears, per pad (TOUCH_PAD_STYLES). The places are an Xbox
+ * pad's whatever the style: the bottom face button is A, Cross or B.
+ */
 const LABELS = {
-    lt: 'LT',
-    lb: 'LB',
-    rt: 'RT',
-    rb: 'RB',
-    a: 'A',
-    b: 'B',
-    x: 'X',
-    y: 'Y',
-    l3: 'L3',
-    r3: 'R3',
-    view: '⧉',
-    menu: '≡',
+    xbox: {
+        lt: 'LT',
+        lb: 'LB',
+        rt: 'RT',
+        rb: 'RB',
+        a: 'A',
+        b: 'B',
+        x: 'X',
+        y: 'Y',
+        l3: 'L3',
+        r3: 'R3',
+        view: '⧉',
+        menu: '≡',
+    },
+    ps: {
+        lt: 'L2',
+        lb: 'L1',
+        rt: 'R2',
+        rb: 'R1',
+        a: '✕',
+        b: '○',
+        x: '□',
+        y: '△',
+        view: '▭',
+        menu: '☰',
+    },
+    switch: {
+        lt: 'ZL',
+        lb: 'L',
+        rt: 'ZR',
+        rb: 'R',
+        a: 'B',
+        b: 'A',
+        x: 'Y',
+        y: 'X',
+        view: '−',
+        menu: '+',
+    },
 };
+
+/**
+ * The label of a button for a pad style, an Xbox pad's where the style keeps it.
+ * @param {string} style one of TOUCH_PAD_STYLES
+ * @param {string} id a control's id
+ */
+export function touchPadLabel(style, id) {
+    const own = LABELS[style] || LABELS.xbox;
+    return own[id] || LABELS.xbox[id] || '';
+}
 
 /** The cross's keys: the button each draws, its place and its arrow. */
 const DPAD_ARMS = [
@@ -69,6 +115,8 @@ export class TouchPadView {
      * @param {HTMLElement} parent the positioned element it covers.
      * @param {import('../stream/TouchPadState.js').TouchPadState} state
      * @param {{ scale?: number, opacity?: number, ignoreOutside?: boolean,
+     *           layout?: {preset: string, landscape: object, portrait: object}|null,
+     *           style?: string,
      *           onChanged?: () => void, onTouch?: () => void,
      *           onFourFingerTap?: () => void, onLaidOut?: () => void }} [options]
      *   `onChanged` is told when a touch event changed what is held, once that
@@ -77,13 +125,18 @@ export class TouchPadView {
      *   `onFourFingerTap`: a tap of four fingers, most of them landing here when
      *   the controller covers the screen.
      *   `onLaidOut`: the controls have just moved, and with them toggleRect.
+     *   `layout`: this viewer's own arrangement (setLayout); the orientation the
+     *   layer has when it is laid out picks which of the two saves applies.
+     *   `style`: the pad whose names the buttons wear (TOUCH_PAD_STYLES).
      */
     constructor(parent, state, options = {}) {
         this._parent = parent;
         this._state = state;
         this._scale = options.scale || 1;
         this._opacity = options.opacity === undefined ? 1 : options.opacity;
+        this._style = options.style || 'xbox';
         this._ignoreOutside = options.ignoreOutside === true;
+        this._layout = options.layout || null;
         this._onChanged = options.onChanged || null;
         this._onTouch = options.onTouch || null;
         this._onFourFingerTap = options.onFourFingerTap || null;
@@ -94,6 +147,7 @@ export class TouchPadView {
         this._gestureMax = 0;
         this._controls = [];
         this._toggle = null;
+        this._lastLayout = null;
         this._rect = null;
         // What the layout was last made for (see relayout).
         this._laidOutFor = '';
@@ -159,6 +213,52 @@ export class TouchPadView {
         return this._toggle;
     }
 
+    /**
+     * The layout the controls were last drawn from (`layoutTouchPad`'s result),
+     * or null before the layer first had a size. The layout editor reads it to
+     * lay its handles over exactly what is on screen.
+     */
+    lastLayout() {
+        return this._lastLayout || null;
+    }
+
+    /**
+     * Take the viewer's own arrangement, or give the controls back to the
+     * layout: the layer lays itself out again at once.
+     * @param {{preset: string, landscape: object, portrait: object}|null} layout
+     */
+    setLayout(layout) {
+        this._layout = layout || null;
+        this._laidOutFor = '';
+        this.relayout();
+    }
+
+    /**
+     * The size, the opacity and the pad style the viewer is trying, in the
+     * layout editor: fractions as in the options, 1 = 100%. Any may be left out.
+     * @param {{ scale?: number, opacity?: number, style?: string }} look
+     */
+    setLook({ scale, opacity, style } = {}) {
+        if (style !== undefined && style !== this._style) {
+            this._style = style;
+            // Only the names change: nothing moves, no finger is let go.
+            if (this._el) {
+                for (const el of this._el.querySelectorAll('.touch-pad-btn')) {
+                    el.textContent = touchPadLabel(style, el.dataset.control);
+                }
+            }
+        }
+        if (opacity !== undefined) {
+            this._opacity = opacity;
+            if (this._el) this._el.style.setProperty('--touch-pad-opacity', String(opacity));
+        }
+        if (scale !== undefined && scale !== this._scale) {
+            this._scale = scale;
+            this._laidOutFor = '';
+            this.relayout();
+        }
+    }
+
     /** Let go of every control: its fingers are forgotten until they come down again. */
     releaseAll() {
         const held = this._fingers.size > 0;
@@ -204,15 +304,27 @@ export class TouchPadView {
         const { width, height } = this._rect;
         if (!width || !height) return;
         const insets = this._insets();
+        const preset = this._layout ? this._layout.preset : 'default';
+        const overrides = this._layout
+            ? this._layout[layoutOrientation(width, height)] || null
+            : null;
         // Asked more often than anything changes, and a finger may be down.
-        const laidOutFor = JSON.stringify([width, height, insets]);
+        const laidOutFor = JSON.stringify([width, height, insets, preset, overrides]);
         if (laidOutFor === this._laidOutFor) return;
         this._laidOutFor = laidOutFor;
         // A rotation under a finger: the controls move, the finger does not.
         this.releaseAll();
-        const layout = layoutTouchPad({ width, height, scale: this._scale, insets });
+        const layout = layoutTouchPad({
+            width,
+            height,
+            scale: this._scale,
+            insets,
+            preset,
+            overrides,
+        });
         this._controls = layout.controls;
         this._toggle = layout.toggle;
+        this._lastLayout = layout;
         this._draw(layout);
         if (this._onLaidOut) this._onLaidOut();
         if (this._onChanged) this._onChanged();
@@ -236,7 +348,7 @@ export class TouchPadView {
         const el = document.createElement('div');
         el.className = 'touch-pad-btn' + (c.r ? ' is-round' : '') + (c.pill ? ' is-pill' : '');
         el.dataset.control = c.id;
-        el.textContent = LABELS[c.id];
+        el.textContent = touchPadLabel(this._style, c.id);
         place(el, c.x, c.y, c.w, c.h);
         this._el.appendChild(el);
         for (const b of c.buttons) this._buttonEls.set(b, el);

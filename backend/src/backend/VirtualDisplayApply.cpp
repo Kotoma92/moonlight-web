@@ -20,7 +20,9 @@
 #include "backend/DriverPackage.h"
 #include "backend/VirtualDisplay.h"
 #include "common/Logger.h"
+#include "common/PrivilegedPlace.h"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
@@ -30,6 +32,7 @@
 #include <QThread>
 
 #include <cstdio>
+#include <iterator>
 #include <optional>
 
 #ifdef Q_OS_WIN
@@ -40,6 +43,7 @@
 #include <devguid.h>
 #include <cfgmgr32.h>
 #include <wincrypt.h>
+#include <wtsapi32.h>
 #include <vector>
 #endif
 
@@ -69,8 +73,14 @@ constexpr int kExitOk = 0;
 constexpr int kExitFailed = 1;
 constexpr int kExitReboot = 3010; // ERROR_SUCCESS_REBOOT_REQUIRED, like a driver installer
 
+/// The largest file this helper reads, in its exchange directory or in the
+/// driver's: a larger one is not what it is looked for.
+constexpr qint64 kMaxFileBytes = 1024 * 1024;
+
 struct Context
 {
+    /// The exchange directory; empty for a request built from the installer's
+    /// verb, which has none: the verdict then goes to stdout and the log only.
     QString dir;
     VirtualDisplay::Request request;
     VirtualDisplay::Result result;
@@ -82,12 +92,18 @@ struct Context
 int finish(Context& ctx)
 {
     const QByteArray json = VirtualDisplay::toJson(ctx.result);
-    QFile f(ctx.dir + QStringLiteral("/result.json"));
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        f.write(json);
-        f.close();
-    } else {
-        Logger::warning(QStringLiteral("[vdisplay-apply] cannot write %1").arg(f.fileName()));
+    if (!ctx.dir.isEmpty()) {
+        // Like every file of the exchange directory: by its name in that
+        // directory, as a regular file (PrivilegedPlace.h, SharedDir).
+        QFile f(ctx.dir + QStringLiteral("/result.json"));
+        QString why;
+        if (mw::place::openShared(f, QIODevice::WriteOnly, &why)) {
+            f.write(json);
+            f.close();
+        } else {
+            Logger::warning(
+                QStringLiteral("[vdisplay-apply] cannot write %1: %2").arg(f.fileName(), why));
+        }
     }
     std::fwrite(json.constData(), 1, size_t(json.size()), stdout);
     std::fflush(stdout);
@@ -357,35 +373,91 @@ void deletePackage()
     SetupDiDestroyDeviceInfoList(set);
 }
 
-/// The modes the record says this project added to another VDD's file.
-QList<VirtualDisplay::AddedMode> readAddedModes()
+// The driver's own directory (its path is the driver's, not ours) is shared
+// with whatever else configures that driver, and an account without
+// administrator rights may write to it. This helper therefore holds it open
+// for the length of one piece of work and reaches its two files by their
+// names in it, as regular files (PrivilegedPlace.h, SharedDir). The directory
+// must belong to SYSTEM or to Administrators.
+
+using DriverDir = mw::place::SharedDir;
+
+QString driverDirPath()
 {
-    QFile f(VirtualDisplay::addedModesPath());
-    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return {};
-    return VirtualDisplay::parseAddedModes(QString::fromUtf8(f.readAll()));
+    return QFileInfo(VirtualDisplay::settingsXmlPath()).absolutePath();
+}
+
+QString settingsName()
+{
+    return QFileInfo(VirtualDisplay::settingsXmlPath()).fileName();
+}
+
+QString addedModesName()
+{
+    return QFileInfo(VirtualDisplay::addedModesPath()).fileName();
+}
+
+/// What to say, and to do, when the driver's directory cannot be used.
+QString driverDirRefusal(const DriverDir& dir)
+{
+    return QStringLiteral("%1 cannot be used: %2. It has to be an ordinary directory that "
+                          "belongs to Administrators or to SYSTEM — delete it, or give it to "
+                          "Administrators, then try again")
+        .arg(QDir::toNativeSeparators(dir.path()), dir.error());
+}
+
+/// A file of that directory as text, the way a QFile opened in text mode
+/// reads it. @p missing: there is no such file.
+std::optional<QString> readText(const DriverDir& dir, const QString& name, QString* why,
+                                bool* missing)
+{
+    std::optional<QByteArray> raw = dir.read(name, kMaxFileBytes, why, missing);
+    if (!raw) return std::nullopt;
+    raw->replace("\r", "");
+    return QString::fromUtf8(*raw);
+}
+
+/// And written the way a QFile opened in text mode writes it.
+bool writeText(const DriverDir& dir, const QString& name, const QString& text, QString* why)
+{
+    QByteArray data = text.toUtf8();
+    data.replace("\n", "\r\n");
+    return dir.write(name, data, why);
+}
+
+/// The modes the record says this project added to another VDD's file.
+QList<VirtualDisplay::AddedMode> readAddedModes(const DriverDir& dir)
+{
+    QString why;
+    bool missing = false;
+    const std::optional<QString> text = readText(dir, addedModesName(), &why, &missing);
+    if (!text) {
+        if (!missing)
+            Logger::warning(QStringLiteral("[vdisplay-apply] cannot read %1: %2")
+                                .arg(VirtualDisplay::addedModesPath(), why));
+        return {};
+    }
+    return VirtualDisplay::parseAddedModes(*text);
 }
 
 /// The record rewritten, or removed when it holds nothing.
-void writeAddedModes(const QList<VirtualDisplay::AddedMode>& modes)
+void writeAddedModes(const DriverDir& dir, const QList<VirtualDisplay::AddedMode>& modes)
 {
-    const QString path = VirtualDisplay::addedModesPath();
     if (modes.isEmpty()) {
-        QFile::remove(path);
+        dir.remove(addedModesName());
         return;
     }
-    QFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-        Logger::warning(QStringLiteral("[vdisplay-apply] cannot write %1").arg(path));
-        return;
-    }
-    f.write(VirtualDisplay::addedModesText(modes).toUtf8());
+    QString why;
+    if (!writeText(dir, addedModesName(), VirtualDisplay::addedModesText(modes), &why))
+        Logger::warning(QStringLiteral("[vdisplay-apply] cannot write %1: %2")
+                            .arg(VirtualDisplay::addedModesPath(), why));
 }
 
 /// @p xml with every mode the record names taken out; @p removed lists them.
-QString withoutAddedModes(const QString& xml, QStringList* removed)
+QString withoutAddedModes(const DriverDir& dir, const QString& xml, QStringList* removed)
 {
     QString out = xml;
-    for (const VirtualDisplay::AddedMode& m : readAddedModes()) {
+    for (const VirtualDisplay::AddedMode& m : readAddedModes(dir)) {
         bool changed = false;
         out =
             VirtualDisplay::settingsWithoutMode(out, m.width, m.height, m.refreshMilliHz, &changed);
@@ -405,26 +477,32 @@ QString withoutAddedModes(const QString& xml, QStringList* removed)
 void forgetAddedModes()
 {
     const QString path = VirtualDisplay::settingsXmlPath();
-    QFile f(path);
-    QString current;
-    if (f.open(QIODevice::ReadOnly | QIODevice::Text)) current = QString::fromUtf8(f.readAll());
-    f.close();
+    const DriverDir dir(driverDirPath(), DriverDir::Owner::System);
+    if (!dir.isOpen()) {
+        // No directory: nothing was added. One that cannot be used: said, and
+        // the record stays, for the next try.
+        if (QFileInfo::exists(dir.path()))
+            Logger::warning(QStringLiteral("[vdisplay-apply] %1").arg(driverDirRefusal(dir)));
+        return;
+    }
+    QString why;
+    bool missing = false;
+    const QString current = readText(dir, settingsName(), &why, &missing).value_or(QString());
     if (!current.isEmpty() && !VirtualDisplay::isOurSettings(current)) {
         QStringList removed;
-        const QString cleaned = withoutAddedModes(current, &removed);
+        const QString cleaned = withoutAddedModes(dir, current, &removed);
         if (!removed.isEmpty()) {
-            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-                Logger::warning(QStringLiteral("[vdisplay-apply] cannot write %1").arg(path));
+            if (!writeText(dir, settingsName(), cleaned, &why)) {
+                Logger::warning(
+                    QStringLiteral("[vdisplay-apply] cannot write %1: %2").arg(path, why));
                 return; // the record stays, for the next try
             }
-            f.write(cleaned.toUtf8());
-            f.close();
             Logger::info(QStringLiteral("[vdisplay-apply] taken out of another VDD's mode list "
                                         "again: %1")
                              .arg(removed.join(QStringLiteral(", "))));
         }
     }
-    writeAddedModes({});
+    writeAddedModes(dir, {});
 }
 
 /// The driver's mode list, holding @p width × @p height ahead of the rest.
@@ -446,13 +524,34 @@ bool writeSettings(int width, int height, int refreshMilliHz, const QString& gpu
     *changed = false;
     const QString path = VirtualDisplay::settingsXmlPath();
     const QString wanted = VirtualDisplay::settingsXml(width, height, refreshMilliHz, gpu);
-    QFile f(path);
-    if (f.exists()) {
-        QString current;
-        if (f.open(QIODevice::ReadOnly | QIODevice::Text)) current = QString::fromUtf8(f.readAll());
-        f.close();
+    // Made when this is the driver's first file, with the access C:\ hands
+    // down, as the driver's own tools expect it.
+    const DriverDir dir(driverDirPath(), DriverDir::Owner::System, /*make=*/true);
+    if (!dir.isOpen()) {
+        *error = driverDirRefusal(dir);
+        return false;
+    }
+    QString why;
+    bool missing = false;
+    const std::optional<QString> read = readText(dir, settingsName(), &why, &missing);
+    if (!read && !missing) {
+        // There, and not a file this reads: it is not replaced unread.
+        *error = QStringLiteral("%1 cannot be read (%2) — left as it is").arg(path, why);
+        return false;
+    }
+    if (read) {
+        const QString current = *read;
         if (current == wanted) return true;
         if (!current.isEmpty() && !VirtualDisplay::isOurSettings(current)) {
+            // Someone else's file is edited only when it reads as the plain
+            // XML a mode can be added to.
+            const QString problem = VirtualDisplay::settingsProblem(current);
+            if (!problem.isEmpty()) {
+                *error = QStringLiteral("%1 is not a settings file a mode can be added to (%2) "
+                                        "— left as it is")
+                             .arg(path, problem);
+                return false;
+            }
             // Someone else's file — an owner's own VDD, or an install of ours
             // from before the marker. It keeps every one of its modes; the
             // client's is added to the list, and nothing else is touched.
@@ -462,7 +561,7 @@ bool writeSettings(int width, int height, int refreshMilliHz, const QString& gpu
             // not come up): the list must not grow from one client to the
             // next — two sizes at 240 Hz and the driver brought nothing up.
             QStringList removed;
-            const QString cleaned = withoutAddedModes(current, &removed);
+            const QString cleaned = withoutAddedModes(dir, current, &removed);
             if (!removed.isEmpty())
                 Logger::info(QStringLiteral("[vdisplay-apply] left by an earlier stream, taken "
                                             "out of another VDD's mode list: %1")
@@ -488,20 +587,18 @@ bool writeSettings(int width, int height, int refreshMilliHz, const QString& gpu
             bool added = false;
             const QString grown =
                 VirtualDisplay::settingsWithMode(cleaned, addW, addH, milli, &added);
-            writeAddedModes(added && sized ? QList<VirtualDisplay::AddedMode>{mode}
-                                           : QList<VirtualDisplay::AddedMode>{});
+            writeAddedModes(dir, added && sized ? QList<VirtualDisplay::AddedMode>{mode}
+                                                : QList<VirtualDisplay::AddedMode>{});
             if (grown == current) {
                 Logger::info(QStringLiteral("[vdisplay-apply] %1 belongs to another VDD — left as "
                                             "it is")
                                  .arg(path));
                 return true;
             }
-            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-                *error = QStringLiteral("cannot write %1").arg(path);
+            if (!writeText(dir, settingsName(), grown, &why)) {
+                *error = QStringLiteral("cannot write %1: %2").arg(path, why);
                 return false;
             }
-            f.write(grown.toUtf8());
-            f.close();
             *changed = true;
             if (added)
                 Logger::info(QStringLiteral("[vdisplay-apply] %1x%2 at %3 Hz added to another "
@@ -513,16 +610,11 @@ bool writeSettings(int width, int height, int refreshMilliHz, const QString& gpu
                                  .arg(path));
             return true;
         }
-    } else if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
-        *error = QStringLiteral("cannot create %1").arg(path);
+    }
+    if (!writeText(dir, settingsName(), wanted, &why)) {
+        *error = QStringLiteral("cannot write %1: %2").arg(path, why);
         return false;
     }
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-        *error = QStringLiteral("cannot write %1").arg(path);
-        return false;
-    }
-    f.write(wanted.toUtf8());
-    f.close();
     *changed = true;
     Logger::info(QStringLiteral("[vdisplay-apply] mode list rewritten with %1x%2 at %3 Hz first, "
                                 "drawn by %4")
@@ -623,7 +715,8 @@ int stageDriver(Context& ctx)
         if (!ok) return failAt(ctx, stage, error);
         if (!othersRemain) {
             deletePackage();
-            QFile::remove(VirtualDisplay::settingsXmlPath());
+            const DriverDir dir(driverDirPath(), DriverDir::Owner::System);
+            if (dir.isOpen()) dir.remove(settingsName());
         } else {
             Logger::info(QStringLiteral(
                 "[vdisplay-apply] another node uses the driver — package and settings kept"));
@@ -865,8 +958,9 @@ bool saveTopology(const Context& ctx, QString* error)
     h.pathSize = sizeof(DISPLAYCONFIG_PATH_INFO);
     h.modeSize = sizeof(DISPLAYCONFIG_MODE_INFO);
     QFile f(topologyPath(ctx));
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        *error = QStringLiteral("cannot write %1").arg(f.fileName());
+    QString why;
+    if (!mw::place::openShared(f, QIODevice::WriteOnly, &why)) {
+        *error = QStringLiteral("cannot write %1: %2").arg(f.fileName(), why);
         return false;
     }
     f.write(reinterpret_cast<const char*>(&h), sizeof(h));
@@ -880,8 +974,9 @@ bool saveTopology(const Context& ctx, QString* error)
 std::optional<Topology> loadTopology(const Context& ctx)
 {
     QFile f(topologyPath(ctx));
-    if (!f.open(QIODevice::ReadOnly)) return std::nullopt;
-    const QByteArray raw = f.readAll();
+    if (!mw::place::openShared(f, QIODevice::ReadOnly) || f.size() > kMaxFileBytes)
+        return std::nullopt;
+    const QByteArray raw = f.read(kMaxFileBytes);
     TopologyHeader h{};
     if (raw.size() < qsizetype(sizeof(h))) return std::nullopt;
     memcpy(&h, raw.constData(), sizeof(h));
@@ -1235,14 +1330,63 @@ bool makePrimary(const QString& devicePath, bool save, QString* error)
         save, error);
 }
 
-/// Every display but ours at @p devicePath off (Request::exclusive), never
-/// saved (VirtualDisplay::savesLayout): Windows' database keeps them on, and
-/// replays that the moment ours goes, whoever switches it off.
+/// Every display but the one at @p devicePath off (Request::exclusive, and
+/// KeepOnly), never saved (VirtualDisplay::savesLayout): Windows' database
+/// keeps them on, and replays that the moment ours goes, whoever switches it
+/// off. The one kept is moved to (0, 0) in the same change, every source with
+/// it (VirtualDisplay::movedToOrigin): a layout with no display there is
+/// refused, and one of the PC's own displays left of the primary is at
+/// (-width, 0). Ours is the primary already (makePrimary), and stays put.
 /// @return how many went off; -1 on failure.
 int keepOnlyOurs(const QString& devicePath, QString* error)
 {
     int off = 0;
     const bool ok = applyDisplayConfig(
+        [&](std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
+            std::vector<DISPLAYCONFIG_MODE_INFO>& modes, QString* err) {
+            const int ours = pathIndexFor(paths, devicePath);
+            if (ours < 0) {
+                *err = QStringLiteral("the display is not in the active configuration");
+                return false;
+            }
+            const UINT32 src = paths[size_t(ours)].sourceInfo.modeInfoIdx;
+            if (src == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || src >= modes.size() ||
+                modes[src].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                *err = QStringLiteral("the display has no source mode");
+                return false;
+            }
+            QList<QPoint> origins;
+            QList<size_t> sources;
+            int kept = -1;
+            for (size_t i = 0; i < modes.size(); ++i) {
+                if (modes[i].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+                if (i == src) kept = int(origins.size());
+                const POINTL at = modes[i].sourceMode.position;
+                origins.append(QPoint(int(at.x), int(at.y)));
+                sources.append(i);
+            }
+            const std::optional<QList<QPoint>> moved = VirtualDisplay::movedToOrigin(origins, kept);
+            if (!moved) {
+                *err = QStringLiteral("the display cannot be moved to the desktop's origin");
+                return false;
+            }
+            for (int i = 0; i < sources.size(); ++i) {
+                modes[sources.at(i)].sourceMode.position.x = LONG(moved->at(i).x());
+                modes[sources.at(i)].sourceMode.position.y = LONG(moved->at(i).y());
+            }
+            off = int(paths.size()) - 1;
+            paths = {paths[size_t(ours)]};
+            return true;
+        },
+        VirtualDisplay::savesLayout(VirtualDisplay::LayoutStep::Exclusive, true), error);
+    return ok ? off : -1;
+}
+
+/// Every active display but ours (@p devicePath) kept: ours off the desktop,
+/// its node left alone, never saved to Windows' database.
+bool detachOurs(const QString& devicePath, QString* error)
+{
+    return applyDisplayConfig(
         [&](std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
             std::vector<DISPLAYCONFIG_MODE_INFO>& modes, QString* err) {
             Q_UNUSED(modes);
@@ -1251,12 +1395,14 @@ int keepOnlyOurs(const QString& devicePath, QString* error)
                 *err = QStringLiteral("the display is not in the active configuration");
                 return false;
             }
-            off = int(paths.size()) - 1;
-            paths = {paths[size_t(ours)]};
+            if (paths.size() < 2) {
+                *err = QStringLiteral("it is the only display on");
+                return false;
+            }
+            paths.erase(paths.begin() + ours);
             return true;
         },
-        VirtualDisplay::savesLayout(VirtualDisplay::LayoutStep::Exclusive, true), error);
-    return ok ? off : -1;
+        /*save=*/false, error);
 }
 
 /// The other displays are off for an exclusive stream (keepOnlyOurs): a
@@ -1273,18 +1419,320 @@ bool othersOff(const Context& ctx)
     return QFile::exists(othersOffPath(ctx));
 }
 
-void setOthersOff(const Context& ctx, bool off)
+/// @p kept: what stays on, ours (VirtualDisplay::keptOurs) or a real
+/// display's device path (KeepOnly). The marker says it, so that the way
+/// back — the stream's end, the guard — knows which one it is.
+void setOthersOff(const Context& ctx, bool off, const QString& kept = VirtualDisplay::keptOurs())
 {
     if (!off) {
-        QFile::remove(othersOffPath(ctx));
+        mw::place::removeShared(othersOffPath(ctx));
         return;
     }
     QFile f(othersOffPath(ctx));
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
-        Logger::warning(QStringLiteral("[vdisplay-apply] cannot write %1").arg(f.fileName()));
+    QString why;
+    if (!mw::place::openShared(f, QIODevice::WriteOnly, &why)) {
+        Logger::warning(
+            QStringLiteral("[vdisplay-apply] cannot write %1: %2").arg(f.fileName(), why));
+        return;
+    }
+    f.write(VirtualDisplay::othersOffMarker(kept));
+    f.close();
+}
+
+/// The marker as the helper reads it: there or not, and what it names when
+/// it parses (VirtualDisplay::parseOthersOffMarker); a marker that is there
+/// and does not parse names nothing.
+struct Marker
+{
+    bool present = false;
+    std::optional<QString> kept;
+};
+
+Marker readMarker(const Context& ctx)
+{
+    Marker m;
+    QFile f;
+    QString why;
+    bool missing = false;
+    const bool opened = mw::place::SharedDir(ctx.dir).open(
+        f, QFileInfo(othersOffPath(ctx)).fileName(), QIODevice::ReadOnly, &why, &missing);
+    // There but refused (a link, a directory) still counts as there: the
+    // way back then takes Windows' extended layout, and nothing is kept.
+    m.present = opened || !missing;
+    constexpr qint64 kMaxMarkerBytes = 4096;
+    if (!opened || f.size() > kMaxMarkerBytes) return m;
+    m.kept = VirtualDisplay::parseOthersOffMarker(f.read(kMaxMarkerBytes));
+    return m;
+}
+
+QString exclusiveWantedPath(const Context& ctx)
+{
+    return ctx.dir + QStringLiteral("/exclusive-wanted.json");
+}
+
+std::optional<VirtualDisplay::ExclusiveWanted> readExclusiveWanted(const Context& ctx)
+{
+    QFile f(exclusiveWantedPath(ctx));
+    if (!mw::place::openShared(f, QIODevice::ReadOnly)) return std::nullopt;
+    constexpr qint64 kMaxWantedBytes = 4096;
+    if (f.size() > kMaxWantedBytes) return std::nullopt;
+    return VirtualDisplay::parseExclusiveWanted(f.read(kMaxWantedBytes));
+}
+
+bool writeExclusiveWanted(const Context& ctx, const VirtualDisplay::ExclusiveWanted& wanted)
+{
+    QFile f(exclusiveWantedPath(ctx));
+    QString why;
+    if (!mw::place::openShared(f, QIODevice::WriteOnly, &why)) {
+        Logger::warning(
+            QStringLiteral("[vdisplay-apply] cannot write %1: %2").arg(f.fileName(), why));
+        return false;
+    }
+    f.write(VirtualDisplay::toJson(wanted));
+    return true;
+}
+
+bool isAccessDeniedError(const QString& error)
+{
+    return error.contains(QLatin1String("0x00000005"), Qt::CaseInsensitive);
+}
+
+QStringList activeDevicePaths()
+{
+    QStringList paths;
+    for (const ActivePath& p : activePaths())
+        paths.append(p.devicePath);
+    return paths;
+}
+
+/// Serializes exclusive-display file/CCD changes between stageMode and vdisplay-guard.
+struct ExclusiveLock
+{
+    HANDLE mutex = nullptr;
+    bool locked = false;
+
+    explicit ExclusiveLock(DWORD waitMs = 5000)
+    {
+        const auto m = QStringLiteral("Local\\%1 exclusive-op").arg(VirtualDisplay::displayName());
+        const std::wstring name = m.toStdWString();
+        mutex = CreateMutexW(nullptr, FALSE, name.c_str());
+        if (mutex) {
+            const DWORD w = WaitForSingleObject(mutex, waitMs);
+            locked = w == WAIT_OBJECT_0 || w == WAIT_ABANDONED;
+        }
+    }
+
+    ~ExclusiveLock()
+    {
+        if (locked && mutex) ReleaseMutex(mutex);
+        if (mutex) CloseHandle(mutex);
+    }
+
+    ExclusiveLock(const ExclusiveLock&) = delete;
+    ExclusiveLock& operator=(const ExclusiveLock&) = delete;
+};
+
+bool applyModeWithFallbacks(const ActivePath& target, int wantW, int wantH, int wantMilli,
+                            bool saveMode, const char* tag, bool* accessDenied = nullptr)
+{
+    QString error;
+    if (setMode(target.devicePath, wantW, wantH, wantMilli, saveMode, &error)) {
+        Logger::info(QStringLiteral("[%1] %2 set to %3x%4@%5")
+                         .arg(QLatin1String(tag), target.gdiName)
+                         .arg(wantW)
+                         .arg(wantH)
+                         .arg(VirtualDisplay::rateText(wantMilli)));
+        return true;
+    }
+    Logger::warning(QStringLiteral("[%1] mode %2x%3@%4 refused on %5: %6")
+                        .arg(QLatin1String(tag))
+                        .arg(wantW)
+                        .arg(wantH)
+                        .arg(VirtualDisplay::rateText(wantMilli), target.gdiName, error));
+    if (isAccessDeniedError(error)) {
+        if (accessDenied) *accessDenied = true;
+        return false;
+    }
+    const struct
+    {
+        int w, h, milli;
+    } fallbacks[] = {{VirtualDisplay::kWidth, VirtualDisplay::kHeight, wantMilli},
+                     {VirtualDisplay::kWidth, VirtualDisplay::kHeight,
+                      VirtualDisplay::kRateMax * VirtualDisplay::kMilliHz},
+                     {VirtualDisplay::kWidth, VirtualDisplay::kHeight,
+                      VirtualDisplay::kRefreshHz * VirtualDisplay::kMilliHz}};
+    for (const auto& f : fallbacks) {
+        if (f.w == wantW && f.h == wantH && f.milli == wantMilli) continue;
+        QString again;
+        if (!setMode(target.devicePath, f.w, f.h, f.milli, saveMode, &again)) {
+            if (isAccessDeniedError(again)) {
+                if (accessDenied) *accessDenied = true;
+                return false;
+            }
+            continue;
+        }
+        Logger::info(QStringLiteral("[%1] %2 fell back to %3x%4@%5")
+                         .arg(QLatin1String(tag), target.gdiName)
+                         .arg(f.w)
+                         .arg(f.h)
+                         .arg(VirtualDisplay::rateText(f.milli)));
+        return true;
+    }
+    return false;
 }
 
 // ── Stage "snapshot": the desktop half that runs before the node goes on ──
+
+/// The server that asked (Request::server) is alive, is the very process
+/// that wrote that creation time, and runs an executable of our name. Not a
+/// boundary — any process of this user may change the display layout itself
+/// — but no stray file turns the screens off without a server behind it.
+bool askedByServer(const QString& server)
+{
+    const auto id = VirtualDisplay::parseServerId(server);
+    if (!id) return false;
+    HANDLE proc =
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, DWORD(id->first));
+    if (!proc) return false;
+    bool ok = false;
+    FILETIME c{}, e{}, k{}, u{};
+    if (GetProcessTimes(proc, &c, &e, &k, &u) &&
+        ((quint64(c.dwHighDateTime) << 32) | quint64(c.dwLowDateTime)) == id->second &&
+        WaitForSingleObject(proc, 0) == WAIT_TIMEOUT) {
+        wchar_t image[MAX_PATH * 2] = {};
+        DWORD n = DWORD(std::size(image));
+        if (QueryFullProcessImageNameW(proc, 0, image, &n)) {
+            // The very executable, by its full canonical path: none on
+            // either side refuses.
+            const QString theirs =
+                QFileInfo(QString::fromWCharArray(image, int(n))).canonicalFilePath();
+            const QString ours =
+                QFileInfo(QCoreApplication::applicationFilePath()).canonicalFilePath();
+            ok = !theirs.isEmpty() && !ours.isEmpty() &&
+                 theirs.compare(ours, Qt::CaseInsensitive) == 0;
+        }
+    }
+    CloseHandle(proc);
+    return ok;
+}
+
+/// KeepOnly: an owner streams one of the PC's own displays, and every other
+/// one goes off until RestoreLayout (VDEXCLALL, 16/11/2026). The layout with
+/// all of them on is saved first, the marker names the display kept, and the
+/// change itself is never saved to Windows' database (savesLayout): a reboot
+/// mid-stream comes back with every display on.
+int keepOnly(Context& ctx)
+{
+    const QString stage = QStringLiteral("mode");
+    if (!askedByServer(ctx.request.server))
+        return failAt(ctx, stage, QStringLiteral("no live server asked for it"));
+    const QString& path = ctx.request.keepDevicePath;
+    QStringList active;
+    for (const ActivePath& p : activePaths())
+        active << p.devicePath;
+    if (!VirtualDisplay::devicePathAmong(path, active)) {
+        // Never the path itself in the log: the request's word, not ours.
+        Logger::warning(QStringLiteral("[vdisplay-apply] keep only: the display named is not "
+                                       "an active one — nothing changed"));
+        return failAt(ctx, stage, QStringLiteral("the display is not an active one"));
+    }
+    // Ours on (a stream on it, or its grace): its own layout from before is
+    // the one saved, and turning it off from here would leave its way back
+    // with a layout that is not its own.
+    if (findOurTarget()) return failAt(ctx, stage, QStringLiteral("the virtual display is on"));
+    const Marker m = readMarker(ctx);
+    switch (VirtualDisplay::keepStep(m.present, m.kept, path)) {
+    case VirtualDisplay::KeepStep::Already:
+        ctx.result.ok = true;
+        ctx.result.stage = QStringLiteral("done");
+        return finish(ctx);
+    case VirtualDisplay::KeepStep::Refuse:
+        return failAt(ctx, stage,
+                      QStringLiteral("the other displays are already off for "
+                                     "another stream"));
+    case VirtualDisplay::KeepStep::Apply: break;
+    }
+    QString error;
+    if (saveTopology(ctx, &error)) {
+        Logger::info(QStringLiteral("[vdisplay-apply] display layout saved"));
+    } else {
+        // Without it the way back is Windows' own extended layout.
+        mw::place::removeShared(topologyPath(ctx));
+        Logger::warning(QStringLiteral("[vdisplay-apply] display layout not saved: %1").arg(error));
+    }
+    // The marker first: a crash between the two leaves a marker with the
+    // displays on, and the way back then only puts them as they are.
+    setOthersOff(ctx, true, path);
+    const int n = keepOnlyOurs(path, &error);
+    if (n < 0) {
+        setOthersOff(ctx, false);
+        mw::place::removeShared(topologyPath(ctx));
+        return failAt(ctx, stage, QStringLiteral("the others stay on: %1").arg(error));
+    }
+    Logger::info(QStringLiteral("[vdisplay-apply] keep only: %1 other display(s) off").arg(n));
+    ctx.result.ok = true;
+    ctx.result.stage = QStringLiteral("done");
+    return finish(ctx);
+}
+
+/// RestoreLayout: the displays a stream turned off back on, as they were,
+/// whichever display it kept, our node left alone. Also the guard's way back
+/// when the server is gone, and a server's at start when a marker was left.
+/// A layout that will not load, or names a display gone, gives Windows' own
+/// extended layout; never half of one.
+int restoreLayout(Context& ctx)
+{
+    ExclusiveLock lock;
+    mw::place::removeShared(exclusiveWantedPath(ctx));
+    const QString stage = QStringLiteral("mode");
+    if (!readMarker(ctx).present) {
+        ctx.result.ok = true;
+        ctx.result.stage = QStringLiteral("done");
+        return finish(ctx);
+    }
+    const Marker marker = readMarker(ctx);
+    const bool markerOurs = marker.kept && *marker.kept == VirtualDisplay::keptOurs();
+    bool back = false;
+    bool applied = false;
+    if (const auto saved = loadTopology(ctx); saved && topologyStillAttached(*saved)) {
+        QString error;
+        back = applyTopology(*saved, &error);
+        applied = back;
+        if (back)
+            Logger::info(QStringLiteral("[vdisplay-apply] display layout restored"));
+        else
+            Logger::warning(
+                QStringLiteral("[vdisplay-apply] display layout not restored: %1").arg(error));
+    }
+    if (!back) {
+        const LONG rc = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+        if (rc != ERROR_SUCCESS)
+            return failAt(
+                ctx, stage,
+                QStringLiteral("the other displays not back on: %1").arg(lastErrorText(DWORD(rc))));
+        Logger::info(QStringLiteral("[vdisplay-apply] the other displays back on, as Windows "
+                                    "extends them"));
+    }
+    // An exclusive stream of ours, its server gone: Windows' extended layout
+    // lights ours up beside the others. It goes off the desktop again — the
+    // node left as it is, never saved (R1).
+    if (const auto ours = findOurTarget();
+        VirtualDisplay::detachOursAfterRestore(markerOurs, applied, ours.has_value())) {
+        QString error;
+        if (detachOurs(ours->devicePath, &error))
+            Logger::info(QStringLiteral("[vdisplay-apply] the virtual display taken off the "
+                                        "desktop"));
+        else
+            Logger::warning(
+                QStringLiteral("[vdisplay-apply] the virtual display stays on the desktop: %1")
+                    .arg(error));
+    }
+    mw::place::removeShared(topologyPath(ctx));
+    setOthersOff(ctx, false);
+    ctx.result.ok = true;
+    ctx.result.stage = QStringLiteral("done");
+    return finish(ctx);
+}
 
 int stageSnapshot(Context& ctx)
 {
@@ -1293,6 +1741,12 @@ int stageSnapshot(Context& ctx)
     ctx.result.stage = QStringLiteral("snapshot");
     if (ctx.request.action != Action::Activate) return kExitOk;
     QString error;
+    // One exclusive at a time: with a real display's stream keeping only its
+    // own, ours coming on would take that one's place (VDEXCLALL).
+    if (const Marker m = readMarker(ctx);
+        m.present && m.kept && *m.kept != VirtualDisplay::keptOurs())
+        return failAt(ctx, QStringLiteral("snapshot"),
+                      QStringLiteral("the other displays are off for another display's stream"));
     if (othersOff(ctx)) {
         // A new mode for an exclusive stream's display: what is active is ours
         // alone, and the layout to come back to is the one already saved.
@@ -1309,7 +1763,7 @@ int stageSnapshot(Context& ctx)
         Logger::info(QStringLiteral("[vdisplay-apply] display layout saved"));
     } else {
         // Not fatal: the primary alone is restored then (the way back below).
-        QFile::remove(topologyPath(ctx));
+        mw::place::removeShared(topologyPath(ctx));
         Logger::warning(QStringLiteral("[vdisplay-apply] display layout not saved: %1").arg(error));
     }
     return kExitOk;
@@ -1321,6 +1775,8 @@ int stageMode(Context& ctx)
     const QString stage = QStringLiteral("mode");
 
     if (ctx.request.action == Action::Deactivate) {
+        ExclusiveLock lock;
+        mw::place::removeShared(exclusiveWantedPath(ctx));
         ctx.result.ok = true;
         ctx.result.stage = stage;
         const bool wereOff = othersOff(ctx);
@@ -1335,14 +1791,14 @@ int stageMode(Context& ctx)
                     "gone — restoring the primary only"));
             } else if (applyTopology(*saved, &error)) {
                 Logger::info(QStringLiteral("[vdisplay-apply] display layout restored"));
-                QFile::remove(topologyPath(ctx));
+                mw::place::removeShared(topologyPath(ctx));
                 setOthersOff(ctx, false);
                 return kExitOk; // the driver stage (disable) follows
             } else {
                 Logger::warning(
                     QStringLiteral("[vdisplay-apply] display layout not restored: %1").arg(error));
             }
-            QFile::remove(topologyPath(ctx));
+            mw::place::removeShared(topologyPath(ctx));
         }
         if (wereOff) {
             // An exclusive stream's displays, without the layout to put them
@@ -1386,6 +1842,8 @@ int stageMode(Context& ctx)
     // displays back, ours keeping its mode and the primary role, the node left
     // alone. The guests' capture restarts on its own, as for any display change.
     if (ctx.request.action == Action::OthersBack) {
+        ExclusiveLock lock;
+        mw::place::removeShared(exclusiveWantedPath(ctx));
         if (othersOff(ctx)) {
             const auto target = findOurTarget();
             if (!target) return failAt(ctx, stage, QStringLiteral("the display is not on"));
@@ -1421,6 +1879,8 @@ int stageMode(Context& ctx)
         ctx.result.stage = QStringLiteral("done");
         return finish(ctx);
     }
+    if (ctx.request.action == Action::KeepOnly) return keepOnly(ctx);
+    if (ctx.request.action == Action::RestoreLayout) return restoreLayout(ctx);
     if (ctx.request.action != Action::Activate) {
         ctx.result.ok = true;
         ctx.result.stage = QStringLiteral("done");
@@ -1534,43 +1994,8 @@ int stageMode(Context& ctx)
     if (!VirtualDisplay::normaliseRate(wantMilli))
         wantMilli = VirtualDisplay::kRefreshHz * VirtualDisplay::kMilliHz;
     const bool saveMode = savesLayout(LayoutStep::Mode, off);
-    if (setMode(target->devicePath, wantW, wantH, wantMilli, saveMode, &error)) {
-        Logger::info(QStringLiteral("[vdisplay-apply] %1 set to %2x%3@%4")
-                         .arg(target->gdiName)
-                         .arg(wantW)
-                         .arg(wantH)
-                         .arg(VirtualDisplay::rateText(wantMilli)));
-    } else {
-        // Not fatal: the display exists and streams at whatever mode it has.
-        Logger::warning(QStringLiteral("[vdisplay-apply] mode %1x%2@%3 refused on %4: %5")
-                            .arg(wantW)
-                            .arg(wantH)
-                            .arg(VirtualDisplay::rateText(wantMilli))
-                            .arg(target->gdiName, error));
-        // The size first — a rate the client's screen runs at is worth more
-        // than its shape — then the product's own rate (a rate matched to the
-        // client's screen that the driver did not take), then the default
-        // mode entirely.
-        const struct
-        {
-            int w, h, milli;
-        } fallbacks[] = {{VirtualDisplay::kWidth, VirtualDisplay::kHeight, wantMilli},
-                         {VirtualDisplay::kWidth, VirtualDisplay::kHeight,
-                          VirtualDisplay::kRateMax * VirtualDisplay::kMilliHz},
-                         {VirtualDisplay::kWidth, VirtualDisplay::kHeight,
-                          VirtualDisplay::kRefreshHz * VirtualDisplay::kMilliHz}};
-        for (const auto& f : fallbacks) {
-            if (f.w == wantW && f.h == wantH && f.milli == wantMilli) continue;
-            QString again;
-            if (!setMode(target->devicePath, f.w, f.h, f.milli, saveMode, &again)) continue;
-            Logger::info(QStringLiteral("[vdisplay-apply] %1 fell back to %2x%3@%4")
-                             .arg(target->gdiName)
-                             .arg(f.w)
-                             .arg(f.h)
-                             .arg(VirtualDisplay::rateText(f.milli)));
-            break;
-        }
-    }
+    const bool modeOk =
+        applyModeWithFallbacks(*target, wantW, wantH, wantMilli, saveMode, "vdisplay-apply");
 
     // SDR: the same call scripts/Set-DisplayHdr.ps1 makes. The target ids may
     // have moved with the mode change, so look the display up again. HDR
@@ -1591,32 +2016,56 @@ int stageMode(Context& ctx)
     else if (hdr)
         Logger::info(QStringLiteral("[vdisplay-apply] HDR left on for a bench (MW_BENCH_VD_HDR)"));
 
+    bool primaryOk = true;
     if (ctx.request.benchSecondary)
         Logger::info(QStringLiteral("[vdisplay-apply] the primary display keeps its role, "
                                     "for a bench (MW_BENCH_VD_SECONDARY)"));
-    else if (!makePrimary(target->devicePath, savesLayout(LayoutStep::Primary, off), &error))
+    else if (!makePrimary(target->devicePath, savesLayout(LayoutStep::Primary, off), &error)) {
+        primaryOk = false;
         Logger::warning(QStringLiteral("[vdisplay-apply] not made primary: %1").arg(error));
+    }
 
     // Last, and never saved: every change above has been, with the other
     // displays on — the layout Windows replays whatever ends the stream.
-    if (ctx.request.exclusive && !off) {
-        // The marker first: a crash between the two leaves a marker with the
-        // displays on, which only spares a save.
-        setOthersOff(ctx, true);
-        const int n = keepOnlyOurs(target->devicePath, &error);
-        off = VirtualDisplay::othersOffAfter(LayoutStep::Exclusive, off, n >= 0);
-        if (n >= 0)
-            Logger::info(
-                QStringLiteral("[vdisplay-apply] exclusive: %1 other display(s) off").arg(n));
-        else
-            Logger::warning(
-                QStringLiteral("[vdisplay-apply] exclusive: the others stay on: %1").arg(error));
-        if (!off) setOthersOff(ctx, false);
-    } else if (off) {
-        // The layout from before could not be imposed again: the others stay
-        // off until the stream ends, whatever the option says now.
-        Logger::info(QStringLiteral("[vdisplay-apply] the other displays stay off until the "
-                                    "stream ends"));
+    if (ctx.request.exclusive) {
+        ExclusiveLock lock;
+        VirtualDisplay::ExclusiveWanted wanted;
+        wanted.width = wantW;
+        wanted.height = wantH;
+        wanted.refreshMilliHz = wantMilli;
+        wanted.benchSecondary = ctx.request.benchSecondary;
+        wanted.modePending = !modeOk || !primaryOk;
+        writeExclusiveWanted(ctx, wanted);
+
+        const bool otherActive =
+            VirtualDisplay::hasOtherActiveDisplays(activeDevicePaths(), target->devicePath);
+        if (!off || otherActive) {
+            // The marker first: a crash between the two leaves a marker with
+            // the displays on, which only spares a save.
+            setOthersOff(ctx, true);
+            const int n = keepOnlyOurs(target->devicePath, &error);
+            off = VirtualDisplay::othersOffAfter(LayoutStep::Exclusive, off, n >= 0);
+            if (n >= 0) {
+                Logger::info(
+                    QStringLiteral("[vdisplay-apply] exclusive: %1 other display(s) off").arg(n));
+            } else {
+                const auto msg = QStringLiteral("[vdisplay-apply] others stay on: %1").arg(error);
+                Logger::warning(msg);
+            }
+            if (!off) setOthersOff(ctx, false);
+        } else {
+            Logger::info(QStringLiteral(
+                "[vdisplay-apply] the other displays stay off until the stream ends"));
+        }
+    } else {
+        ExclusiveLock lock;
+        mw::place::removeShared(exclusiveWantedPath(ctx));
+        if (off) {
+            // The layout from before could not be imposed again: the others stay
+            // off until the stream ends, whatever the option says now.
+            Logger::info(QStringLiteral("[vdisplay-apply] the other displays stay off until the "
+                                        "stream ends"));
+        }
     }
 
     ctx.result.ok = true;
@@ -1624,24 +2073,199 @@ int stageMode(Context& ctx)
     return finish(ctx);
 }
 
+struct GuardWindowState
+{
+    bool sessionUnlocked = false;
+    bool sessionLocked = false;
+};
+
+LRESULT CALLBACK guardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        if (cs) {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        }
+        return TRUE;
+    }
+    auto* st = reinterpret_cast<GuardWindowState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (st && msg == WM_WTSSESSION_CHANGE) {
+        if (wParam == WTS_SESSION_UNLOCK) {
+            st->sessionUnlocked = true;
+            st->sessionLocked = false;
+        } else if (wParam == WTS_SESSION_LOCK) {
+            st->sessionLocked = true;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+/// Hidden top-level window so Windows delivers WM_DISPLAYCHANGE and
+/// WM_WTSSESSION_CHANGE (HWND_MESSAGE receives neither) to guard().
+struct GuardWindow
+{
+    HWND hwnd = nullptr;
+    ATOM cls = 0;
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    bool wtsRegistered = false;
+    GuardWindowState state;
+
+    GuardWindow()
+    {
+        const std::wstring clsW = QStringLiteral("MoonlightWebVDisplayGuard_%1")
+                                      .arg(GetCurrentProcessId())
+                                      .toStdWString();
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &guardWndProc;
+        wc.hInstance = inst;
+        wc.lpszClassName = clsW.c_str();
+        cls = RegisterClassExW(&wc);
+        if (!cls) return;
+        hwnd = CreateWindowExW(0, MAKEINTATOM(cls), L"", WS_POPUP, -32000, -32000, 1, 1, nullptr,
+                               nullptr, inst, &state);
+        if (hwnd) {
+            wtsRegistered = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != FALSE;
+        }
+    }
+
+    ~GuardWindow()
+    {
+        if (wtsRegistered && hwnd) WTSUnRegisterSessionNotification(hwnd);
+        if (hwnd) DestroyWindow(hwnd);
+        if (cls) UnregisterClassW(MAKEINTATOM(cls), inst);
+    }
+
+    void pump()
+    {
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    GuardWindow(const GuardWindow&) = delete;
+    GuardWindow& operator=(const GuardWindow&) = delete;
+};
+
+void guardEnforceStep(Context& ctx, bool* accessDenied, bool* didWork)
+{
+    *accessDenied = false;
+    *didWork = false;
+    ExclusiveLock lock(200);
+    if (!lock.locked) return;
+    auto wanted = readExclusiveWanted(ctx);
+    if (!wanted) return;
+    auto target = findOurTarget();
+    if (!target) return;
+
+    bool otherActive =
+        VirtualDisplay::hasOtherActiveDisplays(activeDevicePaths(), target->devicePath);
+    if (!wanted->modePending && !otherActive) return;
+
+    bool off = othersOff(ctx);
+    if (wanted->modePending) {
+        int wantW = wanted->width, wantH = wanted->height;
+        if (!VirtualDisplay::normaliseMode(wantW, wantH)) {
+            wantW = VirtualDisplay::kWidth;
+            wantH = VirtualDisplay::kHeight;
+        }
+        int wantMilli = wanted->refreshMilliHz;
+        if (!VirtualDisplay::normaliseRate(wantMilli))
+            wantMilli = VirtualDisplay::kRefreshHz * VirtualDisplay::kMilliHz;
+
+        *didWork = true;
+        const bool saveMode = VirtualDisplay::savesLayout(VirtualDisplay::LayoutStep::Mode, off);
+        bool denied = false;
+        applyModeWithFallbacks(*target, wantW, wantH, wantMilli, saveMode, "vdisplay-guard",
+                               &denied);
+        if (auto again = findOurTarget()) target = again;
+        if (!wanted->benchSecondary) {
+            QString err;
+            if (!makePrimary(target->devicePath,
+                             VirtualDisplay::savesLayout(VirtualDisplay::LayoutStep::Primary, off),
+                             &err)) {
+                if (isAccessDeniedError(err)) denied = true;
+                Logger::warning(QStringLiteral("[vdisplay-guard] not made primary: %1").arg(err));
+            }
+        }
+        if (denied) {
+            *accessDenied = true;
+            return;
+        }
+        wanted->modePending = false;
+        writeExclusiveWanted(ctx, *wanted);
+        if (auto again = findOurTarget()) target = again;
+        otherActive =
+            VirtualDisplay::hasOtherActiveDisplays(activeDevicePaths(), target->devicePath);
+    }
+
+    if (otherActive) {
+        *didWork = true;
+        QString err;
+        setOthersOff(ctx, true);
+        const int n = keepOnlyOurs(target->devicePath, &err);
+        off = VirtualDisplay::othersOffAfter(VirtualDisplay::LayoutStep::Exclusive, off, n >= 0);
+        if (n >= 0) {
+            Logger::info(
+                QStringLiteral("[vdisplay-guard] exclusive: %1 re-attached display(s) off").arg(n));
+        } else {
+            if (isAccessDeniedError(err)) *accessDenied = true;
+            Logger::warning(
+                QStringLiteral("[vdisplay-guard] exclusive: the others stay on: %1").arg(err));
+        }
+        if (!off) setOthersOff(ctx, false);
+    }
+}
+
 #endif // Q_OS_WIN
 
 } // namespace
 
-int run(const QString& stageArg, const QString& dirArg)
+int run(const QString& stageArg, const QString& dirArg, const std::optional<QString>& verbArg)
 {
     Context ctx;
-    ctx.dir = dirArg.isEmpty() ? VirtualDisplay::stagingDir() : QDir::fromNativeSeparators(dirArg);
     const QString stage = stageArg.isEmpty() ? QStringLiteral("all") : stageArg;
-
-    QFile req(ctx.dir + QStringLiteral("/request.json"));
-    if (!req.open(QIODevice::ReadOnly))
-        return failAt(ctx, QStringLiteral("request"),
-                      QStringLiteral("no request file at %1").arg(req.fileName()));
     QString error;
-    const auto parsed = VirtualDisplay::parseRequest(req.readAll(), &error);
-    if (!parsed) return failAt(ctx, QStringLiteral("request"), error);
-    ctx.request = *parsed;
+    if (verbArg) {
+        // The installer's verb: the request is built here, from a closed
+        // list, and no directory is read or written. The node half alone:
+        // the stages that work in the exchange directory never run for a
+        // verb, since it has none.
+        if (stageArg != QLatin1String("driver"))
+            return failAt(ctx, QStringLiteral("request"),
+                          QStringLiteral("a verb runs the driver stage only"));
+        if (!dirArg.isEmpty())
+            return failAt(ctx, QStringLiteral("request"),
+                          QStringLiteral("a verb takes no directory"));
+        const auto built = VirtualDisplay::requestForVerb(*verbArg, &error);
+        if (!built) return failAt(ctx, QStringLiteral("request"), error);
+        ctx.request = *built;
+    } else {
+        ctx.dir = VirtualDisplay::stagingDir();
+        if (!dirArg.isEmpty()) {
+            // A process with more rights than its user works in the directory
+            // it works out for itself: one it is handed has to be that one.
+            const QString refusal =
+                VirtualDisplay::exchangeDirRefusal(dirArg, ctx.dir, mw::place::isPrivileged());
+            if (!refusal.isEmpty()) return failAt(ctx, QStringLiteral("request"), refusal);
+            ctx.dir = QDir::cleanPath(QDir::fromNativeSeparators(dirArg));
+        }
+
+        QFile req(ctx.dir + QStringLiteral("/request.json"));
+        QString why;
+        if (!mw::place::openShared(req, QIODevice::ReadOnly, &why))
+            return failAt(ctx, QStringLiteral("request"),
+                          QStringLiteral("no request file at %1 (%2)").arg(req.fileName(), why));
+        if (req.size() > kMaxFileBytes)
+            return failAt(
+                ctx, QStringLiteral("request"),
+                QStringLiteral("the request file at %1 is too large").arg(req.fileName()));
+        const auto parsed = VirtualDisplay::parseRequest(req.read(kMaxFileBytes), &error);
+        if (!parsed) return failAt(ctx, QStringLiteral("request"), error);
+        ctx.request = *parsed;
+    }
 
 #ifdef Q_OS_WIN
     using Action = VirtualDisplay::Request::Action;
@@ -1665,7 +2289,9 @@ int run(const QString& stageArg, const QString& dirArg)
     } else if (ctx.request.action == Action::Deactivate) {
         if (wantMode) stages.push_back(&stageMode);
         if (wantDriver) stages.push_back(&stageDriver);
-    } else if (ctx.request.action == Action::OthersBack) {
+    } else if (ctx.request.action == Action::OthersBack || ctx.request.action == Action::KeepOnly ||
+               ctx.request.action == Action::RestoreLayout) {
+        // The desktop half alone: the node is left as it is.
         if (wantMode) stages.push_back(&stageMode);
     } else {
         if (wantDriver) stages.push_back(&stageDriver);
@@ -1734,24 +2360,35 @@ int guard(const QString& server)
     // nothing is touched.
     const auto othersOffReadable = [&ctx] {
         QFile f(othersOffPath(ctx));
-        return f.exists() && f.open(QIODevice::ReadOnly);
+        return mw::place::openShared(f, QIODevice::ReadOnly);
     };
     Logger::info(QStringLiteral("[vdisplay-guard] watching the server (pid %1)%2")
                      .arg(pid)
                      .arg(proc ? QString() : QStringLiteral(" — already gone")));
+    GuardWindow wnd;
+    QElapsedTimer clock;
+    clock.start();
+    qint64 pausedUntilMs = -1;
+    QList<qint64> recentActionTimesMs;
+    bool loggedLockedWait = false;
+    bool loggedFlickerPause = false;
     int rc = kExitOk;
     for (;;) {
-        const bool alive = proc && WaitForSingleObject(proc, 1000) == WAIT_TIMEOUT;
+        wnd.pump();
+        const bool alive = proc && WaitForSingleObject(proc, 0) == WAIT_TIMEOUT;
         const VirtualDisplay::GuardStep step =
             VirtualDisplay::guardStep(alive, othersOffReadable());
-        if (step == VirtualDisplay::GuardStep::Wait) continue;
         if (step == VirtualDisplay::GuardStep::Restore) {
+            ExclusiveLock lock;
+            mw::place::removeShared(exclusiveWantedPath(ctx));
             Logger::warning(QStringLiteral("[vdisplay-guard] the server is gone with the other "
                                            "displays off — bringing them back"));
+            // The layout from before back, whichever display the stream
+            // kept: topology only, ours or not (VDEXCLALL).
             VirtualDisplay::Request req;
-            req.action = VirtualDisplay::Request::Action::Deactivate;
+            req.action = VirtualDisplay::Request::Action::RestoreLayout;
             QFile f(VirtualDisplay::requestPath());
-            if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            if (mw::place::openShared(f, QIODevice::WriteOnly)) {
                 f.write(VirtualDisplay::toJson(req));
                 f.close();
                 rc = run(QStringLiteral("mode"), QString());
@@ -1760,8 +2397,81 @@ int guard(const QString& server)
                     QStringLiteral("[vdisplay-guard] cannot write %1").arg(f.fileName()));
                 rc = kExitFailed;
             }
+            break;
         }
-        break;
+        const auto wanted = readExclusiveWanted(ctx);
+        if (step == VirtualDisplay::GuardStep::Leave && (!alive || !wanted)) {
+            if (!alive) mw::place::removeShared(exclusiveWantedPath(ctx));
+            break;
+        }
+
+        if (wnd.state.sessionUnlocked) {
+            wnd.state.sessionUnlocked = false;
+            pausedUntilMs = -1;
+            recentActionTimesMs.clear();
+            loggedLockedWait = false;
+            loggedFlickerPause = false;
+        }
+
+        bool modePending = wanted && wanted->modePending;
+        if (wanted) {
+            const qint64 nowMs = clock.elapsed();
+            const bool allowAttempt =
+                !wnd.state.sessionLocked && (pausedUntilMs < 0 || nowMs >= pausedUntilMs);
+            if (allowAttempt) {
+                const auto target = findOurTarget();
+                const QString ours = target ? target->devicePath : QString();
+                const QStringList devs = activeDevicePaths();
+                const bool otherActive = VirtualDisplay::hasOtherActiveDisplays(devs, ours);
+                if (VirtualDisplay::shouldGuardEnforce(alive, true, otherActive,
+                                                       wanted->modePending)) {
+                    bool denied = false;
+                    bool didWork = false;
+                    guardEnforceStep(ctx, &denied, &didWork);
+                    const auto refreshed = readExclusiveWanted(ctx);
+                    modePending = refreshed && refreshed->modePending;
+                    if (denied) {
+                        pausedUntilMs = clock.elapsed() + 5000;
+                        if (!loggedLockedWait) {
+                            loggedLockedWait = true;
+                            Logger::info(QStringLiteral(
+                                "[vdisplay-guard] waiting for session unlock before changing "
+                                "displays"));
+                        }
+                    } else if (didWork) {
+                        loggedLockedWait = false;
+                        const qint64 doneMs = clock.elapsed();
+                        recentActionTimesMs.append(doneMs);
+                        while (!recentActionTimesMs.isEmpty() &&
+                               doneMs - recentActionTimesMs.first() > 15000)
+                            recentActionTimesMs.removeFirst();
+                        if (recentActionTimesMs.size() >= 6) {
+                            pausedUntilMs = doneMs + 10000;
+                            recentActionTimesMs.clear();
+                            if (!loggedFlickerPause) {
+                                loggedFlickerPause = true;
+                                Logger::warning(QStringLiteral(
+                                    "[vdisplay-guard] display re-attached repeatedly — pausing "
+                                    "enforcement for 10s to avoid flicker"));
+                            }
+                        } else {
+                            pausedUntilMs = doneMs + 250;
+                            loggedFlickerPause = false;
+                        }
+                    }
+                }
+            }
+        } else {
+            pausedUntilMs = -1;
+            loggedLockedWait = false;
+            loggedFlickerPause = false;
+        }
+
+        const int pollMs = VirtualDisplay::guardPollIntervalMs(wanted.has_value(), modePending);
+        HANDLE handles[] = {proc};
+        const DWORD waitRes = MsgWaitForMultipleObjects(proc ? 1 : 0, proc ? handles : nullptr,
+                                                        FALSE, DWORD(pollMs), QS_ALLINPUT);
+        if (waitRes == WAIT_OBJECT_0 && proc) continue;
     }
     if (proc) CloseHandle(proc);
     if (single) CloseHandle(single);

@@ -4,6 +4,7 @@
 #include "test_framework.h"
 #include "common/Logger.h"
 #include "common/ZipWriter.h"
+#include "server/ClientLogLines.h"
 #include "server/LogArchive.h"
 #include "server/LogScrubber.h"
 
@@ -11,6 +12,8 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QMap>
 #include <QTemporaryDir>
 #include <QThread>
@@ -102,11 +105,11 @@ bool holds(const Entry& e, const QByteArray& expected)
 void touch(const QString& path, const QByteArray& data, const QDateTime& when)
 {
     QFile f(path);
-    f.open(QIODevice::WriteOnly);
+    CHECK(f.open(QIODevice::WriteOnly));
     f.write(data);
     f.close();
     QFile g(path);
-    g.open(QIODevice::ReadWrite);
+    CHECK(g.open(QIODevice::ReadWrite));
     g.setFileTime(when, QFileDevice::FileModificationTime);
     g.close();
 }
@@ -192,11 +195,42 @@ void run_log_archive_tests()
         QStringList names;
         for (const QFileInfo& f : picked)
             names << f.fileName();
-        CHECK_EQ(names, QStringList({"moonlightweb-probe.log", "moonlightweb-worker-200.log",
-                                     "moonlightweb.log"}));
+        CHECK_EQ(names, QStringList({"moonlightweb-probe.log", "moonlightweb.log.20260929-080000",
+                                     "moonlightweb-worker-200.log", "moonlightweb.log"}));
     }
 
-    // The whole job, on its thread: about.txt plus those three, nothing else.
+    // A log that rotates: its last kGenerationsKept generations, the live one
+    // first among them, an empty one skipped. A kind named after each run is
+    // other runs, not generations: still only the last (issue #48, a morning's
+    // attempts rotated out of the archive by a host with Debug on).
+    {
+        QTemporaryDir rot;
+        CHECK(rot.isValid());
+        const QString d = rot.path();
+        touch(d + "/moonlightweb.log", "live\n", now);
+        touch(d + "/moonlightweb.log.20261109-081300", "gen 1\n", now.addSecs(-60));
+        touch(d + "/moonlightweb.log.20261109-080500", "", now.addSecs(-90)); // empty
+        touch(d + "/moonlightweb.log.20261109-075500", "gen 2\n", now.addSecs(-120));
+        touch(d + "/moonlightweb.log.20261109-074000", "gen 3, too old\n", now.addSecs(-180));
+        touch(d + "/moonlightweb-client.log", "client live\n", now.addSecs(-5));
+        touch(d + "/moonlightweb-client.log.20261109-080000", "client gen 1\n", now.addSecs(-70));
+        touch(d + "/moonlightweb-worker-100.log", "stream 1\n", now.addSecs(-300));
+        touch(d + "/moonlightweb-worker-200.log", "stream 2\n", now.addSecs(-200));
+        touch(d + "/moonlightweb-worker-300.log", "stream 3\n", now.addSecs(-100));
+        const QList<QFileInfo> picked =
+            LogArchive::latestPerKind(QDir(d).entryInfoList(QDir::Files));
+        QStringList names;
+        for (const QFileInfo& f : picked)
+            names << f.fileName();
+        CHECK_EQ(LogArchive::kGenerationsKept, 3);
+        CHECK_EQ(names,
+                 QStringList({"moonlightweb.log.20261109-075500", "moonlightweb-worker-300.log",
+                              "moonlightweb-client.log.20261109-080000",
+                              "moonlightweb.log.20261109-081300", "moonlightweb-client.log",
+                              "moonlightweb.log"}));
+    }
+
+    // The whole job, on its thread: about.txt plus those four, nothing else.
     {
         LogArchive archive;
         CHECK_EQ(archive.status().state, QString("idle"));
@@ -207,12 +241,14 @@ void run_log_archive_tests()
             QThread::msleep(10);
         const LogArchive::Status s = archive.status();
         CHECK_EQ(s.state, QString("done"));
-        CHECK_EQ(s.files, 3);
+        CHECK_EQ(s.files, 4);
         CHECK_EQ(s.doneBytes, s.totalBytes);
         CHECK_EQ(s.fileName, QString("logs.zip"));
         const QMap<QString, Entry> entries = readZip(archive.result());
-        CHECK_EQ(entries.keys(), QStringList({"about.txt", "moonlightweb-probe.log",
-                                              "moonlightweb-worker-200.log", "moonlightweb.log"}));
+        CHECK_EQ(entries.keys(),
+                 QStringList({"about.txt", "moonlightweb-probe.log", "moonlightweb-worker-200.log",
+                              "moonlightweb.log", "moonlightweb.log.20260929-080000"}));
+        CHECK(holds(entries.value("moonlightweb.log.20260929-080000"), "yesterday\n"));
         CHECK(holds(entries.value("moonlightweb-worker-200.log"), "last stream\n"));
         CHECK(holds(entries.value("about.txt"), "about\n"));
 
@@ -288,6 +324,67 @@ void run_log_archive_tests()
         writer.close();
     }
 
+    // Two directories read as one: the server's own, and the one a worker run
+    // as SYSTEM (or a server run elevated) writes to. A kind is judged across
+    // both, a name goes in once (the newest), and --log's file is left out of
+    // neither.
+    {
+        QTemporaryDir own, host;
+        CHECK(own.isValid() && host.isValid());
+        const QString a = own.path();
+        const QString b = host.path();
+        touch(a + "/moonlightweb.log", "user run\n", now.addSecs(-10));
+        touch(a + "/moonlightweb.log.20261114-090000", "user gen 1\n", now.addSecs(-500));
+        touch(a + "/moonlightweb-worker-100.log", "user worker\n", now.addSecs(-300));
+        touch(a + "/moonlightweb-client.log", "client\n", now.addSecs(-20));
+        touch(b + "/moonlightweb.log", "elevated run\n", now.addSecs(-400));
+        touch(b + "/moonlightweb-worker-200.log", "system worker\n", now.addSecs(-100));
+        touch(b + "/click-trace-200-1700000000000.csv", "t,ms\n", now.addSecs(-90));
+
+        QList<QFileInfo> listed = QDir(a).entryInfoList(QDir::Files);
+        listed += QDir(b).entryInfoList(QDir::Files);
+        QStringList names;
+        for (const QFileInfo& f : LogArchive::latestPerKind(listed))
+            names << f.fileName();
+        names.sort();
+        CHECK_EQ(names, QStringList({"click-trace-200-1700000000000.csv", "moonlightweb-client.log",
+                                     "moonlightweb-worker-200.log", "moonlightweb.log",
+                                     "moonlightweb.log.20261114-090000"}));
+
+        LogArchive archive;
+        CHECK(archive.start(QStringList{a, b}, QString(), "about\n", "logs.zip"));
+        QElapsedTimer t;
+        t.start();
+        while (archive.status().state == QLatin1String("running") && t.elapsed() < 10000)
+            QThread::msleep(10);
+        CHECK_EQ(archive.status().state, QString("done"));
+        CHECK_EQ(archive.status().files, 5);
+        const QMap<QString, Entry> entries = readZip(archive.result());
+        CHECK_EQ(entries.size(), qsizetype(6)); // about.txt and those five
+        CHECK(holds(entries.value("moonlightweb.log"), "user run\n"));
+        CHECK(holds(entries.value("moonlightweb-worker-200.log"), "system worker\n"));
+        CHECK(holds(entries.value("click-trace-200-1700000000000.csv"), "t,ms\n"));
+
+        // The server's own log in the second directory (an elevated run):
+        // it is one of the listed files, not an extra one.
+        LogArchive again;
+        CHECK(again.start(QStringList{a, b}, b + "/moonlightweb.log", "about\n", "logs.zip"));
+        t.restart();
+        while (again.status().state == QLatin1String("running") && t.elapsed() < 10000)
+            QThread::msleep(10);
+        CHECK_EQ(again.status().files, 5);
+        CHECK(holds(readZip(again.result()).value("moonlightweb.log"), "user run\n"));
+
+        // No directory at all (a process that could have none): about.txt alone.
+        LogArchive none;
+        CHECK(none.start(QStringList(), QString(), "about\n", "logs.zip"));
+        t.restart();
+        while (none.status().state == QLatin1String("running") && t.elapsed() < 10000)
+            QThread::msleep(10);
+        CHECK_EQ(none.status().state, QString("done"));
+        CHECK_EQ(none.status().files, 0);
+    }
+
     // The Logger's threshold: DEBUG dropped unless asked for.
     {
         Logger* log = Logger::client();
@@ -298,7 +395,7 @@ void run_log_archive_tests()
         log->setMinLevel(Logger::Debug);
         log->log(Logger::Debug, "verbose line");
         QFile f(dir + "/threshold.log");
-        f.open(QIODevice::ReadOnly);
+        CHECK(f.open(QIODevice::ReadOnly));
         const QByteArray text = f.readAll();
         CHECK(!text.contains("hidden line"));
         CHECK(text.contains("shown line"));
@@ -396,6 +493,25 @@ void run_log_scrubber_tests()
              QString("[k3j4 guest 2@192.168.x.{a2}] page /p/(link) — Mozilla/5.0"));
     CHECK_EQ(s.scrubLine("[k3j4 owner@192.168.1.20] page /41zvnyqjdnybgwhw8f20martz4 — x"),
              QString("[k3j4 owner@192.168.x.{a2}] page /(link) — x"));
+    // A share link after a host and its port, and after the rendezvous path.
+    CHECK_EQ(s.scrubLine("join failed: https://192.168.1.66:8443/p/Zx81-abcdefgh?x=1"),
+             QString("join failed: https://192.168.x.{A}:8443/p/(link)?x=1"));
+    CHECK_EQ(
+        s.scrubLine("[k3j4 owner@192.168.1.20] page /41zvnyqjdnybgwhw8f20martz4/p/Zx81-abcdefgh"),
+        QString("[k3j4 owner@192.168.x.{a2}] page /(link)/p/(link)"));
+    CHECK_EQ(LogScrubber::hideShareLinks("/p/(link) and /p/abc stay"),
+             QString("/p/(link) and /p/abc stay"));
+    // The token as a query; another key ending in "token" is not this one.
+    CHECK_EQ(LogScrubber::hideShareLinks("GET /api/share/player/info?token=Zx81-abc&x=1"),
+             QString("GET /api/share/player/info?token=(hidden)&x=1"));
+    CHECK_EQ(LogScrubber::hideShareLinks("mytoken=abc"), QString("mytoken=abc"));
+    // And as a JSON member, in the archive too.
+    CHECK_EQ(LogScrubber::hideShareLinks(R"({"token": "Zx81-abcdefgh", "slot": 2})"),
+             QString(R"~({"token": "(hidden)", "slot": 2})~"));
+    CHECK_EQ(LogScrubber::hideShareLinks(R"({"mytoken": "abc"})"),
+             QString(R"({"mytoken": "abc"})"));
+    CHECK_EQ(s.scrubLine(R"(join body {"token":"Zx81-abcdefgh"})"),
+             QString(R"~(join body {"token":"(hidden)"})~"));
     CHECK_EQ(s.scrubLine("SSL certificate loaded from source: CN=8f3b2aa.moonlightweb.top"),
              QString("SSL certificate loaded from source: CN=instance.moonlightweb.top"));
     CHECK_EQ(s.scrubLine("Untrusted Host 'dualrtx.tailbea5b3.ts.net' refused"),
@@ -519,5 +635,228 @@ void run_log_scrubber_tests()
                                     "[NETWORK] {B} is online (192.168.x.{B}:47989)\n";
         CHECK(holds(entries.value("moonlightweb.log"), expected));
         CHECK(holds(entries.value("about.txt"), "Settings file: /home/user/s.json\n"));
+    }
+
+    // What moonlightweb-client.log gets of a page's batch: no share link, in
+    // the page's address as in its lines, whatever is cut to length.
+    SECTION("Client log lines");
+    {
+        const QString token = "Zx81-abcdefghijklmnopqrstuvwxyz0123456789AB";
+        QJsonObject body;
+        body["id"] = "k3j4!x";
+        body["seq"] = 0;
+        body["page"] = "/p/" + token;
+        body["ua"] = "Mozilla/5.0";
+        body["dropped"] = 2;
+        QJsonArray lines;
+        lines.append(
+            QJsonObject{{"t", 0.0},
+                        {"l", "warn"},
+                        {"m", "join failed: https://192.168.1.66:8443/p/" + token + "?x=1"}});
+        lines.append(QJsonObject{{"t", 0.0}, {"l", "info"}, {"m", "two\nlines /p/" + token}});
+        lines.append(QJsonObject{
+            {"t", 0.0}, {"l", "error"}, {"m", QString(2 * 1024 - 5, 'a') + "/p/" + token}});
+        lines.append(
+            QJsonObject{{"t", 0.0},
+                        {"l", "warn"},
+                        {"m", "GET /api/share/player/info?token=" + token + "&x=1 failed"}});
+        body["lines"] = lines;
+        // No six characters in a row of the token, anywhere.
+        auto leaks = [&token](const QString& text) {
+            for (int i = 0; i + 6 <= token.size(); i++)
+                if (text.contains(token.mid(i, 6))) return true;
+            return false;
+        };
+        const QList<ClientLogLine> out = clientLogLines(body, "guest 2", "192.168.1.20");
+        CHECK_EQ(out.size(), 6);
+        for (const ClientLogLine& line : out)
+            CHECK(!leaks(line.text));
+        CHECK_EQ(out.value(0).text,
+                 QString("[k3j4x guest 2@192.168.1.20] page /p/(link) — Mozilla/5.0"));
+        CHECK_EQ(out.value(0).level, Logger::Info);
+        CHECK_EQ(out.value(1).level, Logger::Warning);
+        CHECK(out.value(1).text.endsWith(" 2 earlier lines dropped (the page's buffer was full)"));
+        CHECK_EQ(out.value(2).level, Logger::Warning);
+        CHECK(out.value(2).text.endsWith(" join failed: https://192.168.1.66:8443/p/(link)?x=1"));
+        CHECK(out.value(3).text.endsWith(" two ⏎ lines /p/(link)"));
+        CHECK_EQ(out.value(4).level, Logger::Error);
+        CHECK(out.value(4).text.endsWith(QString(2 * 1024 - 5, 'a') + "/p/(l […]"));
+        CHECK(out.value(5).text.endsWith(" GET /api/share/player/info?token=(hidden)&x=1 failed"));
+
+        // A later batch: no page line. A page's address cut to 200 characters
+        // past the link's start.
+        body["seq"] = 1;
+        body.remove("dropped");
+        CHECK_EQ(clientLogLines(body, "owner", "127.0.0.1").size(), 4);
+        body["seq"] = 0;
+        body["page"] = QString(195, 'x') + "/p/" + token;
+        const QString page = clientLogLines(body, "owner", "127.0.0.1").value(0).text;
+        CHECK(page.contains(QString(195, 'x') + "/p/(l — Mozilla/5.0"));
+        CHECK(!leaks(page));
+    }
+
+    // A page's text is data: it stays on one line, and cannot draw a line of
+    // the server's own (a forged time stamp and level after a line break).
+    SECTION("Client log lines: one line each, whatever the page wrote");
+    {
+        CHECK_EQ(neutralizeClientText("a\nb\r\nc\rd\te"), QString("a ⏎ b ⏎ c ⏎ d e"));
+        CHECK_EQ(neutralizeClientText(QString("x") + QChar(0x1b) + "[31m" + QChar(0x7f) +
+                                      QChar(0x85) + QChar(0x2028) + QChar(0x2029) + "y"),
+                 QString("x") + QChar(0xfffd) + "[31m" + QString(4, QChar(0xfffd)) + "y");
+        CHECK_EQ(neutralizeClientText("é ⏎ 中文 🙂"), QString("é ⏎ 中文 🙂"));
+
+        QJsonObject body;
+        body["id"] = "p1";
+        body["seq"] = 1;
+        QJsonArray lines;
+        lines.append(
+            QJsonObject{{"t", 0.0},
+                        {"l", "info"},
+                        {"m", QString("ok\n2026-11-26 19:00:00.000 [ERROR] [Session] forged") +
+                                  QChar(0) + "end"}});
+        lines.append(QJsonObject{{"t", 0.0}, {"l", "warn"}, {"m", QString(5000, 'b')}});
+        body["lines"] = lines;
+        const QList<ClientLogLine> out = clientLogLines(body, "owner", "10.0.0.2");
+        CHECK_EQ(out.size(), 2);
+        for (const ClientLogLine& line : out) {
+            CHECK(!line.text.contains('\n'));
+            CHECK(!line.text.contains('\r'));
+            CHECK(!line.text.contains(QChar(0)));
+            CHECK(line.text.startsWith("[p1 owner@10.0.0.2] "));
+        }
+        CHECK(out.value(0).text.contains("ok ⏎ 2026-11-26 19:00:00.000 [ERROR] [Session] forged"));
+        CHECK(out.value(1).text.endsWith(QString(kClientLineChars, 'b') + " […]"));
+        CHECK(out.value(1).text.size() <
+              kClientLineChars + 64); // the tag, the page's time, the mark
+    }
+
+    // What a page prints may carry what is no one's business: the owner link's
+    // fragment keys, a share PIN, a cookie, a token. Hidden, by the server.
+    SECTION("Client log lines: a page's secrets are hidden");
+    {
+        const QString k = "AbCdEf0123456789xyzXYZ";
+        struct Case
+        {
+            QString in;
+            QString out;
+        };
+        const QList<Case> cases = {
+            {"open https://app.moonlightweb.top/" + k + "#k=" + k + "&n=" + k,
+             "open https://app.moonlightweb.top/" + k + "#k=(hidden)&n=(hidden)"},
+            {"GET /api/booth/join?code=482913&x=1", "GET /api/booth/join?code=(hidden)&x=1"},
+            {"POST /x?Token=" + k, "POST /x?Token=(hidden)"},
+            {"{\"pin\":\"4829\",\"name\":\"tv\"}", "{\"pin\":\"(hidden)\",\"name\":\"tv\"}"},
+            {"{\"pin\": 4829}", "{\"pin\": \"(hidden)\"}"},
+            // An owner link's exchange answers its keys in a JSON body.
+            {"answer {\"k\":\"" + k + "\",\"n\":\"" + k + "\",\"host\":\"x\"}",
+             "answer {\"k\":\"(hidden)\",\"n\":\"(hidden)\",\"host\":\"x\"}"},
+            {"{\"sid\":\"" + k + "\",\"pwd\":\"" + k + "\",\"passwd\":\"" + k + "\"}",
+             "{\"sid\":\"(hidden)\",\"pwd\":\"(hidden)\",\"passwd\":\"(hidden)\"}"},
+            {"Cookie: mw_session=" + k + "; other=1", "Cookie: (hidden)"},
+            {"authorization=Bearer " + k, "authorization=(hidden)"},
+            {"sent mw_session=" + k + " back", "sent mw_session=(hidden) back"},
+            {"nothing here: n=5 without a separator", "nothing here: n=5 without a separator"},
+        };
+        for (const Case& c : cases)
+            CHECK_EQ(hideClientSecrets(c.in), c.out);
+
+        QJsonObject body;
+        body["id"] = "p2";
+        body["seq"] = 0;
+        body["page"] = "/#k=" + k;
+        body["ua"] = "UA";
+        QJsonArray lines;
+        lines.append(QJsonObject{{"t", 0.0}, {"l", "error"}, {"m", "join …?code=482913 failed"}});
+        lines.append(QJsonObject{{"t", 0.0}, {"l", "warn"}, {"m", "link …#k=" + k}});
+        body["lines"] = lines;
+        for (const ClientLogLine& line : clientLogLines(body, "owner", "10.0.0.2")) {
+            CHECK(!line.text.contains(k));
+            CHECK(!line.text.contains("482913"));
+        }
+    }
+
+    // Per sender and per minute, in lines and in bytes; what goes past is
+    // counted once, as the sender's next minute begins.
+    SECTION("Client log budget");
+    {
+        ClientLogBudget budget;
+        const ClientLogBudget::Limits limits{3, 100};
+        auto many = [](int n, int size) {
+            QList<ClientLogLine> out;
+            for (int i = 0; i < n; i++)
+                out.append({Logger::Error, QString(size, 'e')});
+            return out;
+        };
+        CHECK_EQ(budget.admit("s1", many(5, 10), limits, 1000).size(), 3); // lines
+        CHECK_EQ(budget.admit("s1", many(1, 10), limits, 2000).size(), 0);
+        CHECK_EQ(budget.admit("s2", many(1, 10), limits, 2000).size(), 1); // its own budget
+        CHECK_EQ(budget.admit("s3", many(3, 60), limits, 2000).size(), 1); // bytes
+        // The next minute: the count first, then the new minute's lines.
+        const QList<ClientLogLine> next = budget.admit("s1", many(1, 10), limits, 61000);
+        CHECK_EQ(next.size(), 2);
+        CHECK_EQ(next.value(0).level, Logger::Warning);
+        CHECK(next.value(0).text.startsWith("[s1] 3 client lines dropped"));
+        // Nothing dropped: no count.
+        CHECK_EQ(budget.admit("s2", many(1, 10), limits, 70000).size(), 1);
+        // A minute with nothing dropped after one that did: one count only.
+        CHECK_EQ(budget.admit("s1", many(1, 10), limits, 130000).size(), 1);
+        // The real budgets hold what they say.
+        CHECK(ClientLogBudget::kQuiet.lines < ClientLogBudget::kDebug.lines);
+        CHECK(ClientLogBudget::kQuiet.bytes < ClientLogBudget::kDebug.bytes);
+        // A clock that goes back starts a new minute: the count, then the lines.
+        CHECK_EQ(budget.admit("s4", many(4, 10), limits, 500000).size(), 3);
+        const QList<ClientLogLine> back = budget.admit("s4", many(1, 10), limits, 400000);
+        CHECK_EQ(back.size(), 2);
+        CHECK(back.value(0).text.startsWith("[s4] 1 client lines dropped"));
+
+        // Out of debug mode, a line the page marked as an error counts like any
+        // other: the level bounds nothing.
+        {
+            ClientLogBudget quiet;
+            QList<ClientLogLine> errors;
+            for (int i = 0; i < ClientLogBudget::kQuiet.lines + 30; i++)
+                errors.append({i % 2 ? Logger::Error : Logger::Warning, QStringLiteral("x")});
+            CHECK_EQ(quiet.admit("s", errors, ClientLogBudget::kQuiet, 0).size(),
+                     ClientLogBudget::kQuiet.lines);
+            QList<ClientLogLine> big{{Logger::Error, QString(40 * 1024, 'e')},
+                                     {Logger::Error, QString(40 * 1024, 'e')}};
+            CHECK_EQ(quiet.admit("t", big, ClientLogBudget::kQuiet, 0).size(), 1); // 64 KB
+        }
+
+        // Senders are bounded: past kMaxSenders, the stalest goes, and comes
+        // back with a new minute.
+        {
+            ClientLogBudget crowd;
+            CHECK_EQ(crowd.admit("first", many(5, 1), limits, 1000).size(), 3);
+            CHECK_EQ(crowd.admit("first", many(1, 1), limits, 1001).size(), 0); // spent
+            for (int i = 1; i < ClientLogBudget::kMaxSenders; i++)
+                CHECK_EQ(crowd.admit(QString::number(i), many(1, 1), limits, 2000 + i).size(), 1);
+            // Still remembered with 256 senders: still spent.
+            CHECK_EQ(crowd.admit("first", many(1, 1), limits, 3000).size(), 0);
+            // The 257th pushes the stalest out: "first", whose window began first.
+            CHECK_EQ(crowd.admit("newcomer", many(1, 1), limits, 4000).size(), 1);
+            CHECK_EQ(crowd.admit("first", many(1, 1), limits, 4001).size(), 1);
+        }
+    }
+
+    // A guest's page out of debug mode is answered 404, as before; an owner's
+    // is heard, for its warnings and errors.
+    SECTION("Client log: who is heard out of debug mode");
+    {
+        CHECK(clientLogHeard(true, false));   // a guest, in debug mode
+        CHECK(clientLogHeard(true, true));    // an owner, in debug mode
+        CHECK(!clientLogHeard(false, false)); // a guest, out of it: 404
+        CHECK(clientLogHeard(false, true));   // an owner, out of it
+    }
+
+    SECTION("Client log sender: a digest of the session, never its token");
+    {
+        const QString token = "k9f8e7d6c5b4a3210fedcba9876543210";
+        const QString a = clientLogSender(token, "10.0.0.2");
+        CHECK(a.startsWith("session "));
+        CHECK(!a.contains(token.left(8)));
+        CHECK_EQ(a, clientLogSender(token, "10.0.0.3")); // one session, any address
+        CHECK(a != clientLogSender(token + "x", "10.0.0.2"));
+        CHECK_EQ(clientLogSender("", "127.0.0.1"), QString("host@127.0.0.1"));
     }
 }

@@ -3355,3 +3355,90 @@ SGSR1, à sa meilleure précision, n'est pas derrière MWSR partout sur cette im
 Le tableau de la page : les barres partent d'un même point, la précision se lit sous le nom (« Half precision », « Half ≈ full », « Half refused »), toutes les lignes ont une hauteur, et « port » quitte la ligne de NIS, puisque la section « The ports » le dit. Reste la note de son volet, « MoonlightWeb's per-fragment port ».
 
 **Bruno confirme le f32 partout (04/11), au vu de ces mesures.** La question reste fermée jusqu'à ce que les envois de la page la rouvrent, l'iPhone et le Mac d'abord. Dans le tableau de la page, deux scores qui se lisent de la même façon sont tous les deux en gras, ce que les tableaux fixes faisaient déjà : la comparaison se fait sur la valeur arrondie, et non plus sur la valeur brute.
+
+## 2026-11-21 — J59, deux modes : Performance, et Qualité avec une passe de notre formule
+
+**La décision de Bruno.** MWSR a deux modes, choisis par l'appareil, sans réglage : Qualité sur un ordinateur à carte graphique dédiée (M Pro, M Max et M Ultra d'Apple compris), Performance sur GPU intégré, téléphone et tablette, et là où le nom du GPU ne dit rien. En HDR, le noyau seul, comme avant. L'overlay dit « MWSR Quality », « MWSR Performance », ou « MWSR » en HDR.
+
+**Les deux images.** Performance : le noyau seul, force 1,15 jusqu'à ×4/3, puis la droite de la loi jusqu'à 1,35 à ×2. Qualité : le noyau à sa loi, puis une passe sur l'image agrandie. La première passe essayée reprenait le calcul du RCAS d'AMD ; Bruno a demandé une formule à nous. C'est celle de la réduction (J58), avec un seul gain et sans marge : `R = c + gain × (c − moyenne des quatre voisins)`, tenu canal par canal dans la plage du pixel et de ses quatre voisins. Gain 0,3 jusqu'à ×4/3, 0,15 à ×1,5, 0 à partir de ×2. Cinq texels chargés, ni division ni boucle.
+
+**Les scores, neuf images à ×4/3, contre l'image native (LPIPS, PSNR en dB, VMAF NEG).**
+- le noyau seul, à sa loi : ,0346 ; 35,18 ; 86,45 ;
+- Performance (force 1,15) : ,0339 ; 34,87 ; 86,10 ;
+- Qualité, notre passe au gain 0,3 : ,0320 ; 34,42 ; 85,95 ;
+- la passe au calcul du RCAS d'AMD, écartée : ,0319 ; 34,44 ; 85,88 ;
+- FSR1, notre portage : ,0344 ; 34,90 ; 85,67.
+
+Le gain : 0,25 donne ,0321, 34,55 et 86,06 ; 0,35 donne ,0319, 34,30 et 85,85. Bruno a pris 0,3. Trois raffinements ont été mesurés et laissés, aucun ne faisant mieux : un gain qui suit la force du contour, une borne élargie au 3×3, un gain qui tombe sur un texel isolé.
+
+À ×1,5, sur sept images : le noyau seul ,0531, 34,54, 85,24 ; Performance ,0524, 34,34, 84,92 ; notre portage de FSR1 ,0490, 34,64, 85,10. Notre passe au gain 0,15 n'y a été mesurée que sur trois de ces sept images (,0286 contre ,0306 pour le noyau seul, sur ces trois). À ×2, sept images, les deux modes sont l'image du noyau : ,0764, 34,41, 79,83, derrière notre portage de FSR1 (,0701, 36,06, 81,96).
+
+**La passe du produit, vérifiée sur carte.** Sur une RTX 5060 Ti (huit cas), un Mac M1 Pro (quatre cas) et la Radeon intégrée du 9900X (un cas) : la passe WebGPU est à 1/255 au plus du calcul en JavaScript, sans octet au-delà, et la passe WebGL2 dessine les mêmes octets que la passe WebGPU. Temps GPU de la passe à 1440p : 0,047 à 0,049 ms sur la RTX (0,064 à 0,067 avec le calcul du RCAS), 0,160 ms sur le M1 Pro (0,290), 1,06 ms sur la Radeon intégrée (2,19). À 4K : 0,105 à 0,116 ms sur la RTX, 0,356 à 0,384 ms sur le M1 Pro. Le mode Qualité entier, vers 1440p : 0,13 à 0,15 ms sur la RTX (FSR1 0,27 à 0,28), 0,49 à 0,54 ms sur le M1 Pro (FSR1 0,96 à 0,97).
+
+**HDR : la passe n'entre pas.** Étude sur SwiftShader, neuf images à ×1,33 et ×1,5, le vrai renderer. Sur le chemin `tonemap`, l'image est du SDR et la passe suit sa formule à 1/255. Sur le chemin `linear`, elle ne crée pas de haute lumière (le pic monte de 0,9 % au plus) et laisse les marches sombres à un code près, mais elle éloigne la couleur de la source sur sept images sur neuf (ΔE ITP, +0,04 à +0,27) et sort de la borne 4×4 du contrôle sur 0,09 % des pixels de la rampe. Six variantes essayées en numpy sur les images du noyau, aucune ne tient sur les neuf : la passe sur la luma seule tient sur quatre, en lumière linéaire sur quatre ou cinq. Bruno garde donc le noyau seul en HDR. Le coût en flottants et l'œil sur un écran HDR n'ont pas été mesurés.
+
+Trouvé en passant, dans le noyau HDR d'aujourd'hui et sans la passe : sur un texte lumineux en 4:2:0, de 1080p vers 1440p, le pic de sortie dépasse celui de la source de 11,5 % (1 651 nits pour 1 480 ; 5 724 pour 5 127 sur le texte à 4 000 nits). Rien en 4:4:4, rien de 720p vers 1080p. `hdr_check.py` n'a aucun cas de texte à ×1,33 : à ajouter, avec une borne de luminance à étudier après la v0.4.4 (décision de Bruno).
+
+**Un piège du banc sur la Radeon intégrée.** Une page de mesure qui envoie 300 dessins de FSR1 d'un seul bloc (2,8 s de GPU sur cette carte) perd le GPU : `DXGI_ERROR_DEVICE_HUNG`, le chien de garde de Windows. En morceaux de 50 dessins, rien. Le noyau tient ses 300 dessins d'un bloc (2,5 ms chacun). La page de comparaison coupe déjà ses lots en tranches d'environ 100 ms.
+
+**La page de comparaison.** Une ligne « MWSR Quality » après MWSR : le noyau dans une texture à la taille de sortie, puis la passe du renderer (`MWSR_SHARPEN_WGSL`, écrite dans `kernels.js` par `build-site.mjs`) au gain de `mwsrSharpen`. Où le gain vaut 0 (réduction, 1:1, ×2, HDR), la ligne dessine le noyau seul et le dit sous son nom. La ligne MWSR reste le noyau à sa loi, celui du README ; le mode Performance n'a pas de ligne.
+
+Essayée sur SwiftShader, par le crochet de labo de la page : à ×1,33, sur Junk Shop en 4:2:0 et sur le texte en 4:4:4 avec `CHROMA444`, la ligne est la formule de la passe sur l'image du noyau, à 1/255 au plus ; à ×2, à 1:1, à ×0,75 et sur le texte HDR, ses octets sont ceux de MWSR et la ligne dit « kernel alone ». Une mesure entière lui donne ses scores et son temps, et l'envoi la nomme `mwsr-q`. Sur les cinq images SDR de la page, à ×1,33 en 4:2:0, son LPIPS passe devant celui de MWSR sur trois (0 A.D. ,1561 contre ,1768 ; texte ,0428 contre ,0451 ; iso ,0379 contre ,0421) et derrière sur deux (Junk Shop ,0162 contre ,0153 ; Gears ,0271 contre ,0266) : ces images sont réduites, jamais encodées. Pas essayée sur une vraie carte.
+
+**22/11 : la ligne MWSR de la page devient « MWSR Performance »** (décision de Bruno). C'est le noyau à la force du mode (`mwsrUniforms` avec `mode: 'performance'`), et sa loi en HDR, comme le client. Son id devient `mwsr-p` ; un ancien lien `b=mwsr` l'ouvre. Le noyau seul à sa loi n'a plus de ligne en direct ; les tableaux fixes, ceux du README de `mwsr/`, passent à Performance avec `mwsr/` (J60).
+
+Essayée sur SwiftShader, contre une référence que seul le serveur du contrôle ajoutait à la page : le noyau avec kg et kl multipliés par la force, écrite d'après sa définition (1,15 jusqu'à ×4/3, puis la droite en ln(s) jusqu'au 1,35 de la loi à ×2), et non lue dans `MWSR_MODES`. La ligne Performance a les mêmes octets que cette référence dans les six cas :
+- à ×1,33, Junk Shop en 4:2:0 et le texte en 4:4:4 avec `CHROMA444` ;
+- à ×2, à 1:1 et à ×0,75 sur Junk Shop ;
+- sur le texte HDR.
+
+À ×1,33 en SDR, elle s'écarte de la loi : 785 385 octets sur Junk Shop (6/255 au plus), 1 601 115 sur le texte (8/255 au plus). Partout ailleurs, elle a ses octets, 1:1 compris. La ligne Quality garde les résultats de la veille.
+
+Une mesure entière sur Junk Shop à ×1,33 en 4:2:0, contre l'image native : LPIPS 0,0157 pour Performance, 0,0162 pour Quality, 0,0153 pour la loi seule (mesurée par la référence au premier passage), 0,0154 pour FSR1. Sur cette image, les deux modes sont un peu derrière la loi ; c'est l'inverse sur la moyenne des neuf images (§17). La mesure envoyée nomme `mwsr-p` et `mwsr-q` ; l'id `mwsr` n'y figure plus.
+
+**Pas fait.** L'essai des deux modes par Bruno sur un stream réel. Aucun œil n'a comparé les deux modes sur un téléphone ni sur un GPU intégré.
+
+## 2026-11-22 — J60, `mwsr/` livre les deux modes, Performance par défaut
+
+**La décision** (Bruno, 22/11, MWPPLAW) : « Il faut que le shader donné aux utilisateurs soit le même que le MWSR performance et quality (avec la fonction qualité désactivée par défaut […], mais la doc doit préciser comment l'activer et avec une recommandation pour quel type de GPU). Je ne propose plus l'ancienne version du shader. » Le même jour : tableaux fixes remesurés en Performance (MWPPSTAT B), zoom du README redessiné en Qualité sur la RTX (MWPPZOOM B), une Qualité dont la passe ne peut pas tourner en SDR retombe sur Performance (MWPPFALL A), Metal vérifié sur le M1 Pro de Léo (MWPPMETAL A).
+
+**Ce qui change dans `mwsr/`.** `generate.mjs` écrit les deux modes dans chaque portage, depuis `MWSR_MODES` du module :
+- la loi prend le mode : force de départ 1,15 en Performance, 1 en Qualité et sur un flux HDR (`mwsrLaw`, `law()` de `mwsr.h`, le hook libplacebo, le tampon de Metal) ; sans mode, Performance ;
+- la passe de Qualité en quatre langages (`mwsr-sharpen.wgsl`, `.frag`, `.hlsl`, `.metal`), son gain dans `mwsr.h` (`sharpenGain()`, `sharpenConstants()`, `Options::quality`), `--quality` dans l'exemple Direct3D 11, et une seconde passe du hook sous `//!WHEN MWSR_QUALITY` ;
+- la passe passe sous licence MIT avec le reste du dossier.
+
+**Vérifié** (22/11) :
+- **C++.** `mwsr.h` contre le module : 78 lignes sur 78 identiques au bit (13 tailles × défaut, Performance, Qualité × SDR, HDR ; le défaut est Performance). `cl /W4` propre ; 31 compilations HLSL avec FXC et DXC.
+- **WARP contre SwiftShader**, 11 cas (quatre images, 4:2:0 et 4:4:4). Agrandissements en Performance : 0,003 à 0,05 % des pixels au-delà de 1/255, PSNR 60 à 67,6 dB, comme le 03/11. Réductions : 0,002 à 0,012 %. Qualité à ×1,33 : 0,17 à 1 % au-delà de 1/255, PSNR 58,5 à 65,8 dB. C'est le bruit du noyau que la passe accentue : la passe HLSL seule, sur la même image, rend sa formule à 1/255 près.
+- **libplacebo**, sur lavapipe, ffmpeg 7.1.5 et LLVM 19.1.7. `//!WHEN` sur un paramètre DEFINE marche : à `MWSR_QUALITY` 0, le hook livré donne les octets du noyau seul. Premier essai : 3,8 % de pixels hors formule sur le texte, car libplacebo garde l'image du noyau en flottants, au-delà de 1. Corrigé dans `generate.mjs` : la passe tient ses lectures dans 0..1 et copie l'image telle quelle à gain 0. Ensuite, la passe rend sa formule à 1/255 près, ×2 copie à l'octet, et le noyau de Qualité est celui du hook du 06/11, octet pour octet. Écarts au score de WARP : −0,028 à +0,085 dB en Performance, −0,028 à +0,078 en Qualité. Le hook du 06/11, inchangé, donne +0,073 aujourd'hui (0,05 alors) : la plateforme a bougé, pas le shader.
+- **Scores** (`cmp_lab.py`, 75 cas, 12:41-13:04) : seul MWSR Performance à ×1,33 bouge (15 cas), tous les autres scores sont ceux du 04/11. 0 A.D. ×1,33 4:4:4 : l'ancienne loi 0,1624 / 85,88, Performance 0,1551 / 85,61, Qualité 0,1414 / 85,62 (LPIPS / VMAF NEG) ; texte : 0,0385 / 66,45, 0,0377 / 67,11, 0,0355 / 67,88. `mwsr_charts.py` lit `mwsr-p`.
+- **Zoom** (13:16, RTX). Les colonnes Native, FSR1, NIS et SGSR1 de la figure sont les dessins du jour, au pixel près : même entrée, même GPU. Seule la colonne MWSR change, en Qualité. La carte de partage `og.png` est redessinée aussi. Son outil du 04/11 n'a pas été gardé, et aucun filtre n'en redonne les cases : les dix cases sont refaites à partir des dessins du jour (mêmes recadrages, agrandissement bicubique), MWSR en Qualité.
+
+**Pas fait.** Metal sur le M1 Pro (MWPPMETAL), la passe comprise. libplacebo sur un vrai GPU.
+
+## 2026-11-22 — J61, le vote prend ses pentes par bloc de 2×2, Metal et Chrome sur Mac compris
+
+**Metal, sur le M1 Pro de Léo** (macOS 15.6.1, outil hors écran, sans fenêtre). Le premier passage du texte Metal de `mwsr/` s'écartait de WARP de 40 à 53 dB. La cause est prouvée : le vote prend ses pentes une fois par bloc de 2×2 pixels (`ddx_coarse` en HLSL, `dpdxCoarse` en WGSL), alors que `dfdx` et `dfdy` de Metal sont pris pixel par pixel. Avec une émulation du bloc dans l'outil, l'écart disparaît. Correction dans `generate.mjs` (MWMETALCOARSE A) : le pixel en haut à gauche du bloc donne sa pente aux trois autres (`quad_broadcast`), comme `ddx_coarse` de WARP. Il faut le Metal Shading Language 2.1 ; en dessous, le texte s'arrête sur un `#error` qui le dit. Ensuite, contre WARP :
+- Performance à ×4/3, cinq cas : 0,011 à 0,17 % des pixels au-delà de 1/255, 61,9 à 64,2 dB ;
+- ×2, trois cas : 0,018 à 0,03 %, 61,5 à 66,1 dB ;
+- Qualité à ×4/3 : 0,21 à 0,8 %, 59,4 à 63 dB ; la passe seule rend celle du HLSL à 1/255 près.
+Le texte compile de MSL 2.1 à 3.2. Essayé sur ce seul Mac.
+
+**Chrome sur Mac prend aussi ses pentes pixel par pixel** (MACWEB). Sonde de Bruno sur son MacBook Air M3, Chrome 126 : FINE, 0 bloc sur 128 cohérent, sur les deux axes. Le vote y change pour des pixels du bloc. Contre l'image native, rien de mesuré en moins (texte ×4/3 : 21,39 dB contre 21,37).
+
+**Le client, MACFINE C.** Une sonde au démarrage du renderer (`mwsrQuadProbe.js`, 16×16, un dessin), avant que les pipelines soient faits. Elle ne choisit l'émulation que si les pentes natives sont pixel par pixel et que les pentes émulées sont bien celles du bloc. Le choix ne change plus ensuite. L'émulation refait la pente du bloc par une dérivée seconde, sans connaître l'alignement du bloc. Partout ailleurs (pentes du bloc, sonde en échec, sans réponse en 250 ms, contexte perdu), les textes restent les mêmes à l'octet. Une ligne `console.info` donne le verdict et la durée, sans nom de GPU. La sonde n'envoie rien. Comme toute ligne de la console, celle-ci ne va au journal client de l'hôte que si le serveur est en mode debug (`ClientLog.js`).
+
+Vérifié (22/11) :
+- sur DualRTX, tests ciblés 61/61, suite complète 3663/3663 sur un arbre LF ;
+- SwiftShader, huit cas : la sonde voit des pentes de bloc et garde les textes. L'émulation forcée y rend les octets du texte natif sur les huit cas : là où les pentes sont déjà celles du bloc, le terme ajouté vaut 0. Natif contre WARP : 60 à 67,6 dB.
+- Le M1 Pro de Léo, Chrome 157 sans fenêtre, Roblox ouvert (MACM1Q, 17:43). La sonde du client y voit des pentes pixel par pixel et choisit l'émulation, sur les huit cas. Contre WARP, sur ces huit cas (texte, 0 A.D., Gears, Junk Shop, à ×4/3 et ×2, 4:2:0 et 4:4:4) :
+  - le texte natif : 39,9 à 53,5 dB, de 1,2 à 18,6 % des pixels au-delà de 1/255 ;
+  - le texte émulé : 61,5 à 66,1 dB, de 0,011 à 0,17 %, comme le texte Metal corrigé.
+- La durée de la sonde du client, sur un appareil neuf comme au démarrage du renderer, sur ce M1 chargé par Roblox : 108,5 ms au tout premier dessin, sans cache de shaders (profil neuf) ; ensuite 1,8 à 4,9 ms, et 1 à 4,8 ms au second appel.
+- La RTX 5060 Ti de DualRTX, Chrome sans fenêtre sur le vrai GPU (17:52). La sonde y voit des pentes de bloc et garde les textes, sur les huit cas. Le texte émulé y rend les octets du texte natif. Natif contre WARP : 58,1 à 64,2 dB. Durée de la sonde : 66,2 ms au tout premier dessin, sans cache de shaders (profil neuf) ; ensuite 2,8 à 5,6 ms, et 0,7 à 1,6 ms au second appel.
+
+**Le menu de debug** (MWDBGQ A) gagne « MoonlightWeb Qualité » en WebGL2 et en WebGPU. **Au lancement** (MWRELALGO A), un build release demande toujours 'auto' : un choix fait dans le menu d'un build de debug et resté enregistré ne passe plus dans un build release. C'était le cas pour toutes les entrées du menu.
+
+**Les deux modes en vrai** (MWLIVE) : ils ont tourné sur un stream réel, sur l'iPhone et sur la RTX. Aucun œil ne les a encore comparés.
+
+**Pas fait.** La durée de la sonde sur le M3 de Bruno. WebGL sur un pilote qui prend `dFdx` pixel par pixel. L'émulation à l'œil sur un stream réel.

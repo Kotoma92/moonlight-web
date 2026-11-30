@@ -104,9 +104,10 @@ void run_edition_tests()
         CHECK(!payload({"--dev", "--autostart", "--log", "server.log"}));
         CHECK(!payload({"--noadmin", "--port", "8080"}));
         // The operator commands: a report, a PIN, a link, alone on standard output.
+        // The installer's wait too: it prints nothing, and the log is not its answer.
         for (const char* verb :
              {"--status", "--new-pin", "--enable-internet", "--set-admin-password",
-              "--clear-admin-password", "--open-link", "--print-link"}) {
+              "--clear-admin-password", "--open-link", "--print-link", "--wait-link"}) {
             CHECK(payload({verb}));
             CHECK(payload({"--dev", verb}));
         }
@@ -115,14 +116,44 @@ void run_edition_tests()
         CHECK(payload({"--max-allowed-bitrate=20"}));
         CHECK(payload({"--max-allowed-frame-rate=60"}));
         CHECK(payload({"--dev", "--max-allowed-stream-resolution", "1080"}));
+        // The viewers' microphone switch (issue #69), the same way.
+        CHECK(payload({"--allow-viewer-microphone", "off"}));
+        CHECK(payload({"--dev", "--allow-viewer-microphone=on"}));
+        CHECK(!payload({"--allow-viewer-microphones"}));
+        // A script's request to the running server: the answer alone.
+        CHECK(payload({"--local-request", "GET /api/settings/streaming"}));
+        CHECK(payload({"--dev", "--local-request=GET /api/server/status"}));
+        CHECK(!payload({"--local-requests"}));
         // The worker's protocol, a helper's answer, the parser's own texts.
-        for (const char* mode : {"--stream-worker", "--native-probe", "--vdisplay-apply", "--help",
-                                 "--version", "-h", "-v"})
+        for (const char* mode : {"--stream-worker", "--owner-record", "--native-probe",
+                                 "--vdisplay-apply", "--help", "--version", "-h", "-v"})
             CHECK(payload({mode}));
         // A word that only starts like one of them, or is another option's value, is not one.
         CHECK(!payload({"--statusx"}));
         CHECK(!payload({"--print-links"}));
         CHECK(!payload({"--max-allowed-bitrates"}));
         CHECK(!payload({"--log", "status"}));
+    }
+
+    SECTION("Edition — a command run beside the server opens no server log");
+    {
+        // The operator commands, as before.
+        for (const char* verb : {"--native-bench", "--status", "--new-pin", "--set-admin-password",
+                                 "--clear-admin-password", "--enable-internet", "--update-apply",
+                                 "--open-on-desktop", "--owner-record", "--remove-host-data"})
+            CHECK(isTransientCommand(verb));
+        // A script's local request and the link commands: a bench that loops on
+        // --local-request wrote a "server starting" into the running server's
+        // moonlightweb.log at each call.
+        for (const char* verb : {"--local-request", "--print-link", "--open-link", "--wait-link"})
+            CHECK(isTransientCommand(verb));
+        CHECK(isTransientCommand("--local-request=GET /api/auth/status"));
+        CHECK(isTransientCommand("--native-bench=hevc"));
+        // A server run, and words that only start like a command, are not.
+        for (const char* word : {"--dev", "--autostart", "--noadmin", "--log", "--port",
+                                 "--stream-worker", "--local-requests", "--print-links",
+                                 "--statusx", "status", "GET /api/auth/status", ""})
+            CHECK(!isTransientCommand(word));
+        CHECK(!isTransientCommand(nullptr));
     }
 }

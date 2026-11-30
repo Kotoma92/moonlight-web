@@ -39,6 +39,8 @@ import { Icons } from './icons.js';
 import { appPlaceholderHtml } from './AppPlaceholder.js';
 import { hostArtHtml } from './HostArt.js';
 import { escapeHtml } from '../util/escapeHtml.js';
+import { IS_TOUCH_DEVICE, IS_TV } from '../util/BrowserDetect.js';
+import { forgetAppLink } from '../net/appLink.js';
 import {
     loadCachedApps,
     saveCachedApps,
@@ -52,6 +54,7 @@ import { loadCachedHosts, saveCachedHosts } from '../util/hostListCache.js';
 import { bootMark } from '../util/bootTiming.js';
 import * as RemoteNav from './RemoteNav.js';
 import { confirmAction } from './ConfirmDialog.js';
+import { pickAppForShortcut } from './AppShortcutSheet.js';
 import { hostUpdate, canSelfUpdate } from './HostUpdate.js';
 
 /**
@@ -97,7 +100,12 @@ export class HostListView {
     static DEVICE_RUNNING_MS = 15 * 1000;
     static UPDATE_CHECK_MIN_MS = 5 * 60 * 1000;
 
-    constructor(container) {
+    /**
+     * @param {HTMLElement} container
+     * @param {{plainHttp?: boolean}} [opts] plainHttp: a TV on plain HTTP's
+     *   list, known from the start, since the shell is drawn right here
+     */
+    constructor(container, { plainHttp = false } = {}) {
         this.container = container;
         this.hosts = [];
         // Which machine this page belongs to (instances.js id), set by the app
@@ -108,6 +116,11 @@ export class HostListView {
         // /api/auth/status reading): the virtual display's GPU is chosen on its
         // card, and a host's backend from its menu, by the administrator only.
         this.canAdminister = false;
+        // A TV on plain HTTP (issue #42): the hosts and their apps, as in booth
+        // mode, and not even the card menu: its one entry there, Stop session,
+        // is on a route the TV does not reach. Nor « Add manually », which the
+        // shell below would draw if it were told later.
+        this.plainHttp = plainHttp === true;
         // The cards on screen came from that memory and the machine has not
         // answered yet: its first answer replaces them, and drops any host it
         // no longer has.
@@ -119,6 +132,9 @@ export class HostListView {
         this.pollTimer = null;
         this.eventsBound = false;
         this.onLaunchApp = null; // called with (host, app) when an app card is clicked
+        // Called with (host, app) when a card's link button is pressed (issue
+        // #63); without it, the cards carry no link button.
+        this.onAppLink = null;
         // Per-host app state. `apps` is what the grid paints, and it can be on
         // screen while a fetch is still in flight — that is the whole point of
         // the remembered list:
@@ -335,6 +351,14 @@ export class HostListView {
                 this._closeAllMenus();
                 const host = this.hosts.find((h) => h.uuid === renameBtn.dataset.uuid);
                 if (host) this._renameHost(host);
+                return;
+            }
+
+            const shortcutBtn = e.target.closest('.btn-app-shortcut');
+            if (shortcutBtn) {
+                this._closeAllMenus();
+                const host = this.hosts.find((h) => h.uuid === shortcutBtn.dataset.uuid);
+                if (host) this._makeAppShortcut(host);
                 return;
             }
 
@@ -595,11 +619,16 @@ export class HostListView {
         return canSelfUpdate(this._updateInfo, this.hosts);
     }
 
+    /** Booth mode's view of the hosts: --noadmin, or a TV on plain HTTP. */
+    _booth() {
+        return BackendClient.adminLocked || this.plainHttp;
+    }
+
     _renderUpdateBanner() {
         // An update in flight owns the banner (progress bar); never repaint over it.
         if (hostUpdate.busy) return;
         // A booth's visitors can do nothing about an update: the banner stays hidden.
-        if (BackendClient.adminLocked) return;
+        if (this._booth()) return;
         // Wait for the host list: painting "update the host PC by hand" and then
         // flipping it to a one-click button a second later reads as a glitch.
         if (!this._hostsLoaded) return;
@@ -693,7 +722,7 @@ export class HostListView {
 
     async _autoScan() {
         // A booth offers the hosts it was given; discovery would add others.
-        if (!this._active || BackendClient.adminLocked) return;
+        if (!this._active || this._booth()) return;
         try {
             await BackendClient.scanHosts();
         } catch (err) {
@@ -922,7 +951,7 @@ export class HostListView {
                     <h2>${t('hosts.title')}</h2>
                     <div class="hosts-actions">
                         ${
-                            BackendClient.adminLocked
+                            this._booth()
                                 ? ''
                                 : `<button class="btn btn-neutral" id="btn-manual">${t('hosts.addManually')}</button>`
                         }
@@ -1084,16 +1113,14 @@ export class HostListView {
      * rather than the text alone.
      */
     _remoteDesktopHasApp(host) {
-        return (
-            host.returnsFromRemoteDesktop || (host.opensSignInScreen && !BackendClient.adminLocked)
-        );
+        return host.returnsFromRemoteDesktop || (host.opensSignInScreen && !this._booth());
     }
 
     renderCard(host) {
         const cls = host.statusClass;
         // Booth mode leaves the menu one entry, Stop session, and hides it
         // while there is no app to stop.
-        const booth = BackendClient.adminLocked;
+        const booth = this._booth();
         return `
             <div class="host-card ${cls}" data-uuid="${host.uuid}">
                 <div class="host-card-head">
@@ -1110,7 +1137,9 @@ export class HostListView {
                     </div>
                     <span class="status-badge ${cls}">${host.statusLabel}</span>
                     <div class="host-card-menu"${
-                        booth && !(host.currentGameId > 0) ? ' style="display: none"' : ''
+                        this.plainHttp || (booth && !(host.currentGameId > 0))
+                            ? ' style="display: none"'
+                            : ''
                     }>
                         <button class="btn-icon btn-host-menu" data-uuid="${host.uuid}"
                                 aria-haspopup="true" aria-expanded="false"
@@ -1120,6 +1149,18 @@ export class HostListView {
                                 booth
                                     ? ''
                                     : `<button class="host-menu-item btn-rename" data-uuid="${host.uuid}">${t('hosts.rename')}</button>`
+                            }
+                            ${
+                                // A link straight to one of its apps (issue #63):
+                                // a home-screen icon on a phone or a tablet, a
+                                // link to copy on a computer.
+                                !booth && host.isAvailable && this._offersAppLinks(host)
+                                    ? `<button class="host-menu-item btn-app-shortcut" data-uuid="${host.uuid}">${t(
+                                          IS_TOUCH_DEVICE
+                                              ? 'appLink.menuTouch'
+                                              : 'appLink.menuDesktop',
+                                      )}</button>`
+                                    : ''
                             }
                             ${
                                 // Sharing without a stream: the board opens
@@ -1220,8 +1261,14 @@ export class HostListView {
             // at all, virtual ones included. Only its return to the PC's
             // screen brings one back: with the admin's setting on, the grid
             // below has "This PC's screen", which does that when opened.
+            // Somebody signed in on the PC holds the sign-in screen: said
+            // outside a kiosk, which never gets that app anyway.
+            const text =
+                host.signInHeldBySomebody && !this._booth()
+                    ? t('hosts.somebodySignedIn')
+                    : t('hosts.sessionLeftByRemoteDesktop');
             return `<div class="host-body-center host-empty-display">
-                        <p class="host-empty-display-text">${t('hosts.sessionLeftByRemoteDesktop')}</p>
+                        <p class="host-empty-display-text">${text}</p>
                     </div>`;
         }
         if (host.needsCapturePermission) {
@@ -1231,7 +1278,7 @@ export class HostListView {
             return `<div class="host-body-center host-empty-display">
                         <p class="host-empty-display-text">${t('hosts.nativeCapturePermission')}</p>
                         ${
-                            BackendClient.adminLocked
+                            this._booth()
                                 ? ''
                                 : `<button class="btn btn-secondary btn-mac-perm" data-pane="screen">${t('setup.openScreenRecording')}</button>`
                         }
@@ -1248,15 +1295,16 @@ export class HostListView {
             // the grid, since macOS says nothing.
             const inputWarn = host.lacksInputPermission
                 ? `<div class="host-perm-warn"><p>${t('hosts.nativeInputPermission')}</p>${
-                      BackendClient.adminLocked
+                      this._booth()
                           ? ''
                           : `<button class="btn btn-secondary btn-mac-perm" data-pane="accessibility">${t('setup.openAccessibility')}</button>`
                   }</div>`
                 : '';
             return inputWarn + `<div class="host-apps" data-uuid="${host.uuid}"></div>`;
         }
-        // A booth pairs nothing: an unpaired host just shows its badge.
-        if (host.isLocked && BackendClient.adminLocked) return '';
+        // A booth pairs nothing, nor does a TV on plain HTTP: an unpaired host
+        // just shows its badge.
+        if (host.isLocked && this._booth()) return '';
         if (host.isLocked) {
             return `<div class="host-body-center">
                         <button class="btn btn-secondary btn-pair" data-uuid="${host.uuid}">${t('common.pair')}</button>
@@ -1676,6 +1724,159 @@ export class HostListView {
                 }
             </div>
         `;
+    }
+
+    /**
+     * Whether the ⋮ menu of @p host offers a link straight to one of its apps
+     * (issue #63). Not where the server would refuse one: in a booth
+     * (--noadmin), and on a multi-user backend, whose apps are a seat's rather
+     * than the host's. Not on a TV, whose remote has nothing to copy to and no
+     * home screen to add to. And only when the page around this view knows what
+     * to do with it.
+     */
+    _offersAppLinks(host) {
+        if (!host || typeof this.onAppLink !== 'function') return false;
+        if (IS_TV || BackendClient.adminLocked) return false;
+        return host.backendType !== 'wolf' && host.backendType !== 'multiseat';
+    }
+
+    /**
+     * The menu's "Create home app" / "App shortcut…": the app picked in a sheet,
+     * among those the card shows (a display turned off opens nothing, so it is
+     * not offered), then the same way the page has always made a link.
+     */
+    async _makeAppShortcut(host) {
+        const entry = this.appsByHost[host.uuid];
+        const apps = ((entry && entry.apps) || []).filter((a) => !a.isOff);
+        if (!apps.length) {
+            Toast.error(t('appLink.sheetNoApps'));
+            return;
+        }
+        const app = await pickAppForShortcut({ host, apps, touch: IS_TOUCH_DEVICE });
+        if (app && this.onAppLink && !this._destroyed) await this.onAppLink(host, app);
+    }
+
+    /**
+     * Open the link straight to one app this page was opened with (issue #63,
+     * net/appLink.js): find where it points now, ask first if the host's list
+     * says the app may have been renamed, and then press that app's card — the
+     * card itself, so the link does nothing a tap on it would not: the same
+     * checks, the same question when another app is running, the same launch.
+     *
+     * Served once, whatever the outcome: a reload, or a Stop that comes back
+     * here, never opens it again. A server that does not answer at all is the
+     * one case left for later — the page that comes back with it tries again.
+     * @p onName is told the app's name as soon as the host says it.
+     */
+    async openAppLink(alias, onName = null) {
+        const ask = async () => {
+            try {
+                return await BackendClient.getAppLink(alias);
+            } catch (err) {
+                if (err && err.statusCode === 404) return null;
+                throw err;
+            }
+        };
+
+        let where;
+        try {
+            where = await ask();
+            if (!where) {
+                forgetAppLink();
+                Toast.warning(t('appLink.gone'));
+                return;
+            }
+            if (typeof onName === 'function' && where.name) onName(String(where.name));
+            // The list of hosts first: the card to press is on it.
+            await this._hostsArrived();
+            if (this._destroyed) return;
+            const host = this.hosts.find((h) => h.uuid === where.host_uuid);
+            if (!host) {
+                forgetAppLink();
+                Toast.warning(t('appLink.gone'));
+                return;
+            }
+            // A fresh list from the host: the server follows its apps on that
+            // answer, so where the link points is asked again behind it.
+            const entry = await this._refreshApps(host.uuid);
+            if (this._destroyed) return;
+            if (!entry || !entry.apps) {
+                forgetAppLink();
+                Toast.warning(t('appLink.hostUnavailable', { host: host.displayName }));
+                this._showHostCard(host.uuid);
+                return;
+            }
+            where = (await ask()) || where;
+        } catch (err) {
+            console.warn('[MW] Link straight to an app not opened yet:', err);
+            return;
+        }
+        forgetAppLink();
+        if (this._destroyed) return;
+        const host = this.hosts.find((h) => h.uuid === where.host_uuid);
+        const hostName = host ? host.displayName : '';
+
+        let appId = Number(where.app_id) || 0;
+        if (where.state === 'confirm' && where.candidate) {
+            const candidate = String(where.candidate.name || '');
+            const yes = await confirmAction(
+                t('appLink.renamedConfirm', { old: where.name, host: hostName, name: candidate }),
+                { confirmLabel: t('appLink.launchNamed', { name: candidate }), inPage: true },
+            );
+            if (!yes || this._destroyed) {
+                this._showHostCard(where.host_uuid);
+                return;
+            }
+            try {
+                const followed = await BackendClient.confirmAppLink(
+                    alias,
+                    Number(where.candidate.app_id),
+                );
+                appId = Number(followed && followed.app_id) || 0;
+            } catch (err) {
+                console.warn('[MW] Link straight to an app not followed:', err);
+                Toast.error(t('appLink.followFailed'));
+                this._showHostCard(where.host_uuid);
+                return;
+            }
+        } else if (where.state !== 'present') {
+            Toast.info(t('appLink.missing', { name: where.name, host: hostName }));
+            this._showHostCard(where.host_uuid);
+            return;
+        }
+
+        const card = this._appCardFor(where.host_uuid, appId);
+        if (!card || card.classList.contains('app-card--off')) {
+            Toast.info(t('appLink.missing', { name: where.name, host: hostName }));
+            this._showHostCard(where.host_uuid);
+            return;
+        }
+        card.scrollIntoView({ block: 'center' });
+        card.click();
+    }
+
+    /** Resolves once the machine has sent its list of hosts, or after 15 s. */
+    async _hostsArrived() {
+        const until = Date.now() + 15000;
+        while (!this._hostsLoaded && !this._destroyed && Date.now() < until)
+            await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+
+    /** The card of app @p appId on host @p uuid, painted if it is not yet. */
+    _appCardFor(uuid, appId) {
+        const selector = `.host-card[data-uuid="${CSS.escape(uuid)}"] .app-card[data-app-id="${Number(appId)}"]`;
+        let card = this.container.querySelector(selector);
+        if (!card) {
+            this.renderList();
+            card = this.container.querySelector(selector);
+        }
+        return card;
+    }
+
+    /** Brings the card of host @p uuid into view: where the person picks. */
+    _showHostCard(uuid) {
+        const card = this.container.querySelector(`.host-card[data-uuid="${CSS.escape(uuid)}"]`);
+        if (card) card.scrollIntoView({ block: 'start' });
     }
 
     /**

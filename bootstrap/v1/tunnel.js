@@ -151,7 +151,90 @@ const DIAG_STATS_WAIT_MS = 500;
 /** Where a count in the failure report stops: past it, the number says nothing more. */
 const DIAG_COUNT_CAP = 999;
 
+/**
+ * How often the ICE counters are read while the checks run, from the answer
+ * until the channel opens or the attempt is reported (tallyChecks).
+ */
+const DIAG_SAMPLE_MS = 2000;
+
+/** How many candidate pairs the tally keeps: far more than any attempt makes. */
+const DIAG_MAX_PAIRS = 512;
+
 const DIAG_TYPES = new Set(['host', 'srflx', 'prflx', 'relay']);
+
+/** How long the hello waits for the STUN probe of this network (udpGetsOut). */
+const UDP_PROBE_MS = 1500;
+
+/**
+ * A try of this page's found no way through to its machine (it sent the
+ * failure report): the next one says it needs TCP 443 (needs443 in the
+ * hello), the one port some networks let out. In memory only: a new page
+ * asks again.
+ */
+let noRouteBefore = false;
+
+/**
+ * Whether UDP gets out of this network, asked of the introduction server's
+ * own STUN (the one server this page already talks to): true when it
+ * answers, false when nothing came back within `timeoutMs`, null when this
+ * browser cannot ask. A network that lets no UDP out may let out nothing but
+ * TCP 443: the hello then says the page needs it, and the machine asks its
+ * router for it. Advice, and nothing more: a yes, never a port.
+ */
+export async function udpGetsOut(stunHost, timeoutMs = UDP_PROBE_MS) {
+    const PC = globalThis.RTCPeerConnection;
+    if (typeof PC !== 'function') return null;
+    let pc;
+    try {
+        pc = new PC({ iceServers: [{ urls: `stun:${stunHost}:3478` }] });
+    } catch {
+        return null;
+    }
+    return new Promise((resolve) => {
+        let done = false;
+        const finish = (verdict) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            try {
+                pc.close();
+            } catch {
+                /* already closed */
+            }
+            resolve(verdict);
+        };
+        const timer = setTimeout(() => finish(false), timeoutMs);
+        pc.onicecandidate = (ev) => {
+            const c = ev.candidate;
+            // The end of gathering: every server was asked and none answered.
+            if (!c) return finish(false);
+            const type = c.type || (/ typ (\w+)/.exec(c.candidate || '') || [])[1];
+            const udp = (c.protocol || '').toLowerCase() === 'udp' || / udp /i.test(c.candidate);
+            if (type === 'srflx' && udp) finish(true);
+        };
+        try {
+            pc.createDataChannel('probe');
+            pc.createOffer()
+                .then((offer) => pc.setLocalDescription(offer))
+                .catch(() => finish(null));
+        } catch {
+            finish(null);
+        }
+    });
+}
+
+/**
+ * The hello, and whether it says this page needs TCP 443: a try before it
+ * found no way through, or UDP does not get out of this network.
+ */
+export function helloWith443(hello, udpOut, failedBefore) {
+    return failedBefore || udpOut === false ? { ...hello, needs443: true } : hello;
+}
+
+/** FOR THE TESTS ONLY: forget that a try failed. */
+export function forgetNoRoute() {
+    noRouteBefore = false;
+}
 const DIAG_PROTOCOLS = new Set(['udp', 'tcp']);
 
 /**
@@ -176,13 +259,47 @@ export function candidateKind(candidate) {
 }
 
 /**
- * The browser's ICE counters, added up over every candidate pair: checks it
- * sent, answers it had to them, checks it received. Only these numbers are
- * read — never a pair's addresses, ports or URLs. Null when the browser does not
- * answer within DIAG_STATS_WAIT_MS: the report goes without them rather than
- * after the line has closed.
+ * Fold one getStats() report into `tally`: for each candidate pair, the highest
+ * value of each ICE counter seen so far (checks sent, answers had to them,
+ * checks received). Returns how many pairs this report lists.
+ *
+ * Why keep them across reads: a browser drops a pair that never had an answer
+ * (Chrome after some fifteen seconds) and its counters go with it, so a single
+ * read at the deadline found "checks sent 0" for checks that did go out. A pair
+ * is keyed by the report's own id, an opaque name the browser gives it, which
+ * stays in this page. Only the three numbers are read, never a pair's
+ * addresses, ports or URLs.
  */
-export async function checkCounts(pc) {
+export function tallyChecks(tally, stats) {
+    const positive = (value) => (Number.isFinite(value) && value > 0 ? value : 0);
+    let listed = 0;
+    let index = 0;
+    stats.forEach((report) => {
+        if (report.type !== 'candidate-pair') return;
+        listed++;
+        const key = report.id ? String(report.id) : `#${index}`;
+        index++;
+        const prev = tally.get(key);
+        if (!prev && tally.size >= DIAG_MAX_PAIRS) return;
+        tally.set(key, {
+            sent: Math.max(prev?.sent || 0, positive(report.requestsSent)),
+            answered: Math.max(prev?.answered || 0, positive(report.responsesReceived)),
+            received: Math.max(prev?.received || 0, positive(report.requestsReceived)),
+        });
+    });
+    return listed;
+}
+
+/**
+ * The browser's ICE counters for the failure report, added up over every
+ * candidate pair `tally` has seen (tallyChecks), this last read included:
+ * `sent`, `answered`, `received`, `seen` (the pairs counted), and `left` (the
+ * pairs the browser still lists now). Without an answer from the browser within
+ * DIAG_STATS_WAIT_MS, the earlier reads stand alone and `left` is left out: the
+ * report goes without it rather than after the line has closed. Null when no
+ * read ever answered.
+ */
+export async function checkCounts(pc, tally = new Map()) {
     let timer;
     const stats = await Promise.race([
         Promise.resolve()
@@ -193,18 +310,14 @@ export async function checkCounts(pc) {
         }),
     ]);
     clearTimeout(timer);
-    if (!stats) return null;
+    if (!stats && tally.size === 0) return null;
+    const left = stats ? tallyChecks(tally, stats) : null;
     const sum = { sent: 0, answered: 0, received: 0 };
-    const add = (key, value) => {
-        if (Number.isFinite(value) && value > 0)
-            sum[key] = Math.min(sum[key] + value, DIAG_COUNT_CAP);
-    };
-    stats.forEach((report) => {
-        if (report.type !== 'candidate-pair') return;
-        add('sent', report.requestsSent);
-        add('answered', report.responsesReceived);
-        add('received', report.requestsReceived);
-    });
+    for (const pair of tally.values())
+        for (const key of ['sent', 'answered', 'received'])
+            sum[key] = Math.min(sum[key] + pair[key], DIAG_COUNT_CAP);
+    sum.seen = Math.min(tally.size, DIAG_COUNT_CAP);
+    if (left !== null) sum.left = Math.min(left, DIAG_COUNT_CAP);
     return sum;
 }
 
@@ -543,6 +656,10 @@ export class Tunnel {
         this._remoteCount = 0;
         this._answeredAt = null;
         this._diagSent = false;
+        // The ICE counters of every pair seen while the checks ran
+        // (tallyChecks), and the timer that reads them.
+        this._checkTally = new Map();
+        this._checkSampler = null;
 
         this._nextId = 1;
         this._pending = new Map(); // request id → { resolve, reject, head, chunks }
@@ -588,6 +705,9 @@ export class Tunnel {
         }
 
         this._status('calling');
+        // Asked while the line comes up: the hello waits for it, a few hundred
+        // milliseconds where UDP gets out, UDP_PROBE_MS where it does not.
+        this._udpOut = udpGetsOut(location.hostname).catch(() => null);
         await new Promise((resolve, reject) => {
             const deadline = setTimeout(() => {
                 this.overdue = true;
@@ -711,8 +831,11 @@ export class Tunnel {
     async _reportNoRoute(why) {
         if (this._diagSent || this._answeredAt === null || !this._pc) return;
         this._diagSent = true;
+        // The next try of this page says it needs 443 (helloWith443)
+        noRouteBefore = true;
+        this._stopCheckSampler();
         const pc = this._pc;
-        const checks = await checkCounts(pc);
+        const checks = await checkCounts(pc, this._checkTally);
         // Opened while the counters were read: there is nothing to report.
         if (this.connected) return;
         this._sendSignal(
@@ -757,7 +880,8 @@ export class Tunnel {
         if (frame.t === 'ready') {
             this.hostProto = Number.isInteger(frame.v) && frame.v > 0 ? frame.v : 1;
             this._status('binding');
-            this._sendSignal(helloMessage(this.identity));
+            const udpOut = await this._udpOut;
+            this._sendSignal(helloWith443(helloMessage(this.identity), udpOut, noRouteBefore));
             return;
         }
         if (frame.t !== 'msg' || !frame.d) return;
@@ -845,9 +969,43 @@ export class Tunnel {
             return;
         }
         await this._pc.setLocalDescription(answer);
-        if (this._sendSignal({ type: 'sdp', sdp: answer.sdp, sig }))
+        if (this._sendSignal({ type: 'sdp', sdp: answer.sdp, sig })) {
             this._answeredAt = performance.now();
+            this._startCheckSampler();
+        }
         this._status('connecting');
+    }
+
+    /**
+     * Read the ICE counters every DIAG_SAMPLE_MS while the checks run, so the
+     * failure report still counts the pairs the browser has dropped by then
+     * (tallyChecks). Stops when the channel opens, when the report goes, and
+     * at teardown. A read still pending when the next one is due is not doubled.
+     */
+    _startCheckSampler() {
+        if (this._checkSampler) return;
+        const pc = this._pc;
+        let reading = false;
+        this._checkSampler = setInterval(async () => {
+            if (this.connected || this._diagSent || this._pc !== pc) {
+                this._stopCheckSampler();
+                return;
+            }
+            if (reading) return;
+            reading = true;
+            try {
+                tallyChecks(this._checkTally, await pc.getStats());
+            } catch {
+                /* closed meanwhile: the report reads what it has */
+            } finally {
+                reading = false;
+            }
+        }, DIAG_SAMPLE_MS);
+    }
+
+    _stopCheckSampler() {
+        if (this._checkSampler) clearInterval(this._checkSampler);
+        this._checkSampler = null;
     }
 
     /**
@@ -952,6 +1110,7 @@ export class Tunnel {
     }
 
     _teardown(why) {
+        this._stopCheckSampler();
         for (const [, socket] of this._sockets) socket._closed(why);
         this._sockets.clear();
         for (const [, waiter] of this._pending) waiter.reject(new Error(why));
@@ -1347,6 +1506,34 @@ export function shareTokenFromLocation() {
         if (part.startsWith('t=')) {
             const token = decodeURIComponent(part.slice(2));
             if (SHARE_TOKEN_SHAPE.test(token)) return token;
+        }
+    }
+    return null;
+}
+
+/**
+ * The link straight to one app this address carries (`go=`, issue #63), or
+ * null.
+ *
+ * A home-screen icon that opens one computer's Desktop in one tap: the alias
+ * names the app, the host this page reaches keeps what it points at. It is no
+ * key and opens nothing — the application still asks for the session, and
+ * launches only what a tap on the app's card would. It rides in the fragment
+ * for the reason everything here does: the introduction server is never told
+ * which app anyone opens.
+ *
+ * Read without decoding, against the exact shape the host mints (ten letters
+ * and digits): it goes back into the address handed to location.replace(), and
+ * anything else is simply not carried. Read apart from k= and t=: a bad one
+ * costs itself and nothing else.
+ */
+const APP_LINK_SHAPE = /^[A-Za-z0-9]{10}$/;
+
+export function appLinkFromLocation() {
+    for (const part of hashParts()) {
+        if (part.startsWith('go=')) {
+            const alias = part.slice(3);
+            if (APP_LINK_SHAPE.test(alias)) return alias;
         }
     }
     return null;

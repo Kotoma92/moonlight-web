@@ -20,6 +20,7 @@
  */
 
 import { t } from '../i18n/i18n.js';
+import { lineReady, notCarriedSoFar } from '../net/tunnelBridge.js';
 
 /**
  * Ride out a gap instead of asking the host for a keyframe. **The A/B switch.**
@@ -76,11 +77,19 @@ const RIDE_OUT_LOSS = true;
  */
 
 import {
+    LAUNCH_LABEL,
+    QUIT_TICKET_LABEL,
     loadOrCreateIdentity,
+    quitProofFields,
+    quitTicketFields,
     rememberHostIdentity,
+    signLaunchProof,
     signPairApproval,
     signPairRefusal,
     signShareOwnerProof,
+    signBoothProof,
+    startProofFields,
+    stopProofFields,
 } from '../util/pairingCrypto.js';
 import {
     CANVAS_TEARING_IS_REAL,
@@ -93,7 +102,45 @@ import { currentRefreshMilliHz } from '../util/RefreshRate.js';
 import { canCropFrames } from '../stream/FrameCrop.js';
 import { STREAM_STATE_TIMEOUT_MS } from '../stream/CrashRelaunch.js';
 
+/**
+ * Whether @p err is the host refusing a launch, a Stop or stop-session because
+ * this browser is not the one its session was paired with (LaunchGate on the
+ * backend): a PIN mends it, nothing else does, and nothing is retried.
+ */
+export function isLaunchKeyRefusal(err) {
+    const code = err?.responseBody?.code;
+    return err?.statusCode === 409 && (code === 'key_refused' || code === 'launch_proof_required');
+}
+
+/**
+ * Refusals the server names with a `code` the page says in the viewer's
+ * language rather than the server's English `message`.
+ */
+const TRANSLATED_ERROR_CODES = Object.freeze({
+    host_add_failed: 'hosts.addFailed',
+    too_many_attempts: 'hosts.tooManyAttempts',
+    restart_too_soon: 'hosts.restartTooSoon',
+    pairing_in_progress: 'hosts.pairingInProgress',
+});
+
+/** How long the challenge of a launch or a Stop is waited for. */
+const LAUNCH_PROOF_TIMEOUT_MS = 10000;
+
 export class BackendClient {
+    /**
+     * Told when a Stop or stop-session was refused for this browser's key
+     * (isLaunchKeyRefusal): the page asks for the PIN. A launch's refusal is
+     * the launch's own failure, said where it is caught.
+     * @type {null | (() => void)}
+     */
+    static onLaunchKeyRefused = null;
+    /**
+     * This page's quit tickets, one per stream it runs: what its closing sends
+     * to end that stream (quitBeaconBodies). In memory only — never stored,
+     * never in a URL.
+     * @type {Map<string, {hostId: string, slot: number, streamId: string, ticket: {nonce: string, sig: string} | null}>}
+     */
+    static _quitTickets = new Map();
     /** Cached promise for the per-run admin key (see _adminKey). */
     static _adminKeyPromise = null;
     /* Set once this document has actually held a session. It gates the reload
@@ -151,6 +198,9 @@ export class BackendClient {
         try {
             body = await resp.json();
             msg = body.message || body.error || '';
+            // Said in the viewer's own language where the server names it.
+            const key = body && TRANSLATED_ERROR_CODES[body.code];
+            if (key) msg = t(key);
         } catch (_) {
             // Response body is not JSON or empty
         }
@@ -334,6 +384,25 @@ export class BackendClient {
     static async getAppList(hostId) {
         return this.get(`/api/hosts/${hostId}/apps`);
     }
+    /**
+     * The link straight to one app of a host (issue #63): `{ alias }`, the same
+     * alias each time the same app is asked for.
+     */
+    static async createAppLink(hostId, appId) {
+        return this.post('/api/app-links', { host_uuid: hostId, app_id: appId });
+    }
+    /**
+     * Where a link straight to an app points: `{ host_uuid, app_id, name,
+     * state }`, state being "present", "missing" or "confirm" (then with
+     * `candidate: { app_id, name }`, the app that may be it renamed).
+     */
+    static async getAppLink(alias) {
+        return this.get(`/api/app-links/${encodeURIComponent(alias)}`);
+    }
+    /** The person said yes: the link follows its candidate, @p appId. */
+    static async confirmAppLink(alias, appId) {
+        return this.post(`/api/app-links/${encodeURIComponent(alias)}/confirm`, { app_id: appId });
+    }
     /** Backend types this server can drive, so the UI never hardcodes them. */
     static async getBackendTypes() {
         return this.get('/api/backends');
@@ -420,36 +489,108 @@ export class BackendClient {
         return id.slice(0, 14) + last.toString(16).padStart(2, '0').toUpperCase();
     }
 
+    /**
+     * A launch, a Stop or stop-session of this browser's, signed by its pairing
+     * key over the host's single-use challenge (LaunchGate on the backend), when
+     * the host asks for one: {nonce, sig}, or null when it does not (through the
+     * tunnel, a session without a key) or there is no key to sign with.
+     * @param {string} hostId
+     * @param {string[]} fields  what the request does (pairingCrypto's *ProofFields)
+     */
+    static async _launchProof(hostId, fields) {
+        const challenge = await this.post(
+            `/api/hosts/${hostId}/launch-proof`,
+            {},
+            { timeoutMs: LAUNCH_PROOF_TIMEOUT_MS },
+        );
+        if (!challenge?.required || !challenge.nonce) return null;
+        const sig = await signLaunchProof(LAUNCH_LABEL, challenge.host_id, challenge.nonce, fields);
+        return sig ? { nonce: challenge.nonce, sig } : null;
+    }
+
+    /**
+     * Once a stream runs: the ticket its page's closing sends to end it, drawn
+     * for that one stream and signed now, since a closing page cannot wait for
+     * a challenge. Not awaited: a ticket that does not come leaves the closing
+     * without one, and the host keeps the app running, as on a lost beacon.
+     */
+    static _armQuitTicket(hostId, slot, streamId) {
+        const key = `${hostId}|${slot}`;
+        this._quitTickets.set(key, { hostId, slot, streamId, ticket: null });
+        (async () => {
+            const answer = await this.post(
+                `/api/hosts/${hostId}/quit-ticket`,
+                { session_slot: slot, stream_id: streamId },
+                { timeoutMs: LAUNCH_PROOF_TIMEOUT_MS },
+            );
+            if (!answer?.required || !answer.nonce) return;
+            const sig = await signLaunchProof(
+                QUIT_TICKET_LABEL,
+                answer.host_id,
+                answer.nonce,
+                quitTicketFields(hostId, slot, streamId),
+            );
+            const entry = this._quitTickets.get(key);
+            // A later launch on this slot drew its own meanwhile.
+            if (sig && entry && entry.streamId === streamId)
+                entry.ticket = { nonce: answer.nonce, sig };
+        })().catch((e) => console.warn('[MW] No quit ticket for this stream:', e?.message));
+    }
+
+    /** The tickets of @p hostId's streams this page ended itself: spent. */
+    static _forgetQuitTickets(hostId, slot) {
+        for (const [key, entry] of this._quitTickets)
+            if (entry.hostId === hostId && (!Number.isInteger(slot) || entry.slot === slot))
+                this._quitTickets.delete(key);
+    }
+
+    /**
+     * What a closing page sends to end its streams on @p hostId, one body per
+     * beacon: each stream's ticket on its own slot. Without a ticket — the host
+     * asked for none, or one did not come — the bare Stop it always sent.
+     * @returns {object[]}
+     */
+    static quitBeaconBodies(hostId) {
+        const bodies = [];
+        for (const entry of this._quitTickets.values())
+            if (entry.hostId === hostId && entry.ticket)
+                bodies.push({ session_slot: entry.slot, quit_ticket: entry.ticket });
+        return bodies.length ? bodies : [{}];
+    }
+
     static async launchApp(hostId, appId, streamingSettings = {}) {
-        return this.post(
+        const body = {
+            appId,
+            client_uniqueid: this.clientUniqueId(),
+            ride_out_loss: RIDE_OUT_LOSS && decoderRidesOutGaps(),
+            // False only on a device whose decoder fell silent under the
+            // encoder's reference repairs (decoderTakesReferenceRepairs).
+            ref_invalidation: decoderTakesReferenceRepairs(),
+            // The view cuts a decoded frame to the size the host announces
+            // (stream/FrameCrop.js): the native host may then pad an AV1
+            // frame past the picture instead of shrinking the picture.
+            crops_to_frame: canCropFrames(),
+            // This screen's measured refresh and whether frames wait for
+            // its vsync (tearing off). The native host runs a vsync client
+            // at a divisor of its refresh so frames land on its grid — see
+            // util/RefreshRate.js. Other hosts ignore both.
+            client_refresh_mhz: currentRefreshMilliHz(),
+            client_vsync: !resolveTearing(streamingSettings),
+            // And whether that tearing is real (Chromium on Windows): the
+            // native host then sends every picture for a moment after a
+            // press. Other hosts ignore it.
+            client_tearing_real: CANVAS_TEARING_IS_REAL,
+            // MWSR's sharpness by zone: the native host's frames then
+            // carry their grid (stream/MwsrZoneBlock.js). A lab key for
+            // now (mwsrMapWanted); other hosts ignore it.
+            mwsr_map: mwsrMapWanted(),
+            ...streamingSettings,
+        };
+        const proof = await this._launchProof(hostId, startProofFields(hostId, body));
+        if (proof) body.launch_proof = proof;
+        const result = await this.post(
             `/api/hosts/${hostId}/start`,
-            {
-                appId,
-                client_uniqueid: this.clientUniqueId(),
-                ride_out_loss: RIDE_OUT_LOSS && decoderRidesOutGaps(),
-                // False only on a device whose decoder fell silent under the
-                // encoder's reference repairs (decoderTakesReferenceRepairs).
-                ref_invalidation: decoderTakesReferenceRepairs(),
-                // The view cuts a decoded frame to the size the host announces
-                // (stream/FrameCrop.js): the native host may then pad an AV1
-                // frame past the picture instead of shrinking the picture.
-                crops_to_frame: canCropFrames(),
-                // This screen's measured refresh and whether frames wait for
-                // its vsync (tearing off). The native host runs a vsync client
-                // at a divisor of its refresh so frames land on its grid — see
-                // util/RefreshRate.js. Other hosts ignore both.
-                client_refresh_mhz: currentRefreshMilliHz(),
-                client_vsync: !resolveTearing(streamingSettings),
-                // And whether that tearing is real (Chromium on Windows): the
-                // native host then sends every picture for a moment after a
-                // press. Other hosts ignore it.
-                client_tearing_real: CANVAS_TEARING_IS_REAL,
-                // MWSR's sharpness by zone: the native host's frames then
-                // carry their grid (stream/MwsrZoneBlock.js). A lab key for
-                // now (mwsrMapWanted); other hosts ignore it.
-                mwsr_map: mwsrMapWanted(),
-                ...streamingSettings,
-            },
+            body,
             // Fail fast if the backend hangs/crashes instead of waiting for the
             // browser/proxy ~30s gateway timeout.
             //
@@ -461,6 +602,14 @@ export class BackendClient {
             // backend kept going, and the next attempt hit the very same wall.
             { timeoutMs: 25000 },
         );
+        if (
+            result?.status === 'streaming' &&
+            Number.isInteger(result.slot) &&
+            typeof result.stream_id === 'string' &&
+            result.stream_id
+        )
+            this._armQuitTicket(hostId, result.slot, result.stream_id);
+        return result;
     }
     /**
      * How the stream this page knows as @p streamId ended, asked once its
@@ -505,11 +654,17 @@ export class BackendClient {
         // never arrive while the UI is stuck in the quit animation.
         // extra: dual-stream scoping — { session_slot, client_uniqueid } quits
         // one slot only (the caller passes the slot's own uniqueid).
-        return this.post(
-            `/api/hosts/${hostId}/quit`,
-            { client_uniqueid: this.clientUniqueId(), ...extra },
-            { timeoutMs: 5000 },
-        );
+        const body = { client_uniqueid: this.clientUniqueId(), ...extra };
+        const proof = await this._launchProof(hostId, quitProofFields(hostId, body));
+        if (proof) body.launch_proof = proof;
+        try {
+            const answer = await this.post(`/api/hosts/${hostId}/quit`, body, { timeoutMs: 5000 });
+            this._forgetQuitTickets(hostId, body.session_slot);
+            return answer;
+        } catch (e) {
+            if (isLaunchKeyRefusal(e)) this.onLaunchKeyRefused?.();
+            throw e;
+        }
     }
 
     /**
@@ -546,11 +701,59 @@ export class BackendClient {
         // The device: where each device has its own seat (MultiSeat), Quit is
         // this device's seat's. Ignored by every other host. 40 s: the host
         // answers once the app is gone, after its own exit timeout.
-        return this.post(
-            `/api/hosts/${hostId}/stop-session`,
-            { client_uniqueid: this.clientUniqueId() },
-            { timeoutMs: 40000 },
-        );
+        const body = { client_uniqueid: this.clientUniqueId() };
+        const proof = await this._launchProof(hostId, stopProofFields(hostId));
+        if (proof) body.launch_proof = proof;
+        try {
+            const answer = await this.post(`/api/hosts/${hostId}/stop-session`, body, {
+                timeoutMs: 40000,
+            });
+            this._forgetQuitTickets(hostId);
+            return answer;
+        } catch (e) {
+            if (isLaunchKeyRefusal(e)) this.onLaunchKeyRefused?.();
+            throw e;
+        }
+    }
+
+    /**
+     * A launch (launchApp), made once more when the line to the machine
+     * dropped under it.
+     *
+     * Through the rendezvous a launch rides the line, and a line can look open
+     * and carry nothing: on 15/11/2026 an iPhone back from 35 minutes in the
+     * background pressed a card a second after its return, the launch went out
+     * on the dead line, failed when the transport gave up on it four seconds
+     * later, and the line came back a second after that. The second press
+     * worked. That second press is made here, once, on the new line.
+     *
+     * Only when the line failed to carry one of this launch's own requests:
+     * the service worker then answers 502 itself, and the bridge counts the
+     * request as not carried (notCarriedSoFar). Anything the host answered — a
+     * 409, a key refused, a 403, a quota — is reported as it is and never asked
+     * again, even when the line dropped and came back in between: a second
+     * refusal would count twice against the lock-out and say something the
+     * host never said. Safe whether or not the first /start reached the host:
+     * a /start from this device for the same app on the same host takes its
+     * own slot back, as a quality switch or a transport fallback does.
+     * launchApp is made again from its start, so nothing of the first launch
+     * is replayed.
+     */
+    static async launchAppKeepingLine(hostId, appId, streamingSettings = {}) {
+        const launchPaths = `/api/hosts/${hostId}/`;
+        const before = notCarriedSoFar('POST', launchPaths);
+        try {
+            return await this.launchApp(hostId, appId, streamingSettings);
+        } catch (e) {
+            const notCarried =
+                e?.statusCode === 502 && notCarriedSoFar('POST', launchPaths) > before;
+            if (!notCarried) throw e;
+            console.warn(
+                '[MW] The line dropped under the launch — asking once more on the new one',
+            );
+            await lineReady();
+            return this.launchApp(hostId, appId, streamingSettings);
+        }
     }
 
     // ── Session sharing ────────────────────────────────────────────────────
@@ -649,6 +852,68 @@ export class BackendClient {
         return this.post(`/api/share/slots/${slot}/deactivate`);
     }
 
+    // A booth's stream PIN (booth_stream_pin, issue #68). Every request is
+    // signed by this browser's pairing key over the host's single-use
+    // challenge, for that one action on that one host's stream — through the
+    // tunnel too. The booth's own machine has no key and signs nothing.
+
+    /**
+     * The PIN of the stream this browser started on @p hostUuid, or a new one.
+     * → {pin, generation, changed_by_failures}
+     * @param {string} hostUuid
+     * @param {'read'|'new'} [action]
+     */
+    static async boothPin(hostUuid, action = 'read') {
+        return this._boothPostProven(
+            action === 'new' ? 'booth_pin_new' : 'booth_pin_read',
+            hostUuid,
+            '/api/booth/pin',
+            { host_uuid: hostUuid, action },
+        );
+    }
+    /**
+     * Join the stream another device is watching on @p hostUuid with its PIN.
+     * → {status, slot, url} — the guest page to open; the cookie is set.
+     * @param {string} hostUuid
+     * @param {number|undefined} appId
+     * @param {string} pin
+     */
+    static async boothJoin(hostUuid, appId, pin) {
+        const body = { host_uuid: hostUuid, pin };
+        if (appId > 0) body.app_id = appId;
+        return this._boothPostProven('booth_join', hostUuid, '/api/booth/join', body);
+    }
+    /**
+     * What a start that takes another device's stream over with its PIN adds
+     * to its body, for that one start: the PIN, and this browser's proof for
+     * that one take-over on that one host. → {booth_pin, owner_proof?}
+     * @param {string} hostUuid
+     * @param {string} pin
+     */
+    static async boothTakeoverFields(hostUuid, pin) {
+        const fields = { booth_pin: pin };
+        const challenge = await this.post('/api/share/owner-proof', {});
+        if (challenge?.nonce) {
+            const sig = await signBoothProof(
+                challenge.host_id,
+                challenge.nonce,
+                'booth_takeover',
+                hostUuid,
+            );
+            if (sig) fields.owner_proof = { nonce: challenge.nonce, sig };
+        }
+        return fields;
+    }
+    static async _boothPostProven(action, hostUuid, path, body) {
+        const payload = { ...body };
+        const challenge = await this.post('/api/share/owner-proof', {});
+        if (challenge?.nonce) {
+            const sig = await signBoothProof(challenge.host_id, challenge.nonce, action, hostUuid);
+            if (sig) payload.owner_proof = { nonce: challenge.nonce, sig };
+        }
+        return this.post(path, payload);
+    }
+
     // Player side: no session cookie, no admin key — the mw_player cookie the
     // PIN buys is the only credential, and it only opens these four.
 
@@ -658,14 +923,20 @@ export class BackendClient {
     static async playerPin(token, pin) {
         return this.post('/api/share/player/pin', { token, pin });
     }
-    /** @param {string} [aspect] "W:H" override; omitted, the backend reuses the
+    /** @param {number|'auto'} height a rung, or 'auto': the backend works it
+     *  out from @p screen (issue #67), and no height is sent.
+     *  @param {string} [aspect] "W:H" override; omitted, the backend reuses the
      *  ratio the owner's session settled on for that host.
      *  @param {number} [transportIndex] rung of the transport chain to try; a
      *  later rung replaces the guest's own failed one.
      *  @param {string} [codec] 'h264' after this browser failed to decode the
      *  codec the backend picked; omitted, the backend picks.
      *  @param {boolean} [udpBlocked] this browser's STUN probe got no answer:
-     *  the backend skips the UDP rungs for an internet guest. */
+     *  the backend skips the UDP rungs for an internet guest.
+     *  @param {{screen?: string|null, tv?: boolean, degrade?: number}} [screen]
+     *  for Auto: this screen's "WxH" in device pixels and whether it is a TV's
+     *  (guestScreen); and, for a step of the guest's congestion ladder
+     *  (stream/GuestLadder.js), the step its leg relaunches at, 0 to 8. */
     static async playerJoin(
         token,
         height,
@@ -674,13 +945,23 @@ export class BackendClient {
         codec,
         udpBlocked,
         reconnectOf,
+        screen,
     ) {
-        const body = aspect ? { token, height, aspect } : { token, height };
+        /** @type {Record<string, unknown>} */
+        const body = { token };
+        if (height === 'auto') {
+            body.auto = true;
+            if (screen && typeof screen.screen === 'string') body.screen = screen.screen;
+            if (screen && screen.tv === true) body.tv = true;
+        } else body.height = height;
+        if (aspect) body.aspect = aspect;
         if (transportIndex > 0) body.transport_index = transportIndex;
         if (codec) body.codec = codec;
         if (udpBlocked) body.udp_blocked = true;
         // Back after the worker of that stream crashed (stream/CrashRelaunch.js).
         if (reconnectOf) body.reconnect_of = reconnectOf;
+        // A step of the ladder, on any rung: the backend works the picture out.
+        if (screen && Number.isInteger(screen.degrade)) body.degrade = screen.degrade;
         // As launchApp's: a guest's browser decodes through a gap too, and a
         // native host then gives their stream the owner's refresh wave.
         body.ride_out_loss = RIDE_OUT_LOSS && decoderRidesOutGaps();
@@ -811,6 +1092,8 @@ export class BackendClient {
         this.adminLocked = status.admin_locked === true;
         // share_in_booth_mode (issue #40): the booth still offers Share.
         this.boothShare = this.adminLocked && status.booth_share === true;
+        // booth_stream_pin (issue #68): a stream's PIN in place of Share.
+        this.boothPinMode = this.adminLocked && status.booth_pin === true;
         return status;
     }
     /** End this browser's own session and clear its cookie. Works from anywhere
@@ -1047,6 +1330,25 @@ export class BackendClient {
         return this.post('/api/admin/settings', settings);
     }
 
+    // ── Connection history (Admin → Active Sessions) ─────────────────────────
+
+    /**
+     * The connection history (issue #42): one CSV line per stream of the last
+     * 90 days. Asked with a POST so that the admin key goes with it: the route
+     * answers the administrator alone.
+     * @returns {Promise<Blob>}
+     */
+    static async downloadConnectionHistory() {
+        const path = '/api/admin/connection-history';
+        /** @type {Record<string, string>} */
+        const headers = { 'Content-Type': 'application/json' };
+        const adminKey = await this._adminKey();
+        if (adminKey) headers['X-MW-Admin-Key'] = adminKey;
+        const resp = await fetch(path, { method: 'POST', headers, body: '{}', cache: 'no-store' });
+        if (!resp.ok) return this._handleError(resp, path);
+        return resp.blob();
+    }
+
     // ── Logs archive (Admin → Advanced) ─────────────────────────────────────────
 
     /** Start building the .zip; answers with its progress. 409 while one runs. */
@@ -1080,6 +1382,26 @@ export class BackendClient {
             onProgress(received, total);
         }
         return new Blob(parts, { type: 'application/zip' });
+    }
+
+    // ── Feedback (Admin → Feedback) ─────────────────────────────────────────────
+
+    /**
+     * Whether this server can send feedback, its bound on the message and what
+     * the "Include version" box would attach. Owner only; an older server has
+     * no such route (404).
+     * @returns {Promise<{available: boolean, max_message: number, attachment: {version?: string, edition?: string, os?: string}}>}
+     */
+    static async getFeedbackStatus() {
+        return this.get('/api/feedback');
+    }
+    /**
+     * Send it. The server waits at least 5 s on the relay's challenge before it
+     * posts, then up to 15 s on each request: a minute covers it.
+     * @param {{message: string, email: string, include_version: boolean, website: string}} body
+     */
+    static async sendFeedback(body) {
+        return this.post('/api/feedback', body, { timeoutMs: 60000 });
     }
 
     // ── Streaming Settings ───────────────────────────────────────────────────────

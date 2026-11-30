@@ -19,6 +19,8 @@
 
 #include "WorkerService.h"
 #include "common/Edition.h"
+#include "common/LaunchLock.h"
+#include "common/OwnerAccount.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -71,6 +73,17 @@ QString sessionUserName(DWORD sessionId)
     }
     if (buffer) ::WTSFreeMemory(buffer);
     return name;
+}
+
+/// Whether this very process runs as the account the installation was made
+/// by: the "console user" of a launch forced from a desktop, for testing.
+bool thisProcessIsOwner()
+{
+    HANDLE token = nullptr;
+    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    const bool owner = mw::owneraccount::isOwner(mw::owneraccount::machineStore(), token);
+    ::CloseHandle(token);
+    return owner;
 }
 
 /// The token a console launch runs under, or null with `info.reason` filled.
@@ -412,6 +425,22 @@ bool launchesElsewhere()
 #endif
 }
 
+bool consoleUserIsOwner()
+{
+#ifdef Q_OS_WIN
+    // Testing from a desktop: the "console user" is ourselves.
+    if (forcedForTesting() && ownSessionId() != 0) return thisProcessIsOwner();
+    Info info;
+    HANDLE token = acquireConsoleToken(info);
+    if (!token) return false;
+    const bool owner = mw::owneraccount::isOwner(mw::owneraccount::machineStore(), token);
+    ::CloseHandle(token);
+    return owner;
+#else
+    return false;
+#endif
+}
+
 Info query()
 {
     Info info;
@@ -599,6 +628,8 @@ struct ConsoleProcess::Impl
     std::atomic<bool> running{false};
     std::mutex writeMutex;
     QString user;
+    /// See runsAsOwner().
+    bool ownerAccount = false;
 };
 
 bool ConsoleSession::startAsConsoleUser(const QString& program, const QStringList& args,
@@ -690,9 +721,12 @@ bool ConsoleProcess::start(const QString& program, const QStringList& args, QStr
         // Testing from a desktop: no token, plain CreateProcess, everything
         // else — pipes, handle list, environment, desktop — exactly as below.
         d->user = QStringLiteral("(this session)");
+        d->ownerAccount = thisProcessIsOwner();
     } else {
         token = acquireConsoleToken(info);
         if (!token) return fail(info.reason);
+        // Whose process the child will be, from the token it is started with.
+        d->ownerAccount = mw::owneraccount::isOwner(mw::owneraccount::machineStore(), token);
         d->user = info.userName +
                   (info.elevated ? QStringLiteral(" (elevated)") : QStringLiteral(" (standard)"));
     }
@@ -718,10 +752,18 @@ bool ConsoleProcess::start(const QString& program, const QStringList& args, QStr
     ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
     std::vector<unsigned char> attrStorage(attrSize);
     auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrStorage.data());
-    bool attrsOk = ::InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize) != 0;
-    if (attrsOk) {
-        attrsOk = ::UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
-                                              sizeof(inherit), nullptr, nullptr) != 0;
+    const bool listMade = ::InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize) != 0;
+    if (!listMade || !::UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                  inherit, sizeof(inherit), nullptr, nullptr)) {
+        // The child receives these three handles or is not started
+        const DWORD listError = ::GetLastError();
+        if (listMade) ::DeleteProcThreadAttributeList(attrs);
+        in.closeBoth();
+        out.closeBoth();
+        err.closeBoth();
+        if (token) ::CloseHandle(token);
+        return fail(
+            QStringLiteral("the child's handle list could not be made (error %1)").arg(listError));
     }
 
     // ── Environment and desktop ──────────────────────────────────────────────
@@ -738,7 +780,7 @@ bool ConsoleProcess::start(const QString& program, const QStringList& args, QStr
     si.StartupInfo.hStdInput = in.read;
     si.StartupInfo.hStdOutput = out.write;
     si.StartupInfo.hStdError = err.write;
-    si.lpAttributeList = attrsOk ? attrs : nullptr;
+    si.lpAttributeList = attrs;
 
     QString commandLine = quoteArg(program);
     for (const QString& arg : args)
@@ -747,22 +789,28 @@ bool ConsoleProcess::start(const QString& program, const QStringList& args, QStr
     const std::wstring app = program.toStdWString();
     const std::wstring cwd = QFileInfo(program).absolutePath().toStdWString();
 
-    DWORD flags = CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
-    if (attrsOk) flags |= EXTENDED_STARTUPINFO_PRESENT;
+    const DWORD flags =
+        CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
 
     PROCESS_INFORMATION pi = {};
     BOOL created;
-    if (token) {
-        created = ::CreateProcessAsUserW(token, app.c_str(), cmd.data(), nullptr, nullptr, TRUE,
-                                         flags, env, cwd.c_str(), &si.StartupInfo, &pi);
-    } else {
-        created = ::CreateProcessW(app.c_str(), cmd.data(), nullptr, nullptr, TRUE, flags, env,
-                                   cwd.c_str(), &si.StartupInfo, &pi);
+    DWORD createError = 0;
+    {
+        // Under the lock a stream worker is started under: nothing that must
+        // not reach it is being made on another thread (common/LaunchLock.h)
+        const std::lock_guard<std::mutex> launch(mw::launch::lock());
+        if (token) {
+            created = ::CreateProcessAsUserW(token, app.c_str(), cmd.data(), nullptr, nullptr, TRUE,
+                                             flags, env, cwd.c_str(), &si.StartupInfo, &pi);
+        } else {
+            created = ::CreateProcessW(app.c_str(), cmd.data(), nullptr, nullptr, TRUE, flags, env,
+                                       cwd.c_str(), &si.StartupInfo, &pi);
+        }
+        createError = created ? 0 : ::GetLastError();
     }
-    const DWORD createError = created ? 0 : ::GetLastError();
 
     if (env) ::DestroyEnvironmentBlock(env);
-    if (attrsOk) ::DeleteProcThreadAttributeList(attrs);
+    ::DeleteProcThreadAttributeList(attrs);
     if (token) ::CloseHandle(token);
     // The child holds its own copies now; ours would only keep the pipes from
     // ever reporting end-of-file.
@@ -1055,4 +1103,9 @@ qint64 ConsoleProcess::processId() const
 QString ConsoleProcess::userName() const
 {
     return d->user;
+}
+
+bool ConsoleProcess::runsAsOwner() const
+{
+    return d->ownerAccount;
 }

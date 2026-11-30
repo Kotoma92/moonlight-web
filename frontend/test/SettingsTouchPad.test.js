@@ -7,6 +7,21 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
+const { editors } = vi.hoisted(() => ({ editors: [] }));
+vi.mock('../js/ui/TouchPadLayoutEditor.js', () => ({
+    TouchPadLayoutEditor: class {
+        constructor(container, options) {
+            this.container = container;
+            this.options = options;
+            this.opened = false;
+            editors.push(this);
+        }
+        open() {
+            this.opened = true;
+        }
+    },
+}));
+
 vi.mock('../js/api/BackendClient.js', () => ({
     BackendClient: {
         getAuthStatus: vi.fn(async () => ({ has_session: false })),
@@ -72,26 +87,53 @@ describe('SettingsView on-screen controller section', () => {
         expect(view._renderTouchPadSection()).toBe('');
     });
 
-    it('shows the defaults, the opacity up to 100%', () => {
+    it('shows the defaults, and one entry for everything the editor sets', () => {
         setTouch(true);
         paint();
         expect(field('mode').value).toBe('auto');
-        expect(field('scale').value).toBe('100');
-        expect(field('scale').min).toBe('80');
-        expect(field('scale').max).toBe('140');
-        expect(field('opacity').value).toBe('100');
-        expect(field('opacity').min).toBe('20');
-        expect(field('opacity').max).toBe('100');
         expect(field('vibrate').checked).toBe(true);
         expect(field('outside').value).toBe('mouse');
+        // Size, opacity and layout are the editor's now, behind one button.
+        for (const gone of ['scale', 'opacity', 'layout']) expect(field(gone)).toBeNull();
+        expect(field('edit').textContent).toContain('text:settings.touchPadCustomizeButton');
     });
 
-    it('reads back what the viewer set', () => {
+    it('says in one line how the controller is set', () => {
         setTouch(true);
+        view._touchPad = touchPadSettings({
+            touch_pad_scale: 1.2,
+            touch_pad_opacity: 0.45,
+            touch_pad_layout: { preset: 'left' },
+        });
+        paint();
+        expect(field('summary').textContent).toBe(
+            [
+                'text:settings.touchPadLayoutLeft',
+                'text:settings.touchPadSummarySize',
+                'text:settings.touchPadSummaryOpacity',
+            ].join(' · '),
+        );
+        view._touchPad = touchPadSettings({
+            touch_pad_layout: { portrait: { a: { x: 0.5, y: 0.5, s: 1 } } },
+        });
+        expect(view._touchPadSummary()).toContain('text:settings.touchPadSummaryMoved');
+        // The pad style leads the line, unless it is the Xbox one.
+        expect(view._touchPadSummary()).not.toContain('text:settings.touchPadStyle');
+        view._touchPad = touchPadSettings({ touch_pad_style: 'switch' });
+        expect(view._touchPadSummary().split(' · ')[0]).toBe('text:settings.touchPadStyleSwitch');
+    });
+
+    it('keeps an Xbox pad unless a known style was saved', () => {
+        expect(touchPadSettings({}).style).toBe('xbox');
+        expect(touchPadSettings({ touch_pad_style: 'ps' }).style).toBe('ps');
+        expect(touchPadSettings({ touch_pad_style: 'gamecube' }).style).toBe('xbox');
+    });
+
+    it('reads back what the viewer set, and what the editor last gave', () => {
+        setTouch(true);
+        view._touchPad = touchPadSettings({ touch_pad_scale: 1.2, touch_pad_opacity: 0.45 });
         paint();
         field('mode').value = 'always';
-        field('scale').value = '120';
-        field('opacity').value = '45';
         field('vibrate').checked = false;
         field('outside').value = 'ignore';
         expect(view._readTouchPadSection()).toEqual({
@@ -100,6 +142,8 @@ describe('SettingsView on-screen controller section', () => {
             opacity: 0.45,
             vibrate: false,
             outside: 'ignore',
+            layout: { preset: 'default', landscape: {}, portrait: {} },
+            style: 'xbox',
         });
     });
 
@@ -110,17 +154,13 @@ describe('SettingsView on-screen controller section', () => {
         expect(view._readTouchPadSection().mode).toBe('never');
     });
 
-    it('saves on every change, and shows a slider as it moves', () => {
+    it('saves on every change', () => {
         setTouch(true);
         paint();
-        field('opacity').value = '60';
-        field('opacity').dispatchEvent(new Event('input'));
-        expect(field('opacity-value').textContent).toBe('60');
-        expect(view._autoSave).not.toHaveBeenCalled();
-        for (const name of ['mode', 'scale', 'opacity', 'vibrate', 'outside']) {
+        for (const name of ['mode', 'vibrate', 'outside']) {
             field(name).dispatchEvent(new Event('change'));
         }
-        expect(view._autoSave).toHaveBeenCalledTimes(5);
+        expect(view._autoSave).toHaveBeenCalledTimes(3);
     });
 
     it('takes the gesture off the help as soon as the mode says never', () => {
@@ -131,5 +171,41 @@ describe('SettingsView on-screen controller section', () => {
         field('mode').dispatchEvent(new Event('change'));
         expect(view._refreshShortcutsSection).toHaveBeenCalled();
         expect(view._helpOpts().touchPad).toBe(false);
+    });
+
+    it('opens the editor with what is saved, and keeps what it gives back', () => {
+        setTouch(true);
+        view._touchPad = touchPadSettings({
+            touch_pad_scale: 0.9,
+            touch_pad_opacity: 0.6,
+            touch_pad_layout: { landscape: { a: { x: 0.5, y: 0.5, s: 1 } } },
+        });
+        paint();
+        field('edit').click();
+        expect(editors.length).toBe(1);
+        const editor = editors[0];
+        expect(editor.opened).toBe(true);
+        expect(editor.container).toBe(document.body);
+        expect(editor.options.layout).toEqual(view._touchPad.layout);
+        expect(editor.options.scale).toBe(0.9);
+        expect(editor.options.opacity).toBe(0.6);
+        expect(editor.options.style).toBe('xbox');
+
+        const layout = { preset: 'left', landscape: { a: { x: 0.2, y: 0.8, s: 1 } }, portrait: {} };
+        editor.options.onChange(layout, { scale: 1.3, opacity: 0.4, style: 'ps' });
+        expect(view._touchPad.layout).toEqual(layout);
+        expect(view._autoSave).toHaveBeenCalled();
+        const read = view._readTouchPadSection();
+        expect(read.layout).toEqual(layout);
+        expect(read.scale).toBe(1.3);
+        expect(read.opacity).toBe(0.4);
+        expect(read.style).toBe('ps');
+        // The line under the button follows at once.
+        expect(field('summary').textContent).toContain('text:settings.touchPadLayoutLeft');
+        expect(field('summary').textContent).toContain('text:settings.touchPadStylePs');
+        expect(field('summary').textContent).toContain('text:settings.touchPadSummaryMoved');
+
+        editor.options.onClosed();
+        expect(view._touchPadEditor).toBeNull();
     });
 });

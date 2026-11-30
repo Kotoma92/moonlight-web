@@ -51,6 +51,17 @@
  *   whose reports time it on the visitors' GPUs: it takes 11-15 % less on the
  *   9900X's Radeon and 7-9 % more on a 780M at a held clock (journal, 04/11).
  *
+ * mwsr's two modes (MwsrShader's MWSR_MODES), each a pass of its own name so
+ *   that the ladder steps from one to the other like between any two passes:
+ *   'mwsr-q' is `quality`, the kernel into intermTex (rgba8unorm, output size)
+ *   and a sharpening pass from there to the canvas (MwsrShader's
+ *   MWSR_SHARPEN_WGSL, its gain by the scale: mwsrSharpen), on an SDR stream
+ *   that is scaled up by less than ×2; any other frame takes the kernel's one
+ *   pass, by the default mode's force. Its pipelines are built with the
+ *   kernel's. 'mwsr' is the kernel alone, `performance`, the module's default:
+ *   the product's sessions name it (opts.mwsrMode), the laboratory's take it
+ *   by default.
+ *
  * mwsr 2 and 3 (opts.deblock 'fixed' or 'qp': the debug menu's « MoonlightWeb
  *   2 » and « 3 », never 'auto'): the same kernel after a deblocking of the
  *   frame (DeblockShader.js) — a compute pass over inputTex into a fixed-point
@@ -106,15 +117,18 @@ import { VideoRenderer } from './VideoRenderer.js';
 import { nisConfig, nisCoefTexture, readNisSharpness, nisScaleInRange } from './NisTables.js';
 import { fitOutputSize, isIdentityScale } from './scaleRegime.js';
 import {
+    MWSR_SHARPEN_WGSL,
     MWSR_UNIFORM_FLOATS,
     mwsrClassOverrides,
     mwsrDownConstants,
     mwsrRegime,
     mwsrRegimeKey,
     mwsrRegimes,
+    mwsrSharpen,
     mwsrUniforms,
     mwsrWgsl,
 } from './MwsrShader.js';
+import { mwsrQuadProbeWebGpu } from './mwsrQuadProbe.js';
 import {
     DEBLOCK_DCT_WGSL,
     DEBLOCK_FIN_WGSL,
@@ -1101,6 +1115,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32>{
 }
 `;
 
+// mwsr's `quality` mode draws MwsrShader's MWSR_SHARPEN_WGSL after the kernel,
+// from intermTex to the canvas, the two of one size: the pass mwsr/ ships.
+
 export class WebGpuRenderer extends VideoRenderer {
     constructor() {
         super();
@@ -1114,6 +1131,21 @@ export class WebGpuRenderer extends VideoRenderer {
         this._passthrough = false;
         /** 4:4:4 stream: mwsr votes and sharpens per channel (CHROMA444). */
         this._yuv444 = false;
+        /** The pass is 'mwsr-q', mwsr's `quality` mode (`_algo` stays 'mwsr': the same kernel). */
+        this._mwsrQ = false;
+        /** opts.mwsrMode 'performance': 'mwsr' names that mode; else the module's default, the same. */
+        this._mwsrPerf = false;
+        /**
+         * The vote's slopes: 'emulate' where this GPU takes dpdxCoarse per pixel
+         * (mwsrQuadProbe.js, once, when the renderer is made), else 'native'.
+         * Kept through a recovered device: never changed under a running stream.
+         */
+        this._mwsrQuad = 'native';
+        /** `quality`: the pass after the kernel, built with it; null where it cannot run. */
+        this._mwsrSharpenPipeline = null;
+        /** What its uniform block holds, and whether the last draw ran it. */
+        this._mwsrSharpenKey = '';
+        this._mwsrSharpened = false;
         /** SDR: inputTex and the canvas carry `-srgb` view formats (mwsr's reduction). */
         this._srgbViews = false;
         /** HDR `linear`: mwsr's reduction takes the linear light pass 0 writes for it
@@ -1180,19 +1212,28 @@ export class WebGpuRenderer extends VideoRenderer {
         const adapter = await navigator.gpu.requestAdapter();
         if (!adapter) throw new Error('WebGPU requestAdapter returned null');
         const device = await adapter.requestDevice();
+        // Before any pipeline: whether mwsr's vote needs its quad emulated here.
+        const quad = await mwsrQuadProbeWebGpu(device);
 
         const r = new WebGpuRenderer();
         r.canvas = canvas;
+        r._mwsrQuad = quad;
         r.videoCodec = opts.videoCodec;
         // 'off' = WebGPU pass-through (blit only, no upscaler); sgsr is the safe default.
-        r._algo =
-            opts.algo === 'fsr1' ||
-            opts.algo === 'nis' ||
-            opts.algo === 'mwsr' ||
-            opts.algo === 'off'
-                ? opts.algo
-                : 'sgsr';
+        // 'mwsr-q' is mwsr in its `quality` mode: the same kernel, and a pass after it.
+        r._mwsrQ = opts.algo === 'mwsr-q';
+        r._algo = r._mwsrQ
+            ? 'mwsr'
+            : opts.algo === 'fsr1' ||
+                opts.algo === 'nis' ||
+                opts.algo === 'mwsr' ||
+                opts.algo === 'off'
+              ? opts.algo
+              : 'sgsr';
         r._yuv444 = opts.yuv444 === true;
+        // The product's sessions: 'mwsr' is the `performance` mode. Without it
+        // (the laboratory) 'mwsr' draws by the module's default, the same mode.
+        r._mwsrPerf = opts.mwsrMode === 'performance';
         // mwsr 2 / 3: the deblocking before the kernel (the debug menu's).
         r._deblock = opts.deblock === 'fixed' || opts.deblock === 'qp' ? opts.deblock : null;
         // The gaze zone the caller wants (BrowserDetect.mwsrGazeWanted): the
@@ -1279,6 +1320,7 @@ export class WebGpuRenderer extends VideoRenderer {
         console.log(
             '[WebGpuRenderer] created algo=' +
                 r._algo +
+                (r._mwsrQ ? '-q' : '') +
                 ' hdr=' +
                 r._hdr +
                 ' hdrTonemap=' +
@@ -1310,6 +1352,19 @@ export class WebGpuRenderer extends VideoRenderer {
     /** See VideoRenderer.passthrough: the last frame was copied 1:1, no pass run. */
     get passthrough() {
         return this._passthrough;
+    }
+
+    /**
+     * mwsr's mode (MwsrShader's MWSR_MODES) as this renderer draws it now:
+     * 'quality' on the pass 'mwsr-q', 'performance' on 'mwsr' in a session of
+     * the product (opts.mwsrMode), null otherwise: the module's default,
+     * `performance` (its force starts from 1 on an HDR feed, mwsrUniforms' hdr).
+     * @returns {'quality'|'performance'|null}
+     */
+    get mwsrMode() {
+        // An HDR stream takes no pass: neither mode was measured on one.
+        if (this._algo !== 'mwsr' || !this._mwsrSharpenFits()) return null;
+        return this._mwsrQ ? 'quality' : this._mwsrPerf ? 'performance' : null;
     }
 
     /** Effective algorithm name for the overlay: 'SGSR' | 'NIS' | 'FSR1' | 'MWSR' | 'Off'. */
@@ -1711,8 +1766,12 @@ export class WebGpuRenderer extends VideoRenderer {
         });
         this._mwsrMapGroups = new WeakMap();
         this._mwsrPipelines = new Map();
-        for (const reg of mwsrRegimes({ srgb: this._srgbViews, linear: this._hdrLinear }))
-            this._mwsrPipeline(reg);
+        const regimes = mwsrRegimes({ srgb: this._srgbViews, linear: this._hdrLinear });
+        for (const reg of regimes) this._mwsrPipeline(reg);
+        // `quality`: the kernel's pipeline into intermTex and the pass after it,
+        // on an SDR stream only (the pass was measured on 8-bit pictures).
+        this._mwsrSharpenPipeline = null;
+        if (this._mwsrQ) this._ensureMwsrSharpen();
         // The zones: the same bindings and the zones' texture, the `up` kernel's
         // second text, built now too, so that a frame's zones compile nothing.
         if (this._zoneMap) {
@@ -1745,12 +1804,20 @@ export class WebGpuRenderer extends VideoRenderer {
      * span and its light, drawing into the canvas' `-srgb` view where there
      * is one. Built once per device, kept in a map by regime. `map`: the
      * kernel's second text, which reads the zones (binding 3).
+     * `interm`: the kernel drawing into intermTex, for the `quality` mode's
+     * pass to read (the same pipeline where the canvas has intermTex's format).
      * @param {{mode: 'up'|'down', taps: number, rDown: number, linearLight: number}} reg
      * @param {boolean} [map]
+     * @param {boolean} [interm]
      * @returns {GPURenderPipeline}
      */
-    _mwsrPipeline(reg, map = false) {
-        const key = mwsrRegimeKey(reg) + (map ? 'map' : '');
+    _mwsrPipeline(reg, map = false, interm = false) {
+        if (this._format === this._interFormat) interm = false;
+        const key =
+            mwsrRegimeKey(reg) +
+            (map ? 'map' : '') +
+            (interm ? '>interm' : '') +
+            (this._mwsrQuad === 'emulate' ? '~quad' : '');
         let pipeline = this._mwsrPipelines.get(key);
         if (pipeline) return pipeline;
         const srgb = reg.mode === 'down' && this._srgbViews;
@@ -1760,6 +1827,7 @@ export class WebGpuRenderer extends VideoRenderer {
                 mode: reg.mode,
                 taps: reg.taps,
                 map,
+                quad: this._mwsrQuad,
             }),
         });
         pipeline = this._renderPipeline({
@@ -1777,12 +1845,79 @@ export class WebGpuRenderer extends VideoRenderer {
                               ...(this._mwsrOverrides || {}),
                           }
                         : mwsrDownConstants(reg),
-                targets: [{ format: srgb ? this._format + '-srgb' : this._format }],
+                targets: [
+                    {
+                        format: interm
+                            ? this._interFormat
+                            : srgb
+                              ? this._format + '-srgb'
+                              : this._format,
+                    },
+                ],
             },
             primitive: { topology: 'triangle-list' },
         });
         this._mwsrPipelines.set(key, pipeline);
         return pipeline;
+    }
+
+    /**
+     * Whether the `quality` mode's pass can run on this stream: 8-bit SDR
+     * intermediates, and no HDR pass 0 (a tone-mapped HDR stream is an SDR
+     * picture, but the pass has not been checked on one yet).
+     */
+    _mwsrSharpenFits() {
+        return this._interFormat === 'rgba8unorm' && !this._mwsrHdrStream();
+    }
+
+    // An HDR stream, tone-mapped on the way or not: neither mode was measured
+    // on one, so it takes no pass and its kernel the force 1.
+    _mwsrHdrStream() {
+        return !!(this._hdr || this._hdrYuv || this._hdrExtTonemap);
+    }
+
+    // `quality`: the pass and the kernel's pipeline into intermTex, built once
+    // (with the kernel's at create(), or at the ladder's first step up to it).
+    _ensureMwsrSharpen() {
+        if (this._mwsrSharpenPipeline || !this._mwsrSharpenFits()) return;
+        this._buildMwsrSharpenResources();
+        this._mwsrPipeline(
+            mwsrRegimes({ srgb: this._srgbViews, linear: this._hdrLinear }).find(
+                (r) => r.mode === 'up',
+            ),
+            false,
+            true,
+        );
+    }
+
+    // mwsr's `quality` mode: the pass after the kernel. It takes FSR1's names
+    // for its layout and its uniform block (texture 0, sampler 1, uniforms 2),
+    // which _ensureIntermTex binds intermTex with; a renderer has one pass.
+    _buildMwsrSharpenResources() {
+        const device = this._device;
+        this._rcasUniform = device.createBuffer({
+            size: 16,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+        this._mwsrSharpenKey = '';
+        this._fsrLayout = device.createBindGroupLayout({
+            entries: [
+                {
+                    binding: 0,
+                    visibility: GPUShaderStage.FRAGMENT,
+                    texture: { sampleType: 'float' },
+                },
+                { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+                { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: {} },
+            ],
+        });
+        const module = device.createShaderModule({ code: MWSR_SHARPEN_WGSL });
+        this._mwsrSharpenPipeline = this._renderPipeline({
+            layout: device.createPipelineLayout({ bindGroupLayouts: [this._fsrLayout] }),
+            vertex: { module, entryPoint: 'vs' },
+            fragment: { module, entryPoint: 'fs', targets: [{ format: this._format }] },
+            primitive: { topology: 'triangle-list' },
+        });
     }
 
     // The plain copy to the canvas (external → canvas, no upscaler): the 'off'
@@ -2290,7 +2425,8 @@ export class WebGpuRenderer extends VideoRenderer {
         }
     }
 
-    // intermTex = output resolution (FSR1 only: EASU target / RCAS source).
+    // intermTex = output resolution (FSR1: EASU target / RCAS source; mwsr's
+    // `quality` mode: the kernel's target, its pass's source).
     _ensureIntermTex(w, h) {
         if (this._intermTex && this._intermW === w && this._intermH === h) return;
         if (this._intermTex) {
@@ -2672,36 +2808,58 @@ export class WebGpuRenderer extends VideoRenderer {
      * pass 0 exist in both of their targets from the start, so 'off' needs
      * nothing built or rebuilt.)
      *
-     * @param {string} algo 'sgsr' | 'nis' | 'fsr1' | 'mwsr' | 'off'; anything else is refused.
+     * 'mwsr-q' and 'mwsr' are one kernel: between them only the pass after it
+     * comes or goes (and the kernel's values, by the mode), so the ladder's
+     * step from `quality` to `performance` rebuilds nothing.
+     *
+     * @param {string} algo 'sgsr' | 'nis' | 'fsr1' | 'mwsr-q' | 'mwsr' | 'off'; anything else is refused.
      * @returns {boolean} true when the renderer switched.
      */
     setAlgo(algo) {
-        if (algo === this._algo) return false;
+        const q = algo === 'mwsr-q';
+        const next = q ? 'mwsr' : algo;
+        if (next === this._algo && (next !== 'mwsr' || q === this._mwsrQ)) return false;
         if (!this._ready || !this._device) return false;
         if (
-            algo !== 'sgsr' &&
-            algo !== 'nis' &&
-            algo !== 'fsr1' &&
-            algo !== 'mwsr' &&
-            algo !== 'off'
+            next !== 'sgsr' &&
+            next !== 'nis' &&
+            next !== 'fsr1' &&
+            next !== 'mwsr' &&
+            next !== 'off'
         )
             return false;
 
         try {
-            if (algo === 'sgsr' && !this._enhancePipeline) this._buildSgsrResources();
-            else if (algo === 'nis' && !this._nisPipeline) this._buildNisResources();
-            else if (algo === 'fsr1' && !this._easuPipeline) this._buildFsr1Resources();
-            else if (algo === 'mwsr' && !this._mwsrLayout) this._buildMwsrResources();
+            if (next === 'sgsr' && !this._enhancePipeline) this._buildSgsrResources();
+            else if (next === 'nis' && !this._nisPipeline) this._buildNisResources();
+            else if (next === 'fsr1' && !this._easuPipeline) this._buildFsr1Resources();
+            else if (next === 'mwsr') {
+                // _buildMwsrResources builds the pass too when the mode is quality
+                const wasQ = this._mwsrQ;
+                this._mwsrQ = q;
+                try {
+                    if (!this._mwsrLayout) this._buildMwsrResources();
+                    else if (q) this._ensureMwsrSharpen();
+                } catch (e) {
+                    this._mwsrQ = wasQ;
+                    throw e;
+                }
+            }
         } catch (e) {
             console.error('[WebGpuRenderer] setAlgo(' + algo + ') failed: ' + e.message);
             return false;
         }
 
-        this._algo = algo;
+        this._algo = next;
+        if (next !== 'mwsr') this._mwsrQ = false;
         this._inW = 0;
         this._inH = 0;
         this._intermW = 0;
         this._intermH = 0;
+        // both blocks are rewritten: the mode changed the kernel's values, and
+        // FSR1 may have written the pass's block since
+        this._mwsrUniKey = '';
+        this._mwsrSharpenKey = '';
         console.log('[WebGpuRenderer] algo → ' + algo);
         return true;
     }
@@ -3297,8 +3455,33 @@ export class WebGpuRenderer extends VideoRenderer {
                         frame.timestamp,
                         reg.mode === 'up' ? Math.min(cw / inW, ch / inH) : 0,
                     );
+                // The mode this frame is drawn in (null: the default, performance;
+                // where quality's pass cannot run on SDR, too). The kernel of an
+                // HDR stream keeps the force 1, the quality mode's, without its
+                // pass (a tone-mapped one is not `hdr` to the block: its bound
+                // keeps its margin).
+                const mode = this.mwsrMode;
+                const kernelMode = mode ?? (this._mwsrHdrStream() ? 'quality' : null);
                 const uniKey =
-                    inW + 'x' + inH + '>' + cw + 'x' + ch + '@' + gaze + (zoned ? 'z' : '');
+                    inW +
+                    'x' +
+                    inH +
+                    '>' +
+                    cw +
+                    'x' +
+                    ch +
+                    '@' +
+                    gaze +
+                    (zoned ? 'z' : '') +
+                    (kernelMode || '');
+                // `quality`: the gain of the pass after the kernel at this
+                // scale, 0 where the kernel's one pass is the whole picture (a
+                // reduction, ×2 and beyond, a frame read with the host's zones).
+                const sharpen =
+                    this._mwsrSharpenPipeline && reg.mode === 'up' && !zoned
+                        ? mwsrSharpen(inW, inH, cw, ch, { mode })
+                        : 0;
+                this._mwsrSharpened = sharpen > 0;
                 if (this._mwsrUniKey !== uniKey) {
                     this._mwsrUniKey = uniKey;
                     this._device.queue.writeBuffer(
@@ -3310,8 +3493,21 @@ export class WebGpuRenderer extends VideoRenderer {
                             gaze,
                             zone: this._mwsrZone || undefined,
                             hdr: this._hdrLinear,
+                            mode: kernelMode,
                         }),
                     );
+                }
+                if (sharpen > 0) {
+                    this._ensureIntermTex(cw, ch);
+                    const sharpenKey = cw + 'x' + ch + ':' + sharpen;
+                    if (this._mwsrSharpenKey !== sharpenKey) {
+                        this._mwsrSharpenKey = sharpenKey;
+                        this._device.queue.writeBuffer(
+                            this._rcasUniform,
+                            0,
+                            new Float32Array([1 / cw, 1 / ch, sharpen, 0]),
+                        );
+                    }
                 }
                 // mwsr 2 / 3: the frame deblocked into dbTex, which the kernel
                 // then reads; a frame mwsr 3 finds fine enough skips both passes.
@@ -3361,20 +3557,24 @@ export class WebGpuRenderer extends VideoRenderer {
                     );
                     this.mwsrZoneFrames++;
                 } else {
-                    // Pass 1: mwsr inputTex (or dbTex) → canvas.
+                    // Pass 1: mwsr inputTex (or dbTex) → canvas, or → intermTex
+                    // when the `quality` mode's pass follows.
                     const p1 = encoder.beginRenderPass({
                         colorAttachments: [
                             {
-                                view: srgb
-                                    ? canvasTex.createView({ format: this._format + '-srgb' })
-                                    : canvasTex.createView(),
+                                view:
+                                    sharpen > 0
+                                        ? this._intermTexView
+                                        : srgb
+                                          ? canvasTex.createView({ format: this._format + '-srgb' })
+                                          : canvasTex.createView(),
                                 loadOp: 'clear',
                                 storeOp: 'store',
                                 clearValue: { r: 0, g: 0, b: 0, a: 1 },
                             },
                         ],
                     });
-                    this._setPipeline(p1, this._mwsrPipeline(reg, zoned));
+                    this._setPipeline(p1, this._mwsrPipeline(reg, zoned, sharpen > 0));
                     if (zoned) {
                         p1.setBindGroup(
                             0,
@@ -3391,6 +3591,23 @@ export class WebGpuRenderer extends VideoRenderer {
                     }
                     p1.draw(3);
                     p1.end();
+                    if (sharpen > 0) {
+                        // Pass 2: the `quality` mode's sharpening, intermTex → canvas.
+                        const p2 = encoder.beginRenderPass({
+                            colorAttachments: [
+                                {
+                                    view: canvasTex.createView(),
+                                    loadOp: 'clear',
+                                    storeOp: 'store',
+                                    clearValue: { r: 0, g: 0, b: 0, a: 1 },
+                                },
+                            ],
+                        });
+                        this._setPipeline(p2, this._mwsrSharpenPipeline);
+                        p2.setBindGroup(0, this._rcasBindGroup);
+                        p2.draw(3);
+                        p2.end();
+                    }
                 }
             } else {
                 // SGSR: viewport = (1/inW, 1/inH, inW, inH).
@@ -3450,7 +3667,10 @@ export class WebGpuRenderer extends VideoRenderer {
         this._noteDraw(
             drawStart,
             uploadMs + (performance.now() - gpuStart),
-            this._algo + (useYuv ? '+yuv' : '') + (copied ? '+' + copied : ''),
+            this._algo +
+                (this._algo === 'mwsr' && this._mwsrSharpened ? '+sharp' : '') +
+                (useYuv ? '+yuv' : '') +
+                (copied ? '+' + copied : ''),
         );
     }
 

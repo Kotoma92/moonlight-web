@@ -22,8 +22,11 @@
 #include <QJsonObject>
 #include <QObject>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <cstdint>
+#include <vector>
 
 namespace rtc {
 class Candidate;
@@ -107,7 +110,12 @@ public:
     /// so it can show a graceful "session interrupted" exit before the channels
     /// close. Sent on the control channel just before stop(); implementations
     /// flush it synchronously, since the caller tears down immediately after.
-    virtual void notifyClientTakenOver() {}
+    /// @p detail: how it was let go and by whom, in a booth whose streams have
+    /// PINs (TakeoverNotice), added to the notice as it is; empty otherwise.
+    virtual void notifyClientTakenOver(const QJsonObject& detail = QJsonObject())
+    {
+        Q_UNUSED(detail);
+    }
 
     /// Notify the browser that its device access was revoked by the admin,
     /// so it can show a graceful "access revoked" exit before the channels
@@ -140,12 +148,31 @@ public:
     /// stops it with the PeerConnection.
     void setMicUplink(std::shared_ptr<MicUplink> mic) { m_Mic = std::move(mic); }
 
+    /// The micoff message every relay sends when the host refused the
+    /// microphone under the running stream (issue #69): the page closes its
+    /// track, so the browser's indicator goes out, and says `why`. StreamRelay
+    /// sends it too, on its socket.
+    static QByteArray micOffMessage(const QString& why);
+
     /// Request an IDR frame from Sunshine (keyframe).
     virtual void requestIdrFrame() = 0;
 
     // ── UPnP NAT traversal ────────────────────────────────────────────────────
 
     void setPublicAddress(const std::string& publicIP, uint16_t publicPort);
+    /// For a stream on the server's shared ports (network/IceMux), in place of
+    /// setPublicAddress(): the public address, and the shared ports the router
+    /// forwards, each to itself. A host candidate on one of them is also
+    /// announced at the public address, on that port. One on a shared port the
+    /// router does not forward has no such copy: it goes to a peer of our own
+    /// network only (setEmitLanHostCandidate), like any internal address.
+    /// A TCP candidate is judged by `tcpPorts`, the ones forwarded in TCP.
+    /// `tcp443`: the one of those the router's TCP 443 leads to as well, 0 for
+    /// none (settings.json ice_tcp_443): the passive TCP candidate on that
+    /// port has a second copy at the public address, on port 443, for a
+    /// browser on a network that lets out nothing else. Last of all.
+    void setSharedPublicPorts(const std::string& publicIP, std::vector<uint16_t> ports,
+                              std::vector<uint16_t> tcpPorts = {}, uint16_t tcp443 = 0);
     void setForceHostCandidatePublic(bool force) { m_ForceHostPublic = force; }
     void setSuppressIPv6Candidates(bool suppress) { m_SuppressIPv6 = suppress; }
     // When host candidates are rewritten to the public IP, also advertise the
@@ -165,6 +192,9 @@ public:
     /// whether the frames come from a remote GameStream host or from this
     /// machine's own screen is not its concern.
     virtual IMediaEngine* mediaEngine() const = 0;
+
+    /// The connection to the browser, once prepare() made it.
+    virtual std::shared_ptr<rtc::PeerConnection> peerConnection() const = 0;
 
 signals:
     /// Local SDP description (offer) ready to send to the browser.
@@ -204,8 +234,12 @@ protected:
     static QJsonObject hidCapsMessage(const InputMsg::Policy& policy, IMediaEngine& engine);
 
     /// The inputcaps message both relays send: whether this player's keyboard
-    /// and mouse reach the host (`keyboardMouse`).
-    static QByteArray inputCapsMessage(const InputMsg::Policy& policy);
+    /// and mouse reach the host (`keyboardMouse`), and whether their pen does,
+    /// as a pen (`pen`: the mouse's rights, on a host that takes one).
+    static QByteArray inputCapsMessage(const InputMsg::Policy& policy, const IMediaEngine* engine);
+
+    /// Sends micOffMessage on the input channel. On the relay's thread.
+    virtual void sendMicOff(const QString& why) { Q_UNUSED(why); }
 
     /// Apply the UPnP host-candidate rewrite and the IPv6 suppression, then
     /// emit signalingIceCandidate. Both relays call this from their
@@ -213,7 +247,19 @@ protected:
     /// each and had already drifted in its logging.
     ///
     /// @param logTag prefix for this relay's log lines, e.g. "[MediaTrackRelay]".
+    ///
+    /// The rule is mw::ice::hostCandidateVerdict (HostCandidates.h), the same
+    /// for every transport. A copy at the public address goes out once per
+    /// transport and port, however many of the host's addresses copy to it.
+    /// Called on libdatachannel's thread.
     void emitLocalCandidate(const rtc::Candidate& candidate, const char* logTag);
+
+    /// A new connection's candidates: the copies at the public address go out
+    /// anew. Both relays call it from prepare(), before the connection exists.
+    void forgetPublicCopies();
+    /// True the first time `key` (mw::ice::publicCopyKey) is asked for since
+    /// forgetPublicCopies()
+    bool firstPublicCopy(uint32_t key);
 
     /// Log the candidate pair ICE actually nominated, once the PeerConnection
     /// reaches Connected. Nothing else in the logs says which path the media
@@ -263,6 +309,13 @@ protected:
     // ── UPnP NAT traversal ──────────────────────────────────────────────────
     std::string m_PublicIP;    ///< Public IP discovered via UPnP (or empty)
     uint16_t m_PublicPort = 0; ///< Mapped port from UPnP (0 = not mapped)
+    /// See setSharedPublicPorts(): on the shared ports, the ones the router
+    /// forwards. m_PublicPort is not used then.
+    bool m_OnSharedPorts = false;
+    std::vector<uint16_t> m_SharedHoles;
+    std::vector<uint16_t> m_SharedTcpHoles;
+    /// The shared port the router's TCP 443 leads to, 0 for none.
+    uint16_t m_Tcp443LeadsTo = 0;
     bool m_ForceHostPublic = false;
     ///< Withhold NON-GLOBAL IPv6 candidates (ULA, mesh VPN, link-local) when
     ///< UPnP is active. A global IPv6 address goes out: it is public anyway, and
@@ -270,4 +323,9 @@ protected:
     ///< through the router. See emitLocalCandidate().
     bool m_SuppressIPv6 = false;
     bool m_EmitLanCandidate = false; ///< Also emit the internal host candidate
+
+    /// The copies at the public address already sent for this connection
+    /// (mw::ice::publicCopyKey), on libdatachannel's thread
+    std::mutex m_CopiesLock;
+    std::set<uint32_t> m_CopiesSent;
 };

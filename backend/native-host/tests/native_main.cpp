@@ -37,6 +37,7 @@ void run_evdev_keymap_tests();
 void run_pointer_clamp_tests();
 void run_recentre_detector_tests();
 void run_wheel_carry_tests();
+void run_natural_scroll_tests();
 void run_xkb_text_map_tests();
 void run_absolute_map_tests();
 void run_wayland_layout_tests();
@@ -64,6 +65,7 @@ void run_av1_obu_tests();
 void run_video_pipeline_choice_tests();
 void run_d3d12_fault_tests();
 void run_linux_route_choice_tests();
+void run_portal_cursor_mode_tests();
 void run_linux_session_tests();
 void run_linux_virtual_display_tests();
 void run_mac_keymap_tests();
@@ -91,6 +93,7 @@ void run_cadence_step_tests();
 void run_decode_credit_tests();
 void run_deadline_cadence_tests();
 void run_restart_backoff_tests();
+void run_desktop_gate_tests();
 void run_click_trace_tests();
 void run_rate_control_tests();
 void run_qp_rate_controller_tests();
@@ -102,9 +105,13 @@ void run_audio_interleave_tests();
 void run_audio_focus_target_tests();
 void run_cursor_blend_tests();
 void run_frame_fit_tests();
+void run_display_away_tests();
 void run_painted_pointer_tests();
 void run_output_match_tests();
 void run_display_rotation_tests();
+void run_mf_start_ladder_tests();
+void run_orientation_tests();
+void run_turn_watch_tests();
 void run_display_mode_hold_tests();
 void run_cursor_position_gate_tests();
 void run_pointer_presence_tests();
@@ -112,6 +119,7 @@ void run_system_mouse_tests();
 void run_system_keyboard_tests();
 void run_feed_header_tests();
 void run_feed_arbiter_tests();
+void run_kms_verdict_cache_tests();
 
 void installTestLogSink()
 {
@@ -168,6 +176,7 @@ int main(int argc, char** argv)
     RUN(video_pipeline_choice);
     RUN(d3d12_fault);
     RUN(linux_route_choice);
+    RUN(portal_cursor_mode);
     RUN(vpl_params);
 #ifdef MW_NATIVE_OPENH264
     RUN(openh264);
@@ -192,6 +201,7 @@ int main(int argc, char** argv)
     RUN(decode_credit);
     RUN(deadline_cadence);
     RUN(restart_backoff);
+    RUN(desktop_gate);
     RUN(click_trace);
     RUN(rate_control);
     RUN(qp_rate_controller);
@@ -203,9 +213,13 @@ int main(int argc, char** argv)
     RUN(audio_focus_target);
     RUN(cursor_blend);
     RUN(frame_fit);
+    RUN(display_away);
     RUN(painted_pointer);
     RUN(output_match);
     RUN(display_rotation);
+    RUN(mf_start_ladder);
+    RUN(orientation);
+    RUN(turn_watch);
     RUN(display_mode_hold);
     RUN(cursor_position_gate);
     RUN(pointer_presence);
@@ -213,6 +227,7 @@ int main(int argc, char** argv)
     RUN(system_keyboard);
     RUN(feed_header);
     RUN(feed_arbiter);
+    RUN(kms_verdict_cache);
     RUN(capture);
     RUN(color_convert);
     RUN(mwsr_stats);
@@ -234,6 +249,7 @@ int main(int argc, char** argv)
     RUN(pointer_clamp);
     RUN(recentre_detector);
     RUN(wheel_carry);
+    RUN(natural_scroll);
     RUN(xkb_text_map);
     RUN(absolute_map);
     RUN(wayland_layout);

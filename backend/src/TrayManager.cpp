@@ -19,11 +19,11 @@
 #include "Autostart.h"
 #include "common/Edition.h"
 #include "common/DetachedProcess.h"
+#include "common/OpenInBrowser.h"
 #include "server/HttpServer.h"
 
 #include <QApplication>
 #include <QStyle>
-#include <QDesktopServices>
 #include <QUrl>
 #include <QIcon>
 #include <QFile>
@@ -32,12 +32,94 @@
 #include <QAction>
 #include <QGuiApplication>
 #include <QMenu>
+#include <QFont>
 #include <QPainter>
+#include <QPolygonF>
 #include <QSignalBlocker>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
 #include <shellapi.h>
+
+namespace {
+
+// Do not disturb (A137). Windows 11 says nothing about it through any
+// documented call: SHQueryUserNotificationState answers "accepts
+// notifications", and the shell reports the balloon it then swallows as shown.
+// The quiet-hours profile it publishes for its own shell is the one place it
+// shows, in a WNF state that ntdll reads and no SDK header declares.
+//
+// What this does, and all it does (agreed with the security review): one read,
+// each time a notice is due, of that one state name, through
+// NtQueryWnfStateData found with GetProcAddress, into a fixed buffer whose
+// returned size is checked before use. Never a write, never a subscription. No
+// function, a failed read or an unexpected size or value is "unknown", and the
+// notice is then left to SHQueryUserNotificationState alone, as before.
+constexpr quint64 kQuietHoursProfile =
+    0x0D83063EA3BF1C75ull; // WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED
+
+using NtQueryWnfStateDataFn = LONG(NTAPI*)(const quint64* stateName, const void* typeId,
+                                           const void* explicitScope, ULONG* changeStamp,
+                                           void* buffer, ULONG* bufferSize);
+
+struct QuietRead
+{
+    bool found = false; // NtQueryWnfStateData exists in this ntdll
+    LONG status = -1;
+    ULONG size = 0;
+    quint32 profile = 0;
+};
+
+QuietRead readQuietHours()
+{
+    static const NtQueryWnfStateDataFn query = [] {
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        const FARPROC p = ntdll ? GetProcAddress(ntdll, "NtQueryWnfStateData") : nullptr;
+        return reinterpret_cast<NtQueryWnfStateDataFn>(reinterpret_cast<void*>(p));
+    }();
+    QuietRead r;
+    if (!query) return r;
+    r.found = true;
+    // Room for more than the 4 bytes expected: a longer record then comes back
+    // as its own size, and is refused for it, instead of as a failed call.
+    quint32 buffer[4] = {};
+    ULONG size = sizeof(buffer);
+    ULONG stamp = 0;
+    const quint64 name = kQuietHoursProfile;
+    r.status = query(&name, nullptr, nullptr, &stamp, buffer, &size);
+    r.size = r.status >= 0 ? size : 0;
+    r.profile = buffer[0];
+    return r;
+}
+
+// One log line whenever what was read changes (the first read included): the
+// value, never more often than it moves.
+void sayQuietHours(const QuietRead& r, ViewerNotices::QuietHours q)
+{
+    static QString said;
+    QString line;
+    if (!r.found)
+        line = QStringLiteral("unreadable (no NtQueryWnfStateData): notices follow Windows' "
+                              "state alone");
+    else if (r.status < 0)
+        line = QStringLiteral("unreadable (status 0x%1): notices follow Windows' state alone")
+                   .arg(static_cast<quint32>(r.status), 8, 16, QLatin1Char('0'));
+    else if (q == ViewerNotices::QuietHours::Unknown)
+        line = QStringLiteral("profile %1 in %2 bytes, not understood: notices follow Windows' "
+                              "state alone")
+                   .arg(r.profile)
+                   .arg(r.size);
+    else
+        line = QStringLiteral("profile %1 (%2)")
+                   .arg(r.profile)
+                   .arg(q == ViewerNotices::QuietHours::On ? QStringLiteral("on")
+                                                           : QStringLiteral("off"));
+    if (line == said) return;
+    said = line;
+    qInfo().noquote() << "[TrayManager] Do not disturb:" << line;
+}
+
+} // namespace
 #endif
 
 TrayManager::TrayManager(HttpServer* server, QObject* parent)
@@ -100,7 +182,12 @@ bool TrayManager::init()
         icon = QApplication::style()->standardIcon(QStyle::SP_ComputerIcon);
     }
     m_Icon = icon;
-    m_IconWatched = withDot(icon);
+    // Every count the tray may show, painted now rather than when it changes
+    // during a stream (see noticeIcon for what drawing then costs).
+    for (int http = 0; http < 2; ++http)
+        for (int n = 1; n <= 10; ++n)
+            m_CountIcons[http][n - 1] = withCount(icon, n, http == 1);
+    m_WarnIcon = warningIcon();
     m_TrayIcon->setIcon(m_Icon);
     m_Clock.start();
 
@@ -111,7 +198,7 @@ bool TrayManager::init()
     // and the one least able to keep up with it. "Streaming (2)" is a different
     // kind of fact: it is about this machine right now, and there is nowhere
     // else it could be read without opening a page.
-    refreshTooltip(0);
+    refreshTooltip({});
 
     // Build context menu. In client mode the server is a service in another
     // session this process cannot see: the header says so, and Restart / Quit act
@@ -129,11 +216,7 @@ bool TrayManager::init()
     // and the tooltip already answers "is anyone?" without a click.
     m_StreamingAction = m_Menu->addAction(tr("Streaming"));
     m_StreamingAction->setVisible(false);
-    // Who watched lately, and when: what a notice that went unseen would have
-    // said (A137). In memory only, gone with this process; hidden while empty.
-    m_RecentMenu = m_Menu->addMenu(tr("Recent viewers"));
-    m_RecentMenu->menuAction()->setVisible(false);
-    connect(m_Menu, &QMenu::aboutToShow, this, &TrayManager::refreshRecentMenu);
+    // Then one Disconnect per viewer (refreshViewerActions), inserted here.
     m_StreamingSeparator = m_Menu->addSeparator();
     m_StreamingSeparator->setVisible(false);
     connect(m_StreamingAction, &QAction::triggered, this, &TrayManager::onOpenSessions);
@@ -221,13 +304,55 @@ bool TrayManager::init()
 }
 
 // "MoonlightWeb" alone when nobody is watching; the count on a second line when
-// someone is. Windows shows both lines, and every platform shows the first.
-void TrayManager::refreshTooltip(int count)
+// someone is, and a security notice on a third while a TV streams over plain
+// HTTP. Windows shows them all, and every platform shows the first.
+void TrayManager::refreshTooltip(const QList<StreamViewer>& viewers)
 {
     if (!m_TrayIcon) return;
-    QString tip = mw::edition::displayName();
-    if (count > 0) tip += QLatin1Char('\n') + tr("Streaming (%1)").arg(count);
-    m_TrayIcon->setToolTip(tip);
+    m_TrayIcon->setToolTip(ViewerNotices::tooltip(mw::edition::displayName(), viewers));
+}
+
+void TrayManager::refreshViewerActions(const QList<StreamViewer>& viewers)
+{
+    // The TVs on plain HTTP first, the others in the server's order.
+    QList<StreamViewer> ordered;
+    for (const StreamViewer& v : viewers)
+        if (v.lanHttp) ordered.append(v);
+    for (const StreamViewer& v : viewers)
+        if (!v.lanHttp) ordered.append(v);
+    const QStringList labels = ViewerNotices::disconnectLabels(ordered);
+    QStringList key;
+    for (qsizetype i = 0; i < ordered.size(); ++i)
+        key.append(ordered.at(i).instance + QLatin1Char('|') + labels.at(i) +
+                   (ordered.at(i).lanHttp ? QStringLiteral("|http") : QString()));
+    if (key == m_ViewerKey) return;
+    m_ViewerKey = key;
+
+    qDeleteAll(m_ViewerActions);
+    m_ViewerActions.clear();
+    for (qsizetype i = 0; i < ordered.size(); ++i) {
+        const StreamViewer& v = ordered.at(i);
+        // A TV on plain HTTP says so on its one line, after its name, under the
+        // warning icon.
+        auto* line = new QAction(labels.at(i), m_Menu);
+        if (v.lanHttp) line->setIcon(m_WarnIcon);
+        // Booth mode changes nothing from here; a line without an id names no
+        // stream.
+        const QString instance = v.instance;
+        line->setEnabled(!m_AdminLocked && m_Disconnect && !instance.isEmpty());
+        connect(line, &QAction::triggered, this, [this, instance]() { onDisconnect(instance); });
+        m_Menu->insertAction(m_StreamingSeparator, line);
+        m_ViewerActions.append(line);
+    }
+}
+
+void TrayManager::onDisconnect(const QString& instance)
+{
+    if (!m_Disconnect || instance.isEmpty()) return;
+    // The server says which stream it stopped, in its log; the tray only says
+    // when it was gone already.
+    if (!m_Disconnect(instance))
+        qWarning() << "[TrayManager] Disconnect: that stream had ended already";
 }
 
 void TrayManager::notify(const QString& text)
@@ -290,33 +415,54 @@ void TrayManager::pollActivity()
         for (const StreamViewer& v : changes.left)
             qInfo() << "[TrayManager] Notifying: departure of" << ViewerNotices::nameOf(v);
     }
+    // A TV let in for a short while by a paired device: told once, for
+    // information (issue #42, Q3). Its address in the log, never the name.
+    for (const StreamActivity::LetIn& l : activity.letIn) {
+        if (l.at < m_LetInAt || (l.at == m_LetInAt && l.seq <= m_LetInSeq)) continue;
+        m_LetInAt = l.at;
+        m_LetInSeq = l.seq;
+        const QString by = l.by.isEmpty() ? tr("a paired device") : l.by;
+        const QString until = QLocale().toString(QDateTime::fromSecsSinceEpoch(l.endsAt).time(),
+                                                 QLocale::ShortFormat);
+        m_Notices.queueLetIn(QString::number(l.at) + QLatin1Char('|') + QString::number(l.seq),
+                             tr("Browser at %1 let in by %2 until %3, over unencrypted HTTP. You "
+                                "can revoke it in Active sessions.")
+                                 .arg(l.address, by, until));
+        qInfo() << "[TrayManager] Notifying: a TV let in for a short while at" << l.address;
+    }
     releaseNotice();
 
-    // The dot says "someone is watching" on its own, whatever became of the
+    // The count says "someone is watching" on its own, whatever became of the
     // notices: a wrong reading of Windows' state, or a balloon nobody saw,
-    // still leaves it there until the last viewer has gone.
-    const bool watched = m_Notices.watched();
-    if (watched != m_ShowsDot) {
-        m_ShowsDot = watched;
-        m_TrayIcon->setIcon(watched ? m_IconWatched : m_Icon);
+    // still leaves it there until the last viewer has gone. Yellow while a TV
+    // streams over plain HTTP (issue #42).
+    const int count = activity.count();
+    bool plainHttp = false;
+    for (const StreamViewer& v : activity.viewers)
+        plainHttp = plainHttp || v.lanHttp;
+    const int iconKey = count == 0 ? 0 : (plainHttp ? 100 : 0) + qMin(count, 10);
+    if (iconKey != m_IconKey) {
+        m_IconKey = iconKey;
+        m_TrayIcon->setIcon(count == 0 ? m_Icon
+                                       : m_CountIcons[plainHttp ? 1 : 0][qMin(count, 10) - 1]);
     }
 
-    refreshTooltip(activity.count());
+    refreshTooltip(activity.viewers);
     if (m_StreamingAction) {
-        m_StreamingAction->setText(tr("Streaming (%1)").arg(activity.count()));
-        m_StreamingAction->setVisible(activity.count() > 0);
+        m_StreamingAction->setText(tr("Streaming (%1)").arg(count));
+        m_StreamingAction->setVisible(count > 0);
     }
-    const bool anyRecent = !m_Notices.recent().isEmpty();
-    if (m_RecentMenu) m_RecentMenu->menuAction()->setVisible(anyRecent);
-    if (m_StreamingSeparator) m_StreamingSeparator->setVisible(activity.count() > 0 || anyRecent);
+    refreshViewerActions(activity.viewers);
+    if (m_StreamingSeparator) m_StreamingSeparator->setVisible(count > 0);
 }
 
 // One notice at a time, and only once Windows says it would show it.
 //
 // SHQueryUserNotificationState is read before each: a full-screen game, a
-// presentation or quiet hours make the notice wait (A137). Waiting is logged
-// once when it starts, and each notice let out after a wait once — never with a
-// name: who watched is the tray's to say, not the log's.
+// presentation or quiet hours make the notice wait (A137). So does Do not
+// disturb, which that call does not see: read beside it (see readQuietHours).
+// Waiting is logged once when it starts, and each notice let out after a wait
+// once — never with a name: who watched is the tray's to say, not the log's.
 void TrayManager::releaseNotice()
 {
     const qint64 nowMs = m_Clock.elapsed();
@@ -324,17 +470,24 @@ void TrayManager::releaseNotice()
 #ifdef Q_OS_WIN
     QUERY_USER_NOTIFICATION_STATE state = QUNS_NOT_PRESENT;
     const bool ok = SUCCEEDED(SHQueryUserNotificationState(&state));
-    const bool shows = ViewerNotices::windowsShows(ok, static_cast<int>(state));
+    const QuietRead read = readQuietHours();
+    const ViewerNotices::QuietHours quiet =
+        ViewerNotices::quietHours(read.found && read.status >= 0, read.size, read.profile);
+    sayQuietHours(read, quiet);
+    const bool dnd = quiet == ViewerNotices::QuietHours::On;
+    const bool shows = ViewerNotices::windowsShows(ok, static_cast<int>(state)) && !dnd;
 #else
     // Elsewhere the notification service applies its own do-not-disturb, and
     // there is no state to ask for: a notice always goes out.
     const int state = 5;
+    const bool dnd = false;
     const bool shows = true;
 #endif
     if (!shows) {
         if (m_Notices.hold())
-            qInfo() << "[TrayManager] Notice held (state" << static_cast<int>(state) << "),"
-                    << m_Notices.waiting() << "waiting";
+            qInfo().nospace() << "[TrayManager] Notice held (state " << static_cast<int>(state)
+                              << (dnd ? ", do not disturb" : "") << "), " << m_Notices.waiting()
+                              << " waiting";
         return;
     }
     const bool wasHeld = m_Notices.nextWasHeld();
@@ -350,36 +503,61 @@ void TrayManager::releaseNotice()
     }
 }
 
-void TrayManager::refreshRecentMenu()
+// The app's icon with a count in its lower right corner, white-ringed so it
+// reads on a dark taskbar and a light one alike: blue, or yellow with a dark
+// figure while a TV streams over plain HTTP. Painted once, at init, for every
+// size a tray asks for: never while somebody is streaming (see noticeIcon for
+// what drawing then costs).
+QIcon TrayManager::withCount(const QIcon& base, int count, bool plainHttp)
 {
-    if (!m_RecentMenu) return;
-    m_RecentMenu->clear();
-    const QDateTime now = QDateTime::currentDateTime();
-    for (const ViewerNotices::Viewing& v : m_Notices.recent())
-        m_RecentMenu->addAction(m_Notices.recentLine(v, now))->setEnabled(false);
-}
-
-// The app's icon with a red dot in its lower right corner, white-ringed so it
-// reads on a dark taskbar and a light one alike. Painted once, at init, for
-// every size a tray asks for: never while somebody is streaming (see noticeIcon
-// for what drawing then costs).
-QIcon TrayManager::withDot(const QIcon& base)
-{
+    const QColor fill = plainHttp ? QColor(0xFF, 0xC4, 0x00) : QColor(0x2F, 0x80, 0xD8);
+    const QColor ink = plainHttp ? QColor(0x1B, 0x1B, 0x1B) : QColor(Qt::white);
+    const QString figure = count > 9 ? QStringLiteral("9+") : QString::number(count);
     QIcon out;
     for (int size : {16, 20, 24, 32, 40, 48, 64}) {
         QPixmap pm = base.pixmap(size, size);
         if (pm.isNull()) continue;
         QPainter p(&pm);
         p.setRenderHint(QPainter::Antialiasing);
-        const qreal d = size * 0.5;
-        const QRectF dot(size - d, size - d, d, d);
+        p.setRenderHint(QPainter::TextAntialiasing);
+        const qreal d = size * 0.62;
+        const QRectF badge(size - d, size - d, d, d);
         p.setPen(QPen(Qt::white, qMax<qreal>(1.0, size / 16.0)));
-        p.setBrush(QColor(0xE5, 0x1A, 0x1A));
-        p.drawEllipse(dot.adjusted(0.5, 0.5, -0.5, -0.5));
+        p.setBrush(fill);
+        p.drawEllipse(badge.adjusted(0.5, 0.5, -0.5, -0.5));
+        QFont font = p.font();
+        font.setBold(true);
+        font.setPixelSize(qMax(5, static_cast<int>(d * (figure.size() > 1 ? 0.5 : 0.72))));
+        p.setFont(font);
+        p.setPen(ink);
+        p.drawText(badge, Qt::AlignCenter, figure);
         p.end();
         out.addPixmap(pm);
     }
     return out.isNull() ? base : out;
+}
+
+QIcon TrayManager::warningIcon()
+{
+    QIcon out;
+    for (int size : {16, 20, 24, 32}) {
+        QPixmap pm(size, size);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing);
+        const qreal s = size;
+        const QPolygonF triangle(
+            {QPointF(s * 0.5, s * 0.08), QPointF(s * 0.95, s * 0.9), QPointF(s * 0.05, s * 0.9)});
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0xFF, 0xC4, 0x00));
+        p.drawPolygon(triangle);
+        p.setBrush(QColor(0x1B, 0x1B, 0x1B));
+        p.drawRoundedRect(QRectF(s * 0.45, s * 0.35, s * 0.1, s * 0.3), s * 0.03, s * 0.03);
+        p.drawEllipse(QPointF(s * 0.5, s * 0.76), s * 0.06, s * 0.06);
+        p.end();
+        out.addPixmap(pm);
+    }
+    return out;
 }
 
 void TrayManager::onActivated(QSystemTrayIcon::ActivationReason reason)
@@ -428,14 +606,15 @@ void TrayManager::openAppPage(const QString& path)
 {
     const QString link = m_RemoteLink ? m_RemoteLink(path) : QString();
     if (!link.isEmpty()) {
-        // Logged without its fragment. The key in there is single-use, but it is
-        // still a credential, and a log file is exactly the place it must not
-        // outlive its one use in.
+        // Logged without its fragment. What rides there, the handoff page's
+        // nonce (server/OwnerHandoff.h), or on macOS the key itself, is
+        // single-use, but it still opens the owner's pages, and a log file is
+        // exactly the place it must not outlive its one use in.
         QUrl logged(link);
         logged.setFragment(QString());
         qInfo() << "[TrayManager] Opening" << (path.isEmpty() ? QStringLiteral("/") : path)
                 << "by the owner's link" << logged.toString();
-        QDesktopServices::openUrl(QUrl(link));
+        mw::openInBrowser(link);
         return;
     }
 
@@ -445,7 +624,7 @@ void TrayManager::openAppPage(const QString& path)
         return;
     }
     qInfo() << "[TrayManager] Opening" << url.toString();
-    QDesktopServices::openUrl(url);
+    mw::openInBrowser(url.toString(QUrl::FullyEncoded));
 }
 
 void TrayManager::onOpen()

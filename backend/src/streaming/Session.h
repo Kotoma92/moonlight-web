@@ -84,6 +84,9 @@ public:
     /// only where it can land on the right machine — see the gate in
     /// onLaunchResult — and the /start reply says which (`mic`, `mic_why`).
     void setMicRequested(bool on) { m_MicRequested = on; }
+    /// settings.json `viewer_mic_allowed` (issue #69): false refuses every
+    /// request, with that reason in `mic_why`.
+    void setMicAllowed(bool allowed) { m_MicAllowed = allowed; }
     /// settings.json `mic_device`: which device it plays into (MicOutput.h).
     void setMicDevice(const QString& device) { m_MicDevice = device; }
 
@@ -198,6 +201,11 @@ public:
     /// at /start. Only the native engine acts on it: anyone else is kept out
     /// of the host's windows that run as administrator (InputGate).
     void setViewerAdmin(bool admin) { m_ViewerAdmin = admin; }
+    /// A TV on plain HTTP (issue #42): a webrtc-media stream only, its input
+    /// on that stream's data channel only (no WebSocket fallback), and on the
+    /// user's own desktop only (SessionConfig::defaultDesktopOnly). Its policy
+    /// carries the rest (InputMsg::Policy::plainHttp). Before start().
+    void setPlainHttp(bool on) { m_PlainHttp = on; }
 
     /// keyboard_layout_fidelity as the server read it ("auto", "always",
     /// "never"), handed over in the worker's config: a SYSTEM worker would read
@@ -297,6 +305,11 @@ public:
     /// engines ignore it.
     void setCodecAuto(bool on) { m_CodecAuto = on; }
 
+    /// The rate was worked out for the size asked (the viewer's Auto, a
+    /// guest's), not set by hand — see
+    /// mw::native::SessionConfig::bitrateFollowsFrame. Other engines ignore it.
+    void setBitrateFollowsFrame(bool on) { m_BitrateFollowsFrame = on; }
+
     /// The requested size is a box to fit (the display's shape inside it),
     /// and whether a native stream may then be larger than the display — the
     /// browser's "Same as your device" / "Custom" resolutions. See
@@ -348,9 +361,6 @@ public:
     /// the media port. Defaults to the base for the single-stream path.
     void setMediaPort(quint16 port) { m_MediaPort = port; }
 
-    /// Base UDP port for WebRTC media streams (default: 48550).
-    void setMediaBasePort(quint16 port) { m_MediaBasePort = port; }
-
     /// The router hole the parent claimed for this slot (RouterPortAllocator):
     /// the browser is told publicIp:externalPort, the socket binds the media
     /// port. Absent or 0 = no mapping, STUN only.
@@ -359,6 +369,16 @@ public:
         m_UpnpPublicIp = publicIp;
         m_UpnpExternalPort = externalPort;
     }
+
+    /// Counted on the server's shared ports and on a socket of its own after
+    /// all (streaming/MuxRefuse.h): the server's answer for that socket's hole
+    /// is on its way, and a connection that begins before it waits for it a
+    /// little (SignalingServer::awaitHole).
+    void setLateHoleExpected(bool expected) { m_LateHoleExpected = expected; }
+
+    /// That answer (port 0: no hole). Kept for every connection from now on,
+    /// and given to the one being set up, which may still be waiting for it.
+    void lateHole(const QString& publicIp, quint16 externalPort);
 
     /// Proxy path prefix for this session's WebSockets ("/ws" by default;
     /// "/ws1" for the second concurrent stream slot). Forwarded to the
@@ -497,6 +517,7 @@ private:
     bool m_DebugIceDropUdp = false;
     bool m_LowAudio = false;
     bool m_MicRequested = false;
+    bool m_MicAllowed = true;
     QString m_MicDevice;
     /// Started when the gate let the microphone in; the relay holds it from
     /// then on, and this session (which deletes itself once streaming) lets go.
@@ -566,11 +587,12 @@ private:
     quint16 m_StreamRelayPort = 48002;
     /// WebRTC media UDP port for this slot; 48550 (slot 0 base) by default.
     quint16 m_MediaPort = 48550;
-    /// Base UDP port for WebRTC media streams; 48550 by default.
-    quint16 m_MediaBasePort = 48550;
     /// The router hole for this slot (see setUpnpMapping); none by default.
     QString m_UpnpPublicIp;
     quint16 m_UpnpExternalPort = 0;
+    /// See setLateHoleExpected / lateHole.
+    bool m_LateHoleExpected = false;
+    bool m_LateHoleCame = false;
 
     /// Proxy path prefix for this session's WebSockets (see setWsPath).
     QString m_WsPath = QStringLiteral("/ws");
@@ -614,6 +636,8 @@ private:
     /// caller sets it; a worker whose parent predates the field is the owner
     /// path, which is the host's own administrator anyway.
     bool m_ViewerAdmin = true;
+    /// See setPlainHttp.
+    bool m_PlainHttp = false;
     QString m_KeyboardLayoutFidelity;
     std::optional<bool> m_KeyboardHostLayout;
 
@@ -658,6 +682,8 @@ private:
     bool m_FollowDisplayShape = false;
     /// See setCodecAuto.
     bool m_CodecAuto = false;
+    /// See setBitrateFollowsFrame.
+    bool m_BitrateFollowsFrame = false;
 
     /// See setFrameFit.
     bool m_FitRequestedBox = false;

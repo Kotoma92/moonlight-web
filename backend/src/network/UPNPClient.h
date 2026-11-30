@@ -55,14 +55,29 @@ public:
                         const std::string& desc = "MoonlightWeb",
                         const std::string& protocol = "UDP");
 
-    // Check if a port mapping already exists on the IGD.
-    // Returns true if a mapping exists; internalClient and internalPort are set,
-    // and leaseDuration when given: the seconds left as the router reports them
-    // ("0" permanent, empty when it leaves the field out).
-    // Returns false if no mapping exists or the IGD is not available.
-    bool getExistingPortMapping(uint16_t externalPort, const std::string& protocol,
-                                std::string& internalClient, std::string& internalPort,
-                                std::string* leaseDuration = nullptr);
+    // What the IGD answered when asked for the mapping of one external port.
+    enum class Mapping
+    {
+        // It has no such mapping, and said exactly that (error 714).
+        None,
+        Found,
+        // Any other answer, none at all, or no IGD.
+        Unknown,
+    };
+
+    // A mapping as the IGD describes it, every field as it wrote it.
+    struct MappingEntry
+    {
+        std::string internalClient;
+        std::string internalPort;
+        std::string description;
+        // The seconds left ("0" permanent, empty when the field is left out).
+        std::string leaseDuration;
+    };
+
+    // Ask the IGD for the mapping of one external port
+    // (GetSpecificPortMappingEntry). `out` is filled when it is Found.
+    Mapping portMapping(uint16_t externalPort, const std::string& protocol, MappingEntry& out);
 
     // Remove a port mapping. protocol must match the original mapping.
     bool removePortMapping(uint16_t externalPort, const std::string& protocol = "UDP");
@@ -74,8 +89,14 @@ public:
     // Get the IGD gateway's address on the LAN (its control URL's host).
     QHostAddress gatewayAddress() const { return m_GatewayAddr; }
 
-    // Get the LAN IP address of this host on the IGD-facing interface.
+    // Get the LAN IP address of this host on the IGD-facing interface, as it
+    // was at discover(): every mapping names it as its client.
     std::string lanAddress() const { return std::string(m_LanAddr); }
+
+    // The address this host would send from towards the IGD now: another one
+    // than lanAddress() once a DHCP lease renumbered it. Nothing is sent.
+    // Empty when no IGD was discovered, or when the system does not say.
+    std::string addressTowardsGateway() const;
 
     // Check if a valid IGD was discovered and is available.
     bool isAvailable() const { return m_Available; }

@@ -35,7 +35,9 @@
  * from the same tables of constants so that the two texts cannot drift
  * apart, which the laboratory's conformity flow holds to 2/255 (C11). An
  * HLSL twin (mwsrHlsl) serves the native renderers of other programs,
- * Direct3D 11 and 12, from the same tables (the mwsr/ folder).
+ * Direct3D 11 and 12, from the same tables (the mwsr/ folder). The quality
+ * mode's sharpening pass, drawn after the kernel, is here too, in WGSL and
+ * GLSL (MWSR_SHARPEN_WGSL, MWSR_SHARPEN_GLSL), as the renderers draw it.
  *
  * Two modes (plan §4.3), chosen per frame by mwsrRegime():
  *
@@ -171,7 +173,9 @@ const MWSR_ZONE_REF = [-0.2384, 10.3176, -26.8143, 28.681, -10.6546];
  * above that: the force, 1 up to ×1.33, 1.35 from ×2 (two comparisons of six
  * pictures each), a straight line in ln(s) between them, which his eye took at
  * ×1.5 on six pictures of six. Beyond ×2 it stays there: nothing higher was seen.
- * Outside the measured range, s is held at its ends.
+ * Outside the measured range, s is held at its ends. Where the force starts
+ * from is the mode's (MWSR_MODES): the performance mode, the default, starts
+ * higher; the quality mode's kernel keeps that 1.
  */
 export const MWSR_LAW = Object.freeze({
     /** The scales measured: the law holds its ends beyond. */
@@ -185,21 +189,61 @@ export const MWSR_LAW = Object.freeze({
 });
 
 /**
+ * The two modes of the product's setting (Bruno, 21/11/2026), each measured on
+ * nine pictures at four scales against the native picture, LPIPS first, then
+ * PSNR and VMAF NEG.
+ *
+ * `performance`, the default (Bruno, 22/11/2026: what other programs take is
+ * this mode, the quality pass theirs to turn on): the kernel alone, the least
+ * work. Its force is 1.15 up to ×4/3, and joins 1.35 at ×2 by a straight line
+ * in ln(s); between those two scales that line was not measured. On an HDR
+ * feed its force is 1, as the quality mode's kernel: neither mode was
+ * measured on one.
+ *
+ * `quality`: the kernel at the force 1, then a sharpening pass over the
+ * scaled picture (MWSR_SHARPEN_WGSL, MWSR_SHARPEN_GLSL), which moves each
+ * pixel away from the mean of its four neighbours by a gain (mwsrSharpen
+ * gives it): 0.3 up to ×4/3, 0.15 at ×1.5, none from ×2, straight lines in
+ * ln(s) between them; on an HDR feed, no pass.
+ *
+ * From ×2 on, both draw the same picture.
+ */
+export const MWSR_MODES = Object.freeze({
+    performance: Object.freeze({ force: 1.15, sharpen: null }),
+    quality: Object.freeze({
+        force: 1,
+        /** The pass's gain at a scale: [scale, gain], held before the first. */
+        sharpen: Object.freeze([
+            Object.freeze([4 / 3, 0.3]),
+            Object.freeze([1.5, 0.15]),
+            Object.freeze([2, 0]),
+        ]),
+    }),
+});
+
+/**
  * The law's values for an input of inW×inH drawn at outW×outH.
  * @param {number} inW
  * @param {number} inH
  * @param {number} outW
  * @param {number} outH
+ * @param {{mode?: 'performance'|'quality'|null, hdr?: boolean}} [opts] the
+ *   setting's mode (MWSR_MODES), where the force starts from: none, the
+ *   default, performance; `hdr`: the feed holds values past 1.0, the force
+ *   starts from 1 in either mode
  * @returns {{kc: number, ft: number, kg: number, kr: number, kwc: number, kl: number}}
  */
-export function mwsrLaw(inW, inH, outW, outH) {
+export function mwsrLaw(inW, inH, outW, outH, { mode = null, hdr = false } = {}) {
     const [lo, hi] = MWSR_LAW.scale;
     const s = Math.min(Math.max(Math.min(outW / inW, outH / inH), lo), hi);
     const x = Math.log(s);
     const value = ([c0, c1, c2]) => c0 + x * (c1 + x * c2);
     const { from, to, top } = MWSR_LAW.force;
+    const base = hdr
+        ? 1
+        : (Object.hasOwn(MWSR_MODES, mode) ? MWSR_MODES[mode] : MWSR_MODES.performance).force;
     const force =
-        1 + (top - 1) * Math.min(Math.max(Math.log(s / from) / Math.log(to / from), 0), 1);
+        base + (top - base) * Math.min(Math.max(Math.log(s / from) / Math.log(to / from), 0), 1);
     const { kc, kg, kr, kl } = MWSR_LAW.curves;
     return {
         kc: value(kc),
@@ -210,6 +254,125 @@ export function mwsrLaw(inW, inH, outW, outH) {
         kl: value(kl) * force,
     };
 }
+
+/**
+ * The gain of the sharpening pass a renderer draws after the kernel in the
+ * `quality` mode (MWSR_MODES), for an input of inW×inH drawn at outW×outH: 0,
+ * no pass, which is every other mode, a reduction, 1:1, ×2 and beyond, and an
+ * HDR feed (the pass was measured on SDR pictures only). Like the kernel's
+ * sharpening it falls to none at 1:1, whole from S_FULL on.
+ * @param {number} inW
+ * @param {number} inH
+ * @param {number} outW
+ * @param {number} outH
+ * @param {{mode?: 'performance'|'quality'|null, hdr?: boolean}} [opts]
+ * @returns {number} 0 to 0.3
+ */
+export function mwsrSharpen(inW, inH, outW, outH, { mode = null, hdr = false } = {}) {
+    const points = (Object.hasOwn(MWSR_MODES, mode) && MWSR_MODES[mode].sharpen) || null;
+    const s = Math.min(outW / inW, outH / inH);
+    if (!points || hdr || !(s > 1)) return 0;
+    const strength = Math.min(Math.max((s - 1) / (MWSR_CONSTANTS.S_FULL - 1), 0), 1);
+    let v = points[0][1];
+    for (let i = 1; i < points.length; i++) {
+        const [s0, v0] = points[i - 1];
+        const [s1, v1] = points[i];
+        if (s >= s1) {
+            v = v1;
+            continue;
+        }
+        if (s > s0) v = v0 + ((v1 - v0) * Math.log(s / s0)) / Math.log(s1 / s0);
+        break;
+    }
+    return v * strength;
+}
+
+// The `quality` mode's pass after the kernel, a formula of our own: the one of
+// the reduction (MWSR_DOWN_LAW) with one gain and no margin, brought to the
+// scaled picture. Each pixel moves away from the mean of its cross, the four
+// neighbours that touch it:
+//     R = c + gain (c - the cross's mean)
+// and is held, channel by channel, within the range of itself and that cross.
+// A flat neighbourhood moves nothing, and no value leaves what the
+// neighbourhood already shows: the pass draws no overshoot of its own.
+// The gain is a uniform (mwsrSharpen: it changes with the scale), and the five
+// texels are loaded, not sampled: the kernel's picture and the pass's target
+// are the same size.
+// Measured on nine pictures at ×4/3 against the native picture (21/11/2026):
+// at the gain 0.3, LPIPS 0.0320, PSNR 34.42 dB and VMAF NEG 85.95, where the
+// kernel alone at the force 1 gives 0.0346, 35.18 and 86.45. A gain that
+// changes with the edge's strength, a bound widened to the 3×3 and a gain that
+// falls on a lone texel were measured too and left out: none did better.
+
+/**
+ * The pass in WGSL, its own vertex stage (`vs`, a full-screen triangle) and
+ * fragment stage (`fs`): the kernel's picture at binding 0, a sampler at 1
+ * that it does not read, and at 2 the uniform (1/outW, 1/outH, gain, _), of
+ * which the texel size is not read either.
+ */
+export const MWSR_SHARPEN_WGSL = /* wgsl */ `
+struct Sharpen { texel : vec2f, gain : f32, pad : f32, }
+@group(0) @binding(0) var input : texture_2d<f32>;
+@group(0) @binding(1) var sam : sampler;
+@group(0) @binding(2) var<uniform> u : Sharpen;
+
+@vertex
+fn vs(@builtin(vertex_index) vid : u32) -> @builtin(position) vec4f {
+    let uv = vec2f(f32((vid << 1u) & 2u), f32(vid & 2u));
+    return vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0);
+}
+
+fn at(p : vec2i, last : vec2i) -> vec3f {
+    return textureLoad(input, clamp(p, vec2i(0), last), 0).rgb;
+}
+
+@fragment
+fn fs(@builtin(position) pos : vec4f) -> @location(0) vec4f {
+    let last = vec2i(textureDimensions(input)) - vec2i(1);
+    let p = vec2i(pos.xy);
+    let b = at(p + vec2i(0, -1), last);
+    let d = at(p + vec2i(-1, 0), last);
+    let c = at(p, last);
+    let f = at(p + vec2i(1, 0), last);
+    let h = at(p + vec2i(0, 1), last);
+
+    let mean = 0.25 * (b + d + f + h);
+    let lo = min(c, min(min(b, d), min(f, h)));
+    let hi = max(c, max(max(b, d), max(f, h)));
+    return vec4f(clamp(c + u.gain * (c - mean), lo, hi), 1.0);
+}
+`;
+
+/**
+ * The pass in GLSL ES 3.00, the fragment stage (the uniforms uTex, the
+ * kernel's picture, and uGain), for any vertex stage that covers the target.
+ * The five texels are fetched by the fragment's own coordinates: the kernel
+ * drew its texture pixel for pixel, so no flip is needed, and the cross is
+ * symmetric.
+ */
+export const MWSR_SHARPEN_GLSL = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+uniform float uGain;
+out vec4 oColor;
+vec3 at(ivec2 p, ivec2 last) {
+    return texelFetch(uTex, clamp(p, ivec2(0), last), 0).rgb;
+}
+void main() {
+    ivec2 last = textureSize(uTex, 0) - 1;
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    vec3 b = at(p + ivec2(0, -1), last);
+    vec3 d = at(p + ivec2(-1, 0), last);
+    vec3 c = at(p, last);
+    vec3 f = at(p + ivec2(1, 0), last);
+    vec3 h = at(p + ivec2(0, 1), last);
+
+    vec3 mean = 0.25 * (b + d + f + h);
+    vec3 lo = min(c, min(min(b, d), min(f, h)));
+    vec3 hi = max(c, max(max(b, d), max(f, h)));
+    oColor = vec4(clamp(c + uGain * (c - mean), lo, hi), 1.0);
+}
+`;
 
 /**
  * The reduction's sharpening (Bruno, 03/11/2026): the setting his eye took on
@@ -416,7 +579,8 @@ function zoneRef(sx, sy) {
  * @param {number} outH
  * @param {{kc?: number, ft?: number, kg?: number, kr?: number, kwc?: number, kl?: number,
  *           sfull?: number, gaze?: number, zone?: Object, zones?: boolean,
- *           hdr?: boolean}} [u]
+ *           hdr?: boolean, mode?: 'performance'|'quality'|null}} [u]
+ *   `mode`: the setting's mode, which mwsrLaw takes;
  *   a value not named comes from mwsrLaw at these sizes, from mwsrDownLaw for
  *   a reduction, whose values take the same places; `sfull`: over
  *   MWSR_CONSTANTS.S_FULL; `gaze`: the gaze zone's weight, 0 (none, the default)
@@ -427,7 +591,7 @@ function zoneRef(sx, sy) {
  * @returns {Float32Array}
  */
 export function mwsrUniforms(inW, inH, outW, outH, u = {}) {
-    const law = mwsrLaw(inW, inH, outW, outH);
+    const law = mwsrLaw(inW, inH, outW, outH, { mode: u.mode, hdr: !!u.hdr });
     const gaze = Math.min(Math.max(u.gaze ?? 0, 0), 1);
     const z = { ...MWSR_ZONE, ...(u.zone || {}) };
     // a ring of no width would put the smoothstep's two edges together
@@ -773,6 +937,189 @@ ${downSharpenWgsl()}`
 `;
 }
 
+// The quad's slopes where the GPU takes dpdxCoarse per pixel (`quad: 'emulate'`,
+// chosen by the renderer's probe, mwsrQuadVerdict()): Chrome on a Mac does,
+// where Direct3D and WARP keep one slope per 2×2 quad. Inside a quad a fine
+// slope along x differs between its two rows; the second row takes back the
+// first's by its own slope along y, the row's parity told by the slope of the
+// parity itself, so the quad's alignment and the axis's direction need not be
+// known. On a GPU whose fine slopes are coarse already, the term is 0.
+const QUAD_WGSL = `
+fn mwsrSecondRow(pos : vec4f) -> bool {
+    let p = f32(u32(pos.y) & 1u);
+    return (dpdyFine(p) > 0.0) == (p > 0.5);
+}
+
+fn mwsrSecondCol(pos : vec4f) -> bool {
+    let p = f32(u32(pos.x) & 1u);
+    return (dpdxFine(p) > 0.0) == (p > 0.5);
+}
+
+fn mwsrQdx1(v : f32, pos : vec4f) -> f32 {
+    let d = dpdxFine(v);
+    return d - select(0.0, dpdyFine(d), mwsrSecondRow(pos));
+}
+
+fn mwsrQdy1(v : f32, pos : vec4f) -> f32 {
+    let d = dpdyFine(v);
+    return d - select(0.0, dpdxFine(d), mwsrSecondCol(pos));
+}
+
+fn mwsrQdx3(v : vec3f, pos : vec4f) -> vec3f {
+    let d = dpdxFine(v);
+    return d - select(vec3f(0.0), dpdyFine(d), mwsrSecondRow(pos));
+}
+
+fn mwsrQdy3(v : vec3f, pos : vec4f) -> vec3f {
+    let d = dpdyFine(v);
+    return d - select(vec3f(0.0), dpdxFine(d), mwsrSecondCol(pos));
+}
+`;
+
+// Each coarse derivative of the WGSL texts, and its emulation: the read rM
+// (vec3), its luma lM and the reduction's luma l (f32).
+const QUAD_WGSL_CALLS = [
+    ['dpdxCoarse(rM)', 'mwsrQdx3(rM, in.pos)'],
+    ['dpdyCoarse(rM)', 'mwsrQdy3(rM, in.pos)'],
+    ['dpdxCoarse(lM)', 'mwsrQdx1(lM, in.pos)'],
+    ['dpdyCoarse(lM)', 'mwsrQdy1(lM, in.pos)'],
+    ['dpdxCoarse(l)', 'mwsrQdx1(l, in.pos)'],
+    ['dpdyCoarse(l)', 'mwsrQdy1(l, in.pos)'],
+];
+
+// The same in GLSL, whose dFdx and dFdy are either: highp, from gl_FragCoord,
+// every derivative taken before the choice, in uniform control flow.
+const QUAD_GLSL = `
+bool mwsrSecondRow() {
+    highp float p = mod(floor(gl_FragCoord.y), 2.0);
+    return (dFdy(p) > 0.0) == (p > 0.5);
+}
+
+bool mwsrSecondCol() {
+    highp float p = mod(floor(gl_FragCoord.x), 2.0);
+    return (dFdx(p) > 0.0) == (p > 0.5);
+}
+
+highp float mwsrQdx(highp float v) {
+    highp float d = dFdx(v);
+    highp float dd = dFdy(d);
+    return d - (mwsrSecondRow() ? dd : 0.0);
+}
+
+highp float mwsrQdy(highp float v) {
+    highp float d = dFdy(v);
+    highp float dd = dFdx(d);
+    return d - (mwsrSecondCol() ? dd : 0.0);
+}
+
+highp vec3 mwsrQdx(highp vec3 v) {
+    highp vec3 d = dFdx(v);
+    highp vec3 dd = dFdy(d);
+    return d - (mwsrSecondRow() ? dd : vec3(0.0));
+}
+
+highp vec3 mwsrQdy(highp vec3 v) {
+    highp vec3 d = dFdy(v);
+    highp vec3 dd = dFdx(d);
+    return d - (mwsrSecondCol() ? dd : vec3(0.0));
+}
+`;
+
+const QUAD_GLSL_CALLS = [
+    ['dFdx(rM)', 'mwsrQdx(rM)'],
+    ['dFdy(rM)', 'mwsrQdy(rM)'],
+    ['dFdx(lM)', 'mwsrQdx(lM)'],
+    ['dFdy(lM)', 'mwsrQdy(lM)'],
+    ['dFdx(l)', 'mwsrQdx(l)'],
+    ['dFdy(l)', 'mwsrQdy(l)'],
+];
+
+/** The probe's side, in pixels: 8×8 quads. */
+export const MWSR_QUAD_PROBE_SIZE = 16;
+
+/**
+ * The probe's WGSL text (mwsrQuadVerdict()): v = x·y over the pixel grid, so
+ * that a fine slope along x is the row's y and along y the column's x, and a
+ * coarse one the same on both rows (columns) of a quad. Its four channels, in
+ * 1/255 so that an rgba8unorm target keeps them exactly: dpdxCoarse,
+ * dpdyCoarse, and the emulation's two (QUAD_WGSL).
+ */
+export const MWSR_QUAD_PROBE_WGSL = `${QUAD_WGSL}
+@vertex
+fn vs(@builtin(vertex_index) vid : u32) -> @builtin(position) vec4f {
+    let uv = vec2f(f32((vid << 1u) & 2u), f32(vid & 2u));
+    return vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0);
+}
+
+@fragment
+fn fs(@builtin(position) pos : vec4f) -> @location(0) vec4f {
+    let v = floor(pos.x) * floor(pos.y);
+    return vec4f(dpdxCoarse(v), dpdyCoarse(v), mwsrQdx1(v, pos), mwsrQdy1(v, pos)) / 255.0;
+}
+`;
+
+/** The probe in GLSL ES 3.00, for WebGlRenderer's full-screen triangle: dFdx, dFdy and QUAD_GLSL's. */
+export const MWSR_QUAD_PROBE_GLSL = `#version 300 es
+precision highp float;
+out vec4 oColor;
+${QUAD_GLSL}
+void main() {
+    highp float v = floor(gl_FragCoord.x) * floor(gl_FragCoord.y);
+    oColor = vec4(dFdx(v), dFdy(v), mwsrQdx(v), mwsrQdy(v)) / 255.0;
+}
+`;
+
+/**
+ * What the probe's picture says (MWSR_QUAD_PROBE_*): for the native slopes and
+ * for the emulation's, 'coarse' where every quad keeps one slope along x for
+ * its two rows and one along y for its two columns, 'fine' where none does,
+ * 'mixed' in between, 'none' where nothing was drawn. `quad`: 'emulate' only
+ * where the native slopes are fine and the emulation's coarse, else 'native'
+ * (the text as it was).
+ * @param {Uint8Array|Uint8ClampedArray} px RGBA8, row after row, `n` × `n`
+ * @param {number} [n]
+ * @returns {{native: string, emulated: string, quad: 'native'|'emulate'}}
+ */
+export function mwsrQuadVerdict(px, n = MWSR_QUAD_PROBE_SIZE) {
+    const at = (x, y, c) => px[(y * n + x) * 4 + c];
+    const judge = (cx, cy) => {
+        let same = 0;
+        let differ = 0;
+        let lit = 0;
+        for (let y = 0; y < n; y += 2)
+            for (let x = 0; x < n; x++) {
+                if (at(x, y, cx) === at(x, y + 1, cx)) same++;
+                else differ++;
+                if (at(x, y, cx) || at(x, y + 1, cx)) lit++;
+            }
+        for (let x = 0; x < n; x += 2)
+            for (let y = 0; y < n; y++) {
+                if (at(x, y, cy) === at(x + 1, y, cy)) same++;
+                else differ++;
+                if (at(x, y, cy) || at(x + 1, y, cy)) lit++;
+            }
+        if (!lit) return 'none';
+        return differ === 0 ? 'coarse' : same === 0 ? 'fine' : 'mixed';
+    };
+    const native = judge(0, 1);
+    const emulated = judge(2, 3);
+    return {
+        native,
+        emulated,
+        quad: native === 'fine' && emulated === 'coarse' ? 'emulate' : 'native',
+    };
+}
+
+// A fragment stage's text with its derivatives emulated: every call of the
+// table replaced, none of the native ones left, and the helpers before it; a
+// text that takes no slope (the reductions of 9 and 16 samples) as it was.
+function quadEmulated(fs, helpers, calls, left) {
+    let out = fs;
+    for (const [from, to] of calls) out = out.split(from).join(to);
+    if (left.test(out)) throw new Error('mwsr: a derivative left out of the quad emulation');
+    return out === fs ? fs : helpers + out;
+}
+
 /**
  * The WGSL text of one mode: a full-screen triangle (`vs`) and the fragment
  * stage (`fs`); bindings 0 sampler (linear, clamp to edge), 1 the feed, 2 the
@@ -780,7 +1127,7 @@ ${downSharpenWgsl()}`
  * only, so the samples may sit in the non-uniform branch; the derivatives are
  * taken before it, in uniform control flow, as WGSL requires.
  * @param {{feed?: 'tex'|'ext', half?: boolean, mode?: 'up'|'down', taps?: number, fine?: boolean,
- *          map?: boolean}} [opts]
+ *          map?: boolean, quad?: 'native'|'emulate'}} [opts]
  *   'tex' reads a texture_2d<f32>: the product's path, after its pass 0 (the
  *   external texture's two planes per sample made 'ext' lose to pass 0 +
  *   kernel on the RTX, the AMD iGPU and the M1 alike, P2.3; 'ext' stays for
@@ -790,7 +1137,11 @@ ${downSharpenWgsl()}`
  *   `mode` 'down' is the reduction with `taps` samples (1, 4, 9 or 16; see
  *   mwsrRegime()), which sharpens with 1 or 4 (MWSR_DOWN_LAW). `map`, the up mode only: the second text, which reads the
  *   native host's zones from binding 3 (a texture_2d<f32>, see UP_FS_MAP);
- *   without it the text is the same as before the zones, to the byte.
+ *   without it the text is the same as before the zones, to the byte. `quad`
+ *   'emulate' takes each slope of the vote from fine derivatives, one per 2×2
+ *   quad as dpdxCoarse means it (QUAD_WGSL), for a GPU whose dpdxCoarse is
+ *   per pixel (mwsrQuadVerdict()); 'native', the default, is the text as it
+ *   was, to the byte.
  * @returns {string}
  */
 export function mwsrWgsl({
@@ -800,15 +1151,21 @@ export function mwsrWgsl({
     taps = 4,
     fine = false,
     map = false,
+    quad = 'native',
 } = {}) {
+    if (quad !== 'native' && quad !== 'emulate') throw new Error('mwsr: quad ' + quad + '?');
+    const emulate = quad === 'emulate';
+    if (emulate && fine) throw new Error('mwsr: fine and an emulated quad, both?');
+    const q = (fs) =>
+        emulate ? quadEmulated(fs, QUAD_WGSL, QUAD_WGSL_CALLS, /dpd[xy](Coarse)?\(/) : fs;
     if (mode === 'up') {
         const fs = map ? UP_FS_MAP : UP_FS;
         return (
-            preamble(feed, half, map) + (fine ? fs.replace(/dpd([xy])Coarse/g, 'dpd$1Fine') : fs)
+            preamble(feed, half, map) + (fine ? fs.replace(/dpd([xy])Coarse/g, 'dpd$1Fine') : q(fs))
         );
     }
     if (map) throw new Error('mwsr: the zones are read by the up mode only');
-    if (mode === 'down') return preamble(feed, false) + downFs(taps);
+    if (mode === 'down') return preamble(feed, false) + q(downFs(taps));
     throw new Error('mwsr: mode ' + mode + '?');
 }
 
@@ -1038,12 +1395,19 @@ const vec3 LUMA = vec3(${wgslNumber('f32', lr)}, ${wgslNumber('f32', lg)}, ${wgs
  * No sRGB views on a WebGL2 drawing buffer: the reduction takes the software
  * light (MWSR_DOWN_TAPS, LINEAR_LIGHT 1). LINEAR_LIGHT 3 has no twin here:
  * WebGL2 draws no HDR feed.
- * @param {{mode?: 'up'|'down', taps?: number, overrides?: Object<string, number>}} [opts]
+ * `quad` 'emulate': the vote's slopes one per 2×2 quad from dFdx and dFdy,
+ * whichever way the GPU takes them (QUAD_GLSL), as mwsrWgsl()'s; 'native', the
+ * default, is the text as it was, to the byte.
+ * @param {{mode?: 'up'|'down', taps?: number, overrides?: Object<string, number>,
+ *          quad?: 'native'|'emulate'}} [opts]
  * @returns {string}
  */
-export function mwsrGlsl({ mode = 'up', taps = 4, overrides = {} } = {}) {
-    if (mode === 'up') return glslPreamble(overrides) + UP_GLSL;
-    if (mode === 'down') return glslPreamble(overrides) + downGlsl(taps);
+export function mwsrGlsl({ mode = 'up', taps = 4, overrides = {}, quad = 'native' } = {}) {
+    if (quad !== 'native' && quad !== 'emulate') throw new Error('mwsr: quad ' + quad + '?');
+    const q = (fs) =>
+        quad === 'emulate' ? quadEmulated(fs, QUAD_GLSL, QUAD_GLSL_CALLS, /dFd[xy]\(/) : fs;
+    if (mode === 'up') return glslPreamble(overrides) + q(UP_GLSL);
+    if (mode === 'down') return glslPreamble(overrides) + q(downGlsl(taps));
     throw new Error('mwsr: mode ' + mode + '?');
 }
 

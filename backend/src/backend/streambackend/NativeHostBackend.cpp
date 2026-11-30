@@ -500,6 +500,17 @@ QString NativeHostBackend::displayKeyForApp(int appId, QString* error)
     return QString();
 }
 
+int NativeHostBackend::displayHeightForApp(int appId)
+{
+    const mw::native::Capabilities caps = probeEngine();
+    if (!caps.available) return 0;
+    const int displayId = displayOf(caps, appId, nullptr);
+    if (displayId < 0) return 0;
+    for (const mw::native::DisplayInfo& display : caps.displays)
+        if (display.id == displayId) return std::max(display.height, 0);
+    return 0;
+}
+
 int NativeHostBackend::displayForKey(const QString& key, QString* error)
 {
     const mw::native::Capabilities caps = probeEngine();
@@ -696,7 +707,8 @@ void appendDarkDisplays(const QVector<NvApp>& physical, QVector<NvApp>& apps)
 #ifdef Q_OS_WIN
     // While a stream has the other displays off, Windows has detached them:
     // they leave the list. Their cards stay, from the last listing that had
-    // them on, marked "off" so the grid draws them dark and opens nothing.
+    // them on, marked "off" so the grid draws them dark and opens nothing,
+    // and every card keeps that listing's name.
     const bool othersOff = QFile::exists(VirtualDisplay::othersOffPath());
     QMutexLocker lock(&s_LitMutex);
     if (!othersOff) {
@@ -704,8 +716,24 @@ void appendDarkDisplays(const QVector<NvApp>& physical, QVector<NvApp>& apps)
         return;
     }
     QList<int> lit, listed;
-    for (const NvApp& app : std::as_const(s_LitDisplays))
+    QStringList litNames;
+    for (const NvApp& app : std::as_const(s_LitDisplays)) {
         lit.append(app.id());
+        litNames.append(app.name());
+    }
+    // Windows numbers the displays still on again from 1: the one a stream
+    // kept alone is "Display 1" now, the name of a display it turned off
+    // (VDBENCH2, 21/11/2026). Each card keeps the name it had with every
+    // display on, so no two say the same and none takes another's.
+    for (NvApp& app : apps) {
+        const QString name =
+            VirtualDisplay::cardName(lit, litNames, app.id(), app.name(), othersOff);
+        if (name == app.name()) continue;
+        NvApp named(app.id(), name, app.hdrSupported());
+        named.setHasBoxArt(app.hasBoxArt());
+        named.setDevice(app.device());
+        app = named;
+    }
     for (const NvApp& app : std::as_const(apps))
         listed.append(app.id());
     for (int id : VirtualDisplay::darkDisplays(lit, listed, othersOff)) {
@@ -722,6 +750,19 @@ void appendDarkDisplays(const QVector<NvApp>& physical, QVector<NvApp>& apps)
 }
 
 } // namespace
+
+QString NativeHostBackend::darkDisplayKey(int appId)
+{
+#ifdef Q_OS_WIN
+    if (!QFile::exists(VirtualDisplay::othersOffPath())) return QString();
+    QMutexLocker lock(&s_LitMutex);
+    for (const NvApp& app : std::as_const(s_LitDisplays))
+        if (app.id() == appId) return app.device().value(QStringLiteral("key")).toString();
+#else
+    Q_UNUSED(appId);
+#endif
+    return QString();
+}
 
 void NativeHostBackend::getAppList(const QString& seatId, BackendAppListCallback cb)
 {

@@ -27,7 +27,7 @@
 class QTimer;
 
 /**
- * Session sharing — the owner invites up to three Players into a stream, each
+ * Session sharing — the owner invites up to four Players into a stream, each
  * as viewer, gamepad-only, desktop or full control.
  *
  * Every share is an *activation*: opening a Player row mints a fresh link token
@@ -65,9 +65,9 @@ public:
     static constexpr bool kSessionSharingEnabled = true;
 
     /// Player slots map 1:1 onto stream worker slots: 0 and 1 belong to the
-    /// owner (primary + standby), 2..4 to the players.
+    /// owner (primary + standby), 2..5 to the players.
     static constexpr int kFirstSlot = 2;
-    static constexpr int kSlotCount = 3;
+    static constexpr int kSlotCount = 4;
     static constexpr int kLastSlot = kFirstSlot + kSlotCount - 1;
 
     /// Default lifetime of an activation, and the choices the board offers.
@@ -78,10 +78,18 @@ public:
 
     /// The height of the picture a native host's guests watch, chosen by the
     /// owner on the board: one for every guest, since they share one feed
-    /// (plan « flux commun des invités »). 720, 1080 or 1440 — never above the
-    /// host's own display, which the engine sees to (it never upscales).
-    static constexpr int kFeedHeight = 1080;
+    /// (plan « flux commun des invités »). Auto (kFeedAuto) or 720, 1080 or
+    /// 1440 — never above the host's own display, which the engine sees to (it
+    /// never upscales). Auto, the default (issue #67, I67-défaut A), follows
+    /// the guests' screens (SharedFeed).
+    static constexpr int kFeedAuto = 0;
+    static constexpr int kFeedHeight = kFeedAuto;
     static bool isValidFeedHeight(int height);
+
+    /// Between two relaunches of one guest's ladder (issue #67, step 2): the
+    /// page waits longer than this between its own steps, so only a page that
+    /// does not is ever refused.
+    static constexpr qint64 kLadderStepGapMs = 60000;
 
     /// Wrong PINs before the activation is destroyed outright. Whoever holds a
     /// leaked link can therefore kill the share, never brute-force into it.
@@ -109,7 +117,8 @@ public:
         OwnerToggle, ///< owner clicked the player row
         OwnerStop,   ///< owner stopped the stream / the app went away
         Expired,     ///< the eight hours ran out
-        PinAbuse     ///< too many wrong PINs on this activation
+        PinAbuse,    ///< too many wrong PINs on this activation
+        GuestLeft    ///< a guest who joined by a booth's stream PIN left
     };
     Q_ENUM(EndReason)
 
@@ -170,6 +179,10 @@ public:
         /// one. 0 when it never happened. The board surfaces it verbatim.
         qint64 lastRefusedAt = 0;
         QString lastRefusedAgent;
+
+        /// Opened by a booth's stream PIN (activateBound) rather than by the
+        /// board: its name is the joining machine's, and it ends with its stream.
+        bool booth = false;
     };
 
     explicit ShareManager(QObject* parent = nullptr);
@@ -191,6 +204,38 @@ public:
     /// range, an empty @p hostUuid (nothing to bind to), or an unlisted lifetime.
     bool activate(int slot, const QString& hostUuid, int appId, qint64 ttlSecs, QString& outToken,
                   QString& outPin, SlotStatus& outStatus);
+
+    // ── A booth's stream PIN (issue #68) ─────────────────────────────────────
+
+    /// The lowest player slot with nothing shared on it, -1 when every one is
+    /// taken. A booth join takes a free slot; it never replaces an invitation.
+    int freeSlot();
+
+    /// Open @p slot for a device that just proved a booth's stream PIN: bound to
+    /// that device at once, with no PIN of its own, at @p perms, named @p label
+    /// (the joining machine's name). Hands back the link token (the guest
+    /// page's address) and the mw_player cookie. Never written to share.json:
+    /// it lives as long as the stream it joined, and a restart ends that
+    /// anyway. False for a slot outside the player range or not free, or an
+    /// empty @p hostUuid.
+    bool activateBound(int slot, const QString& hostUuid, int appId, const Permissions& perms,
+                       const QString& label, const QString& userAgent, QString& outToken,
+                       QString& outCookie);
+
+    /// Whether @p slot's live activation was opened by a booth's stream PIN.
+    bool isBooth(int slot);
+
+    /// Who holds a booth seat: an opaque, stable digest of the joining session
+    /// (never its token), set once with markHolder(). One session holds at most
+    /// one seat per host: boothSeatOf() finds it, so a second join hands the
+    /// same seat back instead of filling the room.
+    void markHolder(int slot, const QString& holder);
+    int boothSeatOf(const QString& hostUuid, const QString& holder);
+    /// The same seat handed back to its holder: its link token, and a fresh
+    /// cookie in place of the one it had (the browser that joined again keeps
+    /// one device's seat, never two). False when @p slot holds no booth seat or
+    /// the token is no longer known (a restart, which ends booth seats anyway).
+    bool reissueBound(int slot, QString& outToken, QString& outCookie);
 
     /// The raw link token and PIN of a live activation, so the owner reopening
     /// the popin can read what they already sent out. False when the slot is
@@ -224,7 +269,7 @@ public:
     /// False for a slot outside the player range.
     bool setName(int slot, const QString& name);
 
-    /// The guests' picture height (kFeedHeight until the owner picks one).
+    /// The guests' picture height: kFeedAuto until the owner picks a rung.
     int feedHeight() const { return m_FeedHeight; }
     /// Pick it, for every guest at once — those already watching included:
     /// feedHeightChanged() rebuilds their feed at the new size. False for a
@@ -333,6 +378,13 @@ public:
     /// of picking up the last guest's app. Empty when the slot is Off.
     QString joinIdentity(int slot, const QString& cookie);
 
+    /// A step of the guest's ladder (issue #67, step 2) relaunching the leg of
+    /// @p slot, from the device of @p cookie, at @p nowMs: true and noted when
+    /// that joiner's last step is kLadderStepGapMs old or more, false
+    /// otherwise — and always for a slot that is Off. Each step restarts the
+    /// guest's stream; this is what keeps a page from restarting it faster.
+    bool takeLadderStep(int slot, const QString& cookie, qint64 nowMs);
+
     /// The cookie a player's browser keeps once it has entered the PIN.
     static constexpr const char* kPlayerCookie = "mw_player";
 
@@ -351,6 +403,10 @@ signals:
 
     /// The owner picked another height for the guests' picture.
     void feedHeightChanged(int height);
+
+    /// The stream of a guest who joined by a booth's stream PIN went down: the
+    /// PIN of the stream they joined changes (issue #68).
+    void boothGuestStreamEnded(int slot);
 
 private:
     struct Activation
@@ -390,6 +446,12 @@ private:
         /// restart simply forgets the pair while the share stays valid.
         QString tokenClear;
         QString pinClear;
+
+        /// Opened by a booth's stream PIN (activateBound): no PIN of its own,
+        /// named after the machine that joined, never saved.
+        bool booth = false;
+        QString label;
+        QString holder; ///< booth only: who joined (markHolder), a digest
 
         bool live() const { return !tokenHash.isEmpty(); }
         qint64 expiresAt() const { return expiresAtSecs; }
@@ -445,6 +507,9 @@ private:
 
     QHash<int, Slot> m_Slots;
     int m_FeedHeight = kFeedHeight;
+    /// joinIdentity → the time of that joiner's last ladder step. Not saved:
+    /// a restart ends every stream anyway.
+    QHash<QString, qint64> m_LadderSteps;
     QHash<QString, QString> m_LinkAddress; ///< host uuid → LinkAddresses id
     QHash<QString, RateEntry> m_RateLimits;
     QTimer* m_SweepTimer = nullptr;

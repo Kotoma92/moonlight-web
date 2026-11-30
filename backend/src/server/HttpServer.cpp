@@ -23,14 +23,19 @@
 #include "RestRouter.h"
 #include "StaticFileHandler.h"
 #include "server/AuthManager.h"
+#include "server/AppLinks.h"
 #include "server/HomeScreenShell.h"
+#include "server/LanHttp.h"
 #include "server/LocalChannel.h"
+#include "server/OwnerHandoff.h"
 #include "common/Edition.h"
 #include "common/Logger.h"
 #include "common/PairingCrypto.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDateTime>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QDir>
 #include <QDirIterator>
@@ -42,7 +47,10 @@
 #include <QSslKey>
 #include <QSslConfiguration>
 #include <QRandomGenerator>
+#include <QRegularExpression>
+#include <QSet>
 #include <QStandardPaths>
+#include <QSysInfo>
 #include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
@@ -84,6 +92,30 @@ static bool isPlainAuthority(const QString& authority)
         if (!ok) return false;
     }
     return true;
+}
+
+// What this machine's own address still opens by itself, with neither the
+// local channel nor a host or admin session behind the request: one line per
+// method and route, once per run, so that what answers this way can be counted.
+// The route only: a segment of the path is kept when it reads as a word of a
+// route (lower-case letters and dashes, a few of them) and becomes a star
+// otherwise, whatever it is, an id, a name or a token; neither the query, the
+// Host, the peer nor a header is written. Called from the one thread the
+// server answers on.
+static void noteAnsweredByAddress(const QString& what, const QString& path, bool session)
+{
+    static const QRegularExpression word(QStringLiteral("\\A[a-z-]{1,24}\\z"));
+    QStringList parts = path.split(QLatin1Char('/'));
+    for (QString& part : parts)
+        if (!part.isEmpty() && !word.match(part).hasMatch()) part = QStringLiteral("*");
+    const QString key = what + QLatin1Char(' ') + parts.join(QLatin1Char('/'));
+
+    static QSet<QString> seen;
+    if (seen.size() >= 512 || seen.contains(key)) return;
+    seen.insert(key);
+    Logger::info(QStringLiteral("[Local] %1 answered on this machine's own address, with %2")
+                     .arg(key, session ? QStringLiteral("an ordinary session")
+                                       : QStringLiteral("no session")));
 }
 
 // QTcpServer answers any accept() failure it does not class as temporary (a
@@ -773,32 +805,17 @@ QMap<QString, QString> HttpServer::securityHeaders(const QString& hostHeader)
     return headers;
 }
 
-void HttpServer::personaliseForHomeScreen(const HttpRequest& req, HttpResponse& resp,
-                                          const QString& ifNoneMatch) const
+QByteArray HttpServer::homeScreenIcon(const char* path) const
 {
-    const HomeScreenIdentity who = m_HomeScreenIdentity(req);
-    const QString title = mw::homescreen::title(mw::edition::displayName(), who.machineName);
     // The served copies, so a DEV identity's shortcut wears its blue icons.
-    const auto icon = [this](const char* path) {
-        const HttpResponse file = m_StaticFiles->serveFile(QString::fromLatin1(path));
-        return file.statusCode == 200 ? file.body : QByteArray();
-    };
+    const HttpResponse file = m_StaticFiles->serveFile(QString::fromLatin1(path));
+    return file.statusCode == 200 ? file.body : QByteArray();
+}
 
-    if (resp.contentType.startsWith(QLatin1String("application/manifest+json")))
-        resp.body =
-            mw::homescreen::manifest(resp.body, title, who.hostId, who.handoffKey,
-                                     icon("/assets/icon-192.png"), icon("/assets/icon-512.png"));
-    else if (resp.contentType.startsWith(QLatin1String("text/html")))
-        // The manifest link is left on the file. The phone reads the manifest
-        // while its share sheet is up, with the page's scripts paused behind
-        // it — a request the service worker's cache can answer, and one it
-        // sends to the page cannot (it waits out the worker's timeout, then the
-        // shortcut is made with nothing). So the signed-in page fetches
-        // /api/app/web-manifest itself and writes it over the cached file.
-        resp.body = mw::homescreen::shell(resp.body, title, icon("/assets/icon-180.png"));
-    else
-        return;
-
+// A file's own ETag no longer describes bytes rewritten on their way out: the
+// tag is taken over what is sent, and the conditional request answered on it.
+static void answerRewritten(HttpResponse& resp, const QString& ifNoneMatch)
+{
     const QString etag =
         QLatin1Char('"') +
         QString::fromLatin1(
@@ -810,6 +827,66 @@ void HttpServer::personaliseForHomeScreen(const HttpRequest& req, HttpResponse& 
         resp.statusCode = 304;
         resp.body.clear();
     }
+}
+
+void HttpServer::personaliseForHomeScreen(const HttpRequest& req, HttpResponse& resp,
+                                          const QString& ifNoneMatch, const QString& appLink) const
+{
+    const HomeScreenIdentity who = m_HomeScreenIdentity(req);
+    const QString title = mw::homescreen::title(mw::edition::displayName(), who.machineName);
+    const auto icon = [this](const char* path) { return homeScreenIcon(path); };
+
+    if (resp.contentType.startsWith(QLatin1String("application/manifest+json")))
+        resp.body = mw::homescreen::manifest(resp.body, title, who.hostId, who.handoffKey,
+                                             icon("/assets/icon-192.png"),
+                                             icon("/assets/icon-512.png"), appLink);
+    else if (resp.contentType.startsWith(QLatin1String("text/html")))
+        // The manifest link is left on the file. The phone reads the manifest
+        // while its share sheet is up, with the page's scripts paused behind
+        // it — a request the service worker's cache can answer, and one it
+        // sends to the page cannot (it waits out the worker's timeout, then the
+        // shortcut is made with nothing). So the signed-in page fetches
+        // /api/app/web-manifest itself and writes it over the cached file.
+        resp.body = mw::homescreen::shell(resp.body, title, icon("/assets/icon-180.png"));
+    else
+        return;
+
+    answerRewritten(resp, ifNoneMatch);
+}
+
+void HttpServer::personaliseForAppIcon(const HttpRequest& req, HttpResponse& resp, bool shell,
+                                       const QString& ifNoneMatch) const
+{
+    // The names the page that makes the icon wrote into the request (n=, s=),
+    // never looked up: given back as the icon's names, each when it holds as
+    // one. A key given twice counts as not given (security review, I63SHORT).
+    const QString n = QStringLiteral("n");
+    const QString s = QStringLiteral("s");
+    const mw::homescreen::AppIconNames name = mw::homescreen::appIconNamesAsked(
+        req.queryParams.value(n), req.repeatedQueryKeys.contains(n), req.queryParams.value(s),
+        req.repeatedQueryKeys.contains(s));
+    if (shell) {
+        resp.body = mw::homescreen::appIconShell(
+            resp.body, req.queryParams.value(QStringLiteral("icon")), name);
+        // The page's address carries the alias until its first script takes
+        // it off: nothing it loads before that says where it came from.
+        resp.headers["Referrer-Policy"] = "no-referrer";
+    } else {
+        // This origin is the machine, as for /api/app/web-manifest off the
+        // tunnel: its own "/", the link, the icons inlined, and no machine, no
+        // key — nothing a request without a session may not read — and no
+        // names but the ones the request gave.
+        resp.body = mw::homescreen::manifest(resp.body, QString(), QString(), QString(),
+                                             homeScreenIcon("/assets/icon-192.png"),
+                                             homeScreenIcon("/assets/icon-512.png"),
+                                             req.queryParams.value(QStringLiteral("go")), name);
+        // Words a third party may choose, under this origin: read as a
+        // manifest and as nothing else (I63NAME C8).
+        resp.headers["X-Content-Type-Options"] = "nosniff";
+    }
+    // Made for the one icon being added, never kept for the next page.
+    resp.headers["Cache-Control"] = "no-store";
+    answerRewritten(resp, ifNoneMatch);
 }
 
 QString HttpServer::cookieFromRequest(const HttpRequest& req, const QString& name)
@@ -830,6 +907,12 @@ QString HttpServer::cookieFromRequest(const HttpRequest& req, const QString& nam
 QString HttpServer::sessionTokenFromRequest(const HttpRequest& req)
 {
     return cookieFromRequest(req, QStringLiteral("mw_session"));
+}
+
+QString HttpServer::streamTokenFromRequest(const HttpRequest& req)
+{
+    if (req.lanHttp) return LanHttp::tokenFromCookieHeader(req.headers.value("cookie"));
+    return sessionTokenFromRequest(req);
 }
 
 void HttpServer::reportAuthFailure(const QString& ip)
@@ -892,6 +975,24 @@ bool HttpServer::rejectIfAbusive(QTcpSocket* socket)
     socket->abort();
     socket->deleteLater();
     return true;
+}
+
+// A proxy that relays plain HTTP without reporting HTTPS is told what to add,
+// within the limits of m_ProxyHints (RequestGuard::ProxyHintLimiter).
+void HttpServer::logProxyHint(const HttpRequest& req)
+{
+    static QElapsedTimer clock;
+    if (!clock.isValid()) clock.start();
+    switch (m_ProxyHints.take(req.clientAddress, clock.elapsed())) {
+    case RequestGuard::ProxyHintLimiter::Verdict::Write:
+        Logger::warning(
+            RequestGuard::proxyHintText(req.clientAddress, req.headers, req.repeatedHeaders));
+        break;
+    case RequestGuard::ProxyHintLimiter::Verdict::Suppressed:
+        Logger::warning(QStringLiteral("[HttpServer] Further proxy hints suppressed for 10 min"));
+        break;
+    case RequestGuard::ProxyHintLimiter::Verdict::Silent: break;
+    }
 }
 
 // --- HTTP redirect ----------------------------------------------------------
@@ -1028,6 +1129,12 @@ void HttpServer::processRequest(QTcpSocket* socket, const QByteArray& requestDat
 {
     HttpRequest req = HttpParser::parse(requestData);
     req.clientAddress = socket->peerAddress().toString();
+    // Both ends of the connection, from the socket and from nothing the
+    // request says: who holds the far one is read by them (OwnerHandoff).
+    req.clientPort = socket->peerPort();
+    req.serverAddress = socket->localAddress().toString();
+    req.serverPort = socket->localPort();
+    req.serverTls = qobject_cast<QSslSocket*>(socket) != nullptr;
     // Empty on plain HTTP: no such property there.
     req.tlsSpki = socket->property(TLS_SPKI_PROPERTY).toByteArray();
 
@@ -1054,12 +1161,19 @@ void HttpServer::processRequest(QTcpSocket* socket, const QByteArray& requestDat
     // to our HTTP port. In that case the browser is already on HTTPS at
     // the tunnel edge, and redirecting would create a loop.
     //
-    // Exception 2: skip redirect for a loopback Host (localhost / 127.0.0.1 /
-    // ::1). Serving these over plain HTTP is safe (traffic never leaves the
-    // machine) and lets the local entry points — the setup wizard and admin
-    // page — open without a self-signed-cert warning (which some browsers,
-    // notably Ubuntu's snap Firefox, render as a blank page). Streaming pages
-    // still require HTTPS: the frontend gates them and offers a secure link.
+    // Exception 2: skip redirect for this machine reaching itself on loopback,
+    // and only that (RequestGuard::loopbackOnly): a loopback peer, a loopback
+    // Host, no proxy on the way. Serving it over plain HTTP is safe (traffic
+    // never leaves the machine) and lets the first-run setup wizard open
+    // without a self-signed-cert warning (which some browsers, notably
+    // Ubuntu's snap Firefox, render as a blank page; and which an app catalogue
+    // that screenshots a first launch reads as an error). The page keeps
+    // nothing there and does nothing but the wizard (app.js). A LAN caller
+    // that writes "localhost" in Host is sent to HTTPS like everyone else, and
+    // so is a reverse proxy here or on the LAN unless it reports HTTPS for its
+    // browser (RequestGuard::plainArrival). A request through the
+    // rendezvous tunnel never comes this way: ControlTunnel hands it to
+    // serveRequest() as Arrival::Tunnel, without a socket.
     //
     // The redirect URL omits the port when it is the standard 443, so
     // http://domain → https://domain (clean URL without :443).
@@ -1067,19 +1181,34 @@ void HttpServer::processRequest(QTcpSocket* socket, const QByteArray& requestDat
     // It lives here rather than in serveRequest() because it is a property of
     // the socket the request arrived on, not of the request: a tunnel carries no
     // scheme of its own, and there is nowhere for it to redirect to.
-    if (!qobject_cast<QSslSocket*>(socket) && m_ActiveHttpsPort > 0) {
+    //
+    // A TV the owner listed is the one caller that stays on plain HTTP (issue
+    // #42, server/LanHttp.h): its address is in lan_http_clients and it asked
+    // under this machine's own name. What it may then do is decided in
+    // serveLanHttp(), and is little.
+    const bool plainSocket = !qobject_cast<QSslSocket*>(socket);
+    const QString lanHttpHost = plainSocket ? lanHttpArrival(req) : QString();
+    req.lanHttpHost = lanHttpHost;
+    if (plainSocket && m_ActiveHttpsPort > 0) {
         QString host = req.headers.value("host");
         int portSep = host.lastIndexOf(':');
         QString hostname = (portSep >= 0) ? host.left(portSep) : host;
 
-        bool isLocalClient = peerLocal;
-        bool isPublicDomain = !isLanHost(hostname);
-        bool isLoopbackHost = hostname.compare("localhost", Qt::CaseInsensitive) == 0 ||
-                              hostname == "127.0.0.1" || hostname == "::1" || hostname == "[::1]";
-
-        // Skip redirect behind a TLS-terminating tunnel (localhost client +
-        // public Host header) or for a loopback Host (served as HTTP directly).
-        if (!((isLocalClient && isPublicDomain) || isLoopbackHost)) {
+        // A listed TV keeps its own path first. Then it is served behind a
+        // TLS-terminating tunnel (localhost client + public Host header), for
+        // this machine on loopback, or behind a reverse proxy here or on the
+        // LAN that took the browser's HTTPS: sent to HTTPS, that browser would
+        // leave the proxy. Rights are evaluate()'s: a proxied request has no
+        // local privilege (forwardedByProxy). The router's address is read on
+        // this thread, the one the allocator writes it on
+        // (setGatewayAddressProvider).
+        const bool tunnelEdge = peerLocal && !isLanHost(hostname);
+        const QString gateway = m_GatewayAddress ? m_GatewayAddress() : QString();
+        if (RequestGuard::plainArrival(!lanHttpHost.isEmpty(), tunnelEdge, req.clientAddress, host,
+                                       req.headers, req.repeatedHeaders,
+                                       gateway) == RequestGuard::PlainArrival::Redirected) {
+            if (RequestGuard::proxyHintWanted(req.clientAddress, req.headers, req.repeatedHeaders))
+                logProxyHint(req);
             QString portPart;
             if (m_ActiveHttpsPort != 443) portPart = QString(":%1").arg(m_ActiveHttpsPort);
 
@@ -1117,28 +1246,28 @@ void HttpServer::processRequest(QTcpSocket* socket, const QByteArray& requestDat
         }
     });
 
-    serveRequest(std::move(req), Arrival::Socket,
-                 [this, socket, hostHeader, requestId, keepAlive](const HttpResponse& resp) {
-                     if (m_PendingAsyncSockets.contains(socket) &&
-                         m_RequestIds.value(socket) == requestId) {
-                         m_PendingAsyncSockets.remove(socket);
-                         sendResponse(socket, resp, hostHeader, keepAlive);
-                     } else {
-                         // This request was answered by the timeout (which closes),
-                         // or the socket disconnected mid-request: onDisconnected() did
-                         // socket->deleteLater(), so by the time this async response
-                         // arrives the QTcpSocket is a FREED QObject. Stream its
-                         // ADDRESS as a plain void* — never the QObject* itself,
-                         // because QDebug::operator<<(const QObject*) dereferences it
-                         // (className/objectName) and would crash on the dangling
-                         // object (the UAF that took the whole server down on
-                         // browser-close double /quit).
-                         qWarning() << "[HttpServer] Respond called but socket no longer pending "
-                                       "— response discarded"
-                                    << "socket=" << static_cast<const void*>(socket)
-                                    << "status=" << resp.statusCode;
-                     }
-                 });
+    serveRequest(
+        std::move(req), lanHttpHost.isEmpty() ? Arrival::Socket : Arrival::LanHttp,
+        [this, socket, hostHeader, requestId, keepAlive, lanHttpHost](const HttpResponse& resp) {
+            if (m_PendingAsyncSockets.contains(socket) && m_RequestIds.value(socket) == requestId) {
+                m_PendingAsyncSockets.remove(socket);
+                sendResponse(socket, resp, hostHeader, keepAlive, lanHttpHost);
+            } else {
+                // This request was answered by the timeout (which closes),
+                // or the socket disconnected mid-request: onDisconnected() did
+                // socket->deleteLater(), so by the time this async response
+                // arrives the QTcpSocket is a FREED QObject. Stream its
+                // ADDRESS as a plain void* — never the QObject* itself,
+                // because QDebug::operator<<(const QObject*) dereferences it
+                // (className/objectName) and would crash on the dangling
+                // object (the UAF that took the whole server down on
+                // browser-close double /quit).
+                qWarning() << "[HttpServer] Respond called but socket no longer pending "
+                              "— response discarded"
+                           << "socket=" << static_cast<const void*>(socket)
+                           << "status=" << resp.statusCode;
+            }
+        });
 }
 
 void HttpServer::serveRequest(HttpRequest req, Arrival arrival, ResponseCallback respond)
@@ -1181,16 +1310,42 @@ void HttpServer::serveRequest(HttpRequest req, Arrival arrival, ResponseCallback
     const bool viaTunnel = (arrival == Arrival::Tunnel);
     req.viaTunnel = viaTunnel;
 
-    // A target carrying control characters is refused before anything reads it.
-    // The socket path already catches this at parse time; the tunnel builds its
-    // requests itself, so the check belongs here too rather than resting on the
-    // caller having done it.
-    if (req.malformed || req.path.contains(QLatin1Char('\r')) ||
-        req.path.contains(QLatin1Char('\n'))) {
+    // A listed TV on plain HTTP: said by the socket path alone, once it has
+    // checked, and never by anything a request carries.
+    req.lanHttp = arrival == Arrival::LanHttp && !req.lanHttpHost.isEmpty();
+    if (!req.lanHttp) req.lanHttpHost.clear();
+    if (arrival == Arrival::LanHttp && !req.lanHttp) {
+        respond(HttpResponse::error(404, "Not Found"));
+        return;
+    }
+
+    // A target carrying control characters is refused before anything reads it,
+    // and so is a method that is not a word of capitals or a header that holds
+    // one. The socket path already catches this at parse time; the tunnel builds
+    // its requests itself, so the check belongs here too rather than resting on
+    // the caller having done it.
+    if (!HttpParser::mayBeServed(req)) {
         Logger::warning(QString("[HttpServer] Malformed request target refused from %1")
                             .arg(req.clientAddress));
         m_ConnGuard.reportAuthFailure(req.clientAddress);
         respond(HttpResponse::error(400, "Bad Request"));
+        return;
+    }
+
+    // The owner's link traded for its nonce (server/OwnerHandoff.h), ahead of
+    // every gate below and whichever way it came: the trade checks for itself
+    // all that it needs, and a refusal spends the nonce, which a gate that
+    // refused first would leave waiting.
+    if (req.path == QLatin1String(OwnerHandoff::kTradePath)) {
+        respond(m_OwnerHandoffTrade ? m_OwnerHandoffTrade(req, arrival == Arrival::Socket)
+                                    : HttpResponse::error(404, "Not Found"));
+        return;
+    }
+
+    // A TV on plain HTTP takes a path of its own from here: none of what
+    // follows reads its requests, and none of its privileges are a TV's.
+    if (req.lanHttp) {
+        serveLanHttp(std::move(req), std::move(respond));
         return;
     }
 
@@ -1212,10 +1367,33 @@ void HttpServer::serveRequest(HttpRequest req, Arrival arrival, ResponseCallback
     // this machine. It reaches the routes named for it and no other — not a
     // page, not a stream, not a session — and it carries no cookie: whatever
     // such a request holds, none is read.
+    //
+    // Who asks comes first, whatever it asks (RequestGuard::localChannelGate):
+    // read by the channel from the caller's own token, never from the request.
     const bool viaLocal = (arrival == Arrival::Local);
-    if (viaLocal && !RequestGuard::localChannelRoute(req.method, req.path)) {
-        respond(HttpResponse::error(404, "Not Found"));
-        return;
+    req.localChannel = viaLocal;
+    if (viaLocal) {
+        const RequestGuard::LocalVerdict verdict =
+            mw::localchannel::verdictOf(req.localCaller, req.localChannelService);
+        switch (RequestGuard::localChannelGate(req.method, req.path, verdict)) {
+        case RequestGuard::LocalGate::Forbidden: {
+            using Kind = mw::localchannel::RefusalLog::Kind;
+            const Kind kind = verdict == RequestGuard::LocalVerdict::Sandboxed ? Kind::Sandboxed
+                              : verdict == RequestGuard::LocalVerdict::Unreadable
+                                  ? Kind::Unreadable
+                                  : Kind::StandardAccount;
+            const QString line = mw::localchannel::refusals().note(kind);
+            if (!line.isEmpty()) Logger::info(line);
+            respond(HttpResponse::json(QJsonObject{{"error", "forbidden"}}, 403));
+            return;
+        }
+        case RequestGuard::LocalGate::NotFound:
+            respond(HttpResponse::error(404, "Not Found"));
+            return;
+        case RequestGuard::LocalGate::Pass:
+            mw::localchannel::logAdmitted(req.localCallerLabel, req.method, req.path);
+            break;
+        }
     }
 
     const bool peerLocal = arrival == Arrival::Socket && isLocalRequest(req.clientAddress);
@@ -1276,7 +1454,8 @@ void HttpServer::serveRequest(HttpRequest req, Arrival arrival, ResponseCallback
         });
     }
 
-    if (m_AdminLocked && RequestGuard::lockedByNoAdmin(req.method, req.path, m_BoothShare)) {
+    if (m_AdminLocked &&
+        RequestGuard::lockedByNoAdmin(req.method, req.path, m_BoothShare, m_BoothPin)) {
         QJsonObject obj;
         obj["error"] = "admin_locked";
         respond(HttpResponse::json(obj, 403));
@@ -1284,10 +1463,17 @@ void HttpServer::serveRequest(HttpRequest req, Arrival arrival, ResponseCallback
     }
 
     const bool localPrivilege = decision.localPrivilege;
+    if (localPrivilege && !viaLocal && !ctx.hostSession && !ctx.adminSession &&
+        req.path.startsWith(QLatin1String("/api/")))
+        noteAnsweredByAddress(req.method, req.path, isAuthenticated(req));
     req.adminLocked = m_AdminLocked;
     req.boothShare = m_AdminLocked && m_BoothShare;
+    req.boothPin = m_AdminLocked && m_BoothPin;
     req.isLocal = decision.adminPrivilege;
     req.isHostMachine = decision.hostMachine;
+    // This machine and nothing else: hostMachine also counts a host-key
+    // session over the public domain, which is a browser elsewhere.
+    req.isThisMachine = decision.localPrivilege;
     req.hostTrusted = decision.hostTrusted;
 
     // The frontend fetches the admin key here. Handled inline rather than as a
@@ -1411,13 +1597,37 @@ void HttpServer::serveRequest(HttpRequest req, Arrival arrival, ResponseCallback
     // because a page that is not signed in still gets a shortcut — one that asks
     // for the PIN — and nothing in this answer is sensitive but the key, which
     // only a signed-in session's own request is given.
+    //
+    // ?go=<alias> makes it the manifest of a link straight to one app (issue
+    // #63), on the tunnel and off it. The alias is checked for its shape and
+    // for nothing else: whether it exists is not this answer's to say, and the
+    // answer is the same either way. It names no app and shows no app's icon —
+    // the browser fetches a manifest without the session.
     if (req.path == QLatin1String("/api/app/web-manifest")) {
-        if (!viaTunnel || !m_HomeScreenIdentity || req.method != QLatin1String("GET")) {
+        const bool linkAsked = req.queryParams.contains(QStringLiteral("go"));
+        const QString appLink = req.queryParams.value(QStringLiteral("go"));
+        if (req.method != QLatin1String("GET") ||
+            (!linkAsked && (!viaTunnel || !m_HomeScreenIdentity))) {
             respond(HttpResponse::error(404, "Not Found"));
             return;
         }
+        if (linkAsked && !mw::applinks::validAlias(appLink)) {
+            respond(HttpResponse::error(400, "Bad Request"));
+            return;
+        }
         HttpResponse resp = m_StaticFiles->serveFile(QStringLiteral("/manifest.webmanifest"));
-        if (resp.statusCode == 200) personaliseForHomeScreen(req, resp, QString());
+        if (resp.statusCode == 200) {
+            if (viaTunnel && m_HomeScreenIdentity)
+                personaliseForHomeScreen(req, resp, QString(), appLink);
+            else
+                // This origin is the machine: its own "/", the link, the icons
+                // inlined (relative to this route they would point nowhere),
+                // and the edition's name — no machine's, no app's.
+                resp.body =
+                    mw::homescreen::manifest(resp.body, QString(), QString(), QString(),
+                                             homeScreenIcon("/assets/icon-192.png"),
+                                             homeScreenIcon("/assets/icon-512.png"), appLink);
+        }
         resp.headers.remove("ETag");
         resp.headers.remove("Last-Modified");
         resp.headers["Cache-Control"] = "no-store";
@@ -1426,57 +1636,7 @@ void HttpServer::serveRequest(HttpRequest req, Arrival arrival, ResponseCallback
     }
 
     if (!req.path.startsWith("/api/")) {
-        // Static assets answer reads and nothing else. Every write verb on them
-        // was already a no-op that returned the app shell with 200; saying 405
-        // states the contract instead of implying the request did something.
-        if (req.method != QLatin1String("GET") && req.method != QLatin1String("HEAD")) {
-            HttpResponse notAllowed = HttpResponse::error(405, "Method Not Allowed");
-            notAllowed.headers["Allow"] = "GET, HEAD";
-            respond(notAllowed);
-            return;
-        }
-
-        // /version.json is synthesised from the running app version (single
-        // source of truth: MW_VERSION, baked in at build from the git tag) so
-        // it never needs hand-bumping. The frontend's VersionGuard polls it and
-        // reloads when it changes, pulling a fresh app after every update.
-        if (req.path == "/version.json") {
-            HttpResponse resp;
-            resp.statusCode = 200;
-            resp.contentType = "application/json";
-            resp.body =
-                "{\"version\":\"" + QCoreApplication::applicationVersion().toUtf8() + "\"}\n";
-            resp.headers["Cache-Control"] = "no-cache, must-revalidate";
-            respond(resp);
-            return;
-        }
-
-        const QString lastSegment = req.path.section(QLatin1Char('/'), -1);
-        const bool looksLikeFile = lastSegment.contains(QLatin1Char('.'));
-
-        // What a home-screen shortcut is made of, rewritten for a page reached
-        // through the introduction server (HomeScreenShell.h has the why). The
-        // file's own ETag no longer describes those bytes, so the conditional
-        // request is answered after the rewrite rather than by the file.
-        const bool homeScreen = viaTunnel && m_HomeScreenIdentity &&
-                                (!looksLikeFile || req.path == QLatin1String("/index.html") ||
-                                 req.path == QLatin1String("/manifest.webmanifest"));
-        const QString ifNoneMatch = req.headers.value("if-none-match");
-        const QString fileIfNoneMatch = homeScreen ? QString() : ifNoneMatch;
-
-        HttpResponse resp = m_StaticFiles->serveFile(req.path, fileIfNoneMatch);
-        // SPA fallback: a path with no file extension is a frontend route
-        // (/admin, /settings) and gets index.html so the History API can pick it
-        // up on reload. A path that names a file is a genuine miss and must say
-        // so — answering 200 with the app shell for /settings.json or /.git/config
-        // makes every probe look like a hit, both to a scanner and to a reader
-        // trying to tell a real leak from the fallback.
-        if (resp.statusCode == 404 && !looksLikeFile)
-            resp = m_StaticFiles->serveFile("/", fileIfNoneMatch);
-        if (homeScreen && resp.statusCode == 200) personaliseForHomeScreen(req, resp, ifNoneMatch);
-        // HEAD is the same response without the representation.
-        if (req.method == QLatin1String("HEAD")) resp.body.clear();
-        respond(resp);
+        respond(staticFileAnswer(req, arrival));
         return;
     }
 
@@ -1531,12 +1691,24 @@ void HttpServer::handleWebSocketUpgrade(QTcpSocket* clientSocket, const QByteArr
 
     // Same refusal as the REST path: a control character in the target means the
     // handshake was crafted, and it is forwarded verbatim to the WS server below.
-    if (up.malformed) {
+    if (!HttpParser::mayBeServed(up)) {
         Logger::warning(QString("[HttpServer] Malformed WebSocket upgrade target refused from %1")
                             .arg(peerAddr));
         m_ConnGuard.reportAuthFailure(peerAddr);
         sendResponse(clientSocket, HttpResponse::error(400, "Bad Request"));
         return;
+    }
+
+    // A listed TV on plain HTTP: a gate of its own (upgradeLanHttp), never the
+    // exemptions below.
+    if (!qobject_cast<QSslSocket*>(clientSocket)) {
+        HttpRequest probe = up;
+        probe.clientAddress = peerAddr;
+        const QString lanHttpHost = lanHttpArrival(probe);
+        if (!lanHttpHost.isEmpty()) {
+            upgradeLanHttp(clientSocket, requestData, up, peerAddr, lanHttpHost);
+            return;
+        }
     }
 
     // ── Origin check ──────────────────────────────────────────────────────────
@@ -1622,11 +1794,21 @@ void HttpServer::handleWebSocketUpgrade(QTcpSocket* clientSocket, const QByteArr
             sendResponse(clientSocket, resp);
             return;
         }
+    } else if (m_AuthManager) {
+        const QString token = sessionTokenFromRequest(up);
+        if (!m_AuthManager->isHostSession(token) && !m_AuthManager->isAdminSession(token))
+            noteAnsweredByAddress(QStringLiteral("WebSocket"), path,
+                                  m_AuthManager->validateSession(token));
     }
 
     qInfo() << "[HttpServer] WebSocket upgrade detected, path=" << path
             << "targetPort=" << targetPort;
+    proxyWebSocket(clientSocket, requestData, targetPort);
+}
 
+void HttpServer::proxyWebSocket(QTcpSocket* clientSocket, const QByteArray& requestData,
+                                quint16 targetPort, int delayMs)
+{
     // Copy the upgrade request BEFORE removing from m_Buffers.  requestData is a
     // const reference to the QByteArray inside m_Buffers — remove() destroys it.
     // NOLINTNEXTLINE(performance-unnecessary-copy-initialization) — copy is required.
@@ -1703,11 +1885,19 @@ void HttpServer::handleWebSocketUpgrade(QTcpSocket* clientSocket, const QByteArr
                          cleanup();
                      });
 
+    // Later when the socket it replaces has to be let go of first: the server
+    // behind takes one client at a time.
+    if (delayMs > 0) {
+        QTimer::singleShot(delayMs, target, [target, targetPort]() {
+            target->connectToHost(QHostAddress::LocalHost, targetPort);
+        });
+        return;
+    }
     target->connectToHost(QHostAddress::LocalHost, targetPort);
 }
 
 void HttpServer::sendResponse(QTcpSocket* socket, const HttpResponse& response,
-                              const QString& hostHeader, bool keepAlive)
+                              const QString& hostHeader, bool keepAlive, const QString& lanHttpHost)
 {
     // Only log failures — per-request logging floods the console with the
     // periodic /api/hosts polling.
@@ -1744,6 +1934,13 @@ void HttpServer::sendResponse(QTcpSocket* socket, const HttpResponse& response,
     // Defaults first, then the handler's own headers on top: a handler that sets
     // Cache-Control or a stricter policy wins, and neither can be emitted twice.
     QMap<QString, QString> headers = securityHeaders(hostHeader);
+    // A TV on plain HTTP: its page may open ws:// to the name it was served
+    // under, built from the validated value and not from the header, and HSTS
+    // has no business on an answer that is not HTTPS.
+    if (!lanHttpHost.isEmpty()) {
+        headers["Content-Security-Policy"] = LanHttp::securityPolicy(lanHttpHost);
+        headers.remove("Strict-Transport-Security");
+    }
     keepAlive = keepAlive && socket->state() == QAbstractSocket::ConnectedState;
     if (keepAlive) {
         headers["Connection"] = "keep-alive";
@@ -1813,4 +2010,326 @@ void HttpServer::stopIdleClose(QTcpSocket* socket)
     if (auto* idle = socket->findChild<QTimer*>(QStringLiteral("mw-keepalive-idle"),
                                                 Qt::FindDirectChildrenOnly))
         idle->stop();
+}
+
+HttpResponse HttpServer::staticFileAnswer(const HttpRequest& req, Arrival arrival) const
+{
+    const bool viaTunnel = arrival == Arrival::Tunnel;
+
+    // Static assets answer reads and nothing else. Every write verb on them
+    // was already a no-op that returned the app shell with 200; saying 405
+    // states the contract instead of implying the request did something.
+    if (req.method != QLatin1String("GET") && req.method != QLatin1String("HEAD")) {
+        HttpResponse notAllowed = HttpResponse::error(405, "Method Not Allowed");
+        notAllowed.headers["Allow"] = "GET, HEAD";
+        return notAllowed;
+    }
+
+    // /version.json is synthesised from the running app version (single
+    // source of truth: MW_VERSION, baked in at build from the git tag) so
+    // it never needs hand-bumping. The frontend's VersionGuard polls it and
+    // reloads when it changes, pulling a fresh app after every update.
+    if (req.path == "/version.json") {
+        HttpResponse resp;
+        resp.statusCode = 200;
+        resp.contentType = "application/json";
+        resp.body = "{\"version\":\"" + QCoreApplication::applicationVersion().toUtf8() + "\"}\n";
+        resp.headers["Cache-Control"] = "no-cache, must-revalidate";
+        return resp;
+    }
+
+    // The page a link of this machine opens first (server/OwnerHandoff.h),
+    // under a policy of its own: its files and nothing else, no referrer, and
+    // nothing of it kept.
+    if (req.path == QLatin1String(OwnerHandoff::kPagePath) ||
+        req.path == QLatin1String(OwnerHandoff::kPageFile)) {
+        HttpResponse resp = m_StaticFiles->serveFile(QLatin1String(OwnerHandoff::kPageFile));
+        resp.headers.remove(QStringLiteral("ETag"));
+        resp.headers.remove(QStringLiteral("Last-Modified"));
+        resp.headers["Content-Security-Policy"] = QLatin1String(OwnerHandoff::kPagePolicy);
+        resp.headers["Referrer-Policy"] = "no-referrer";
+        resp.headers["Cache-Control"] = "no-store";
+        if (req.method == QLatin1String("HEAD")) resp.body.clear();
+        return resp;
+    }
+
+    const QString lastSegment = req.path.section(QLatin1Char('/'), -1);
+    const bool looksLikeFile = lastSegment.contains(QLatin1Char('.'));
+
+    // What a home-screen shortcut is made of, rewritten for a page reached
+    // through the introduction server (HomeScreenShell.h has the why). The
+    // file's own ETag no longer describes those bytes, so the conditional
+    // request is answered after the rewrite rather than by the file.
+    const bool homeScreen = viaTunnel && m_HomeScreenIdentity &&
+                            (!looksLikeFile || req.path == QLatin1String("/index.html") ||
+                             req.path == QLatin1String("/manifest.webmanifest"));
+    // A link straight to one app made into a home-screen icon (issue #63),
+    // only for a request that came the direct way in, and only for an alias's
+    // shape: the shell that names its manifest, and that manifest
+    // (HomeScreenShell.h appIconPart). Decided here and nowhere else, by
+    // equality with that one arrival: any other way in — the tunnel, a TV on
+    // plain HTTP, one added later — gets the ordinary files.
+    const mw::homescreen::IconReach iconReach = arrival == Arrival::Socket
+                                                    ? mw::homescreen::IconReach::DirectToHost
+                                                    : mw::homescreen::IconReach::Elsewhere;
+    const mw::homescreen::AppIconPart appIcon =
+        mw::homescreen::appIconPart(req.path, req.queryParams.value(QStringLiteral("icon")),
+                                    req.queryParams.value(QStringLiteral("go")), iconReach);
+    const bool appIconAsked = appIcon != mw::homescreen::AppIconPart::None;
+    const QString ifNoneMatch = req.headers.value("if-none-match");
+    const QString fileIfNoneMatch = (homeScreen || appIconAsked) ? QString() : ifNoneMatch;
+
+    HttpResponse resp = m_StaticFiles->serveFile(req.path, fileIfNoneMatch);
+    // SPA fallback: a path with no file extension is a frontend route
+    // (/admin, /settings) and gets index.html so the History API can pick it
+    // up on reload. A path that names a file is a genuine miss and must say
+    // so — answering 200 with the app shell for /settings.json or /.git/config
+    // makes every probe look like a hit, both to a scanner and to a reader
+    // trying to tell a real leak from the fallback.
+    if (resp.statusCode == 404 && !looksLikeFile)
+        resp = m_StaticFiles->serveFile("/", fileIfNoneMatch);
+    if (homeScreen && resp.statusCode == 200) personaliseForHomeScreen(req, resp, ifNoneMatch);
+    if (appIconAsked && resp.statusCode == 200)
+        personaliseForAppIcon(req, resp, appIcon == mw::homescreen::AppIconPart::Shell,
+                              ifNoneMatch);
+    // HEAD is the same response without the representation.
+    if (req.method == QLatin1String("HEAD")) resp.body.clear();
+    return resp;
+}
+
+// --- Plain HTTP for the listed TVs (issue #42) -------------------------------
+
+namespace {
+
+/// A value of the file or of a header, as a log line may show it: short, and
+/// with nothing that could start a line of its own.
+QString shownForLog(const QString& value)
+{
+    QString text = value.left(64);
+    for (QChar& c : text)
+        if (c.unicode() < 0x20 || c.unicode() == 0x7F) c = QLatin1Char('?');
+    return text;
+}
+
+} // namespace
+
+void HttpServer::setAuthManager(AuthManager* am)
+{
+    if (m_AuthManager) disconnect(m_AuthManager, nullptr, this, nullptr);
+    m_AuthManager = am;
+    // Revoked, expired on a fixed bound, replaced, or gone with the device that
+    // let it in: announced once its row is out of the file. A row the hourly
+    // purge drops on a sliding bound is not announced (O3): its socket stays
+    // open then, as its stream runs on, and that is meant.
+    if (am) connect(am, &AuthManager::sessionDestroyed, this, &HttpServer::closeLanHttpSocket);
+}
+
+void HttpServer::closeLanHttpSocket(const QString& sessionId)
+{
+    const QPointer<QTcpSocket> socket = m_LanHttpSockets.take(sessionId);
+    if (!socket || socket->state() != QAbstractSocket::ConnectedState) return;
+    socket->disconnectFromHost();
+    Logger::info(QString("[LanHttp] %1's connection closed with its session")
+                     .arg(LanHttp::normalizePeer(socket->peerAddress().toString())));
+}
+
+void HttpServer::refreshLanHttpView()
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (m_LanHttpReadAt != 0 && now - m_LanHttpReadAt < 2000) return;
+    m_LanHttpReadAt = now;
+
+    // The administrator's setting, also when written by hand in settings.json:
+    // turned off, the TVs let in for a short while go (S6). The admin page's
+    // switch does it at once (SystemRoutes); this, and the hourly purge, catch
+    // the file.
+    if (m_AuthManager && !m_AuthManager->shortApprovalAllowed())
+        m_AuthManager->endShortLanHttpSessions();
+
+    // This machine's own addresses: never "a TV", and the only names a TV may
+    // ask under.
+    m_OwnAddresses.clear();
+    m_OwnIpv4.clear();
+    for (const QHostAddress& a : QNetworkInterface::allAddresses()) {
+        m_OwnAddresses.insert(a.toString());
+        if (a.protocol() == QAbstractSocket::IPv4Protocol && !a.isLoopback())
+            m_OwnIpv4.insert(a.toString());
+    }
+    const QString machine = QSysInfo::machineHostName().section(QLatin1Char('.'), 0, 0).toLower();
+    m_LocalName = machine.isEmpty() ? QString() : machine + QStringLiteral(".local");
+
+    QStringList dropped;
+    m_LanHttpUsable = LanHttp::usableClients(m_LanHttpClients ? m_LanHttpClients() : QStringList(),
+                                             m_OwnAddresses, &dropped);
+    for (const QString& entry : std::as_const(dropped)) {
+        if (m_LanHttpDroppedSaid.contains(entry)) continue;
+        m_LanHttpDroppedSaid.insert(entry);
+        Logger::warning(
+            QString("[LanHttp] lan_http_clients: '%1' is not the private IPv4 address of "
+                    "another device: ignored")
+                .arg(shownForLog(entry)));
+    }
+}
+
+QString HttpServer::lanHttpArrival(const HttpRequest& req)
+{
+    // Nothing to compare with and nobody to sign in: plain HTTP is for nobody.
+    if (!m_LanHttpClients || !m_AuthManager) return {};
+    // A request passed along by a proxy is not the TV's own: whatever it says
+    // about where it comes from, the socket's address is the proxy's.
+    if (RequestGuard::forwardedByProxy(req.headers)) return {};
+    refreshLanHttpView();
+    if (m_LanHttpUsable.isEmpty()) return {};
+    if (!LanHttp::admits(req.clientAddress, m_LanHttpUsable, m_OwnAddresses)) return {};
+    return LanHttp::validatedHost(req.headers.value("host"), m_OwnIpv4, m_LocalName, m_HttpPort);
+}
+
+namespace {
+
+/// What a TV's key is worth, asked from @p peer (LanHttp::Key).
+LanHttp::Key keyOf(const AuthManager* auth, const QString& token, const QString& peer)
+{
+    if (token.isEmpty() || !auth) return LanHttp::Key::None;
+    if (auth->validateLanHttpSession(token, peer)) return LanHttp::Key::Valid;
+    const QString bound = auth->lanHttpBoundIp(token);
+    if (!bound.isEmpty() && bound != LanHttp::normalizePeer(peer))
+        return LanHttp::Key::OtherAddress;
+    return LanHttp::Key::Expired;
+}
+
+} // namespace
+
+void HttpServer::serveLanHttp(HttpRequest req, ResponseCallback respond)
+{
+    // A page of another site, and a body that is not JSON, are refused as on
+    // HTTPS, with none of its privileges in the context.
+    RequestGuard::Context ctx;
+    ctx.publicDomain = m_Certs.domain();
+    ctx.adminLocked = m_AdminLocked;
+    const RequestGuard::Decision decision =
+        RequestGuard::evaluate(RequestGuard::describe(req), ctx);
+
+    // The rest is LanHttp::gate's to decide, without a socket, and tested as it
+    // is: the routes named one by one, an Origin on every write, the key.
+    const QString token = LanHttp::tokenFromCookieHeader(req.headers.value("cookie"));
+    const LanHttp::Gate gate =
+        LanHttp::gate(req.method, req.path, req.headers, req.lanHttpHost,
+                      keyOf(m_AuthManager, token, req.clientAddress),
+                      decision.outcome != RequestGuard::Outcome::Allow, m_LanHttpHostCheck);
+    if (gate.counted) m_ConnGuard.reportAuthFailure(req.clientAddress);
+    if (gate.verdict != LanHttp::Verdict::Serve) {
+        if (gate.verdict != LanHttp::Verdict::NotFound)
+            Logger::warning(QString("[LanHttp] Refused %1 %2 from %3 (%4)")
+                                .arg(req.method, LanHttp::pathForLog(req.path), req.clientAddress,
+                                     gate.verdict == LanHttp::Verdict::Forbidden
+                                         ? QStringLiteral("another page")
+                                     : gate.verdict == LanHttp::Verdict::OtherHost
+                                         ? QStringLiteral("not this machine's own host")
+                                         : QStringLiteral("not signed in")));
+        HttpResponse refused;
+        switch (gate.verdict) {
+        case LanHttp::Verdict::Forbidden:
+            refused = HttpResponse::json(
+                QJsonObject{{"error", decision.outcome != RequestGuard::Outcome::Allow
+                                          ? RequestGuard::blockError(decision.outcome)
+                                          : QStringLiteral("cross_site_request_blocked")}},
+                decision.outcome != RequestGuard::Outcome::Allow
+                    ? RequestGuard::blockStatus(decision.outcome)
+                    : 403);
+            break;
+        case LanHttp::Verdict::Unauthorized:
+            refused = HttpResponse::json(QJsonObject{{"error", "authentication_required"}}, 401);
+            break;
+        case LanHttp::Verdict::OtherHost:
+            refused = HttpResponse::json(QJsonObject{{"error", "plain_http_this_pc_only"}}, 403);
+            break;
+        default: refused = HttpResponse::error(404, "Not Found"); break;
+        }
+        respond(refused);
+        return;
+    }
+
+    // Its one key, and nothing of the HTTPS side: the request goes on carrying
+    // the mw_lan_http cookie alone, so that no route down the line can read a
+    // mw_session or a mw_player a client sent in clear. And it is never this
+    // machine, never its owner's browser, never an administrator.
+    req.headers.remove("cookie");
+    if (!gate.cookieHeader.isEmpty()) req.headers["cookie"] = gate.cookieHeader;
+    req.isLocal = false;
+    req.isHostMachine = false;
+    req.isThisMachine = false;
+    req.hostTrusted = false;
+    req.viaTunnel = false;
+    req.tunnelKey.clear();
+    req.adminLocked = m_AdminLocked;
+    req.boothShare = false;
+    // A stream PIN is proved with a browser's pairing key, which a device on
+    // plain HTTP has none of: the booth's PIN routes stay shut to it.
+    req.boothPin = false;
+
+    if (m_AdminLocked && RequestGuard::lockedByNoAdmin(req.method, req.path, false)) {
+        QJsonObject obj;
+        obj["error"] = "admin_locked";
+        respond(HttpResponse::json(obj, 403));
+        return;
+    }
+
+    if (!req.path.startsWith(QLatin1String("/api/"))) {
+        respond(staticFileAnswer(req, Arrival::LanHttp));
+        return;
+    }
+
+    m_Router->dispatchAsync(req, [respond](const HttpResponse& resp) {
+        HttpResponse out = resp;
+        if (!out.headers.contains("Cache-Control")) out.headers["Cache-Control"] = "no-store";
+        respond(out);
+    });
+}
+
+void HttpServer::upgradeLanHttp(QTcpSocket* clientSocket, const QByteArray& requestData,
+                                const HttpRequest& up, const QString& peer,
+                                const QString& lanHttpHost)
+{
+    // LanHttp::webSocketGate's to decide: the Origin, required and exact; a
+    // slot's signalling socket, never the legacy video relay nor the control
+    // channel; the key; and the slot, this TV's own stream's.
+    const QString firstLine = QString::fromUtf8(requestData.left(requestData.indexOf("\r\n")));
+    const QString path = firstLine.section(QLatin1Char(' '), 1, 1);
+    const QString token = LanHttp::tokenFromCookieHeader(up.headers.value("cookie"));
+    const LanHttp::WsGate gate = LanHttp::webSocketGate(
+        up.headers.value("origin"), lanHttpHost, path, keyOf(m_AuthManager, token, peer),
+        [this, &token](int slot) { return m_LanHttpSlotAuth && m_LanHttpSlotAuth(token, slot); });
+    const quint16 targetPort = gate.status != 0 ? quint16(0)
+                               : gate.slot == 0 ? m_SignalingPort
+                                                : m_SlotPorts.value(gate.slot).signaling;
+    if (gate.status != 0 || targetPort == 0) {
+        if (gate.counted) m_ConnGuard.reportAuthFailure(peer);
+        const int status = gate.status != 0 ? gate.status : 404;
+        if (status != 404)
+            Logger::warning(QString("[LanHttp] WebSocket refused from %1 (%2): %3")
+                                .arg(peer, LanHttp::pathForLog(path))
+                                .arg(status));
+        sendResponse(
+            clientSocket,
+            HttpResponse::json(QJsonObject{{"error", status == 401   ? "authentication_required"
+                                                     : status == 403 ? "forbidden"
+                                                                     : "not_found"}},
+                               status),
+            QString(), false, lanHttpHost);
+        return;
+    }
+
+    // One socket per TV: a new one closes the old, so that a page reloaded is
+    // not turned away by the signalling server, which takes one client.
+    const QString sessionId = m_AuthManager->lanHttpSessionId(token, peer);
+    int delayMs = 0;
+    const QPointer<QTcpSocket> old = m_LanHttpSockets.value(sessionId);
+    if (old && old != clientSocket && old->state() == QAbstractSocket::ConnectedState) {
+        old->disconnectFromHost();
+        delayMs = 300;
+        Logger::info(QString("[LanHttp] %1 opened a new connection; the previous one was closed")
+                         .arg(LanHttp::normalizePeer(peer)));
+    }
+    m_LanHttpSockets.insert(sessionId, clientSocket);
+    proxyWebSocket(clientSocket, requestData, targetPort, delayMs);
 }

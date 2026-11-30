@@ -101,6 +101,11 @@ public:
         int fpsLimit = 0;
         int bitrateLimitKbps = 0;
         int bitrateKbps = 20000;
+        /// The rate was worked out, not set by hand — see
+        /// SessionConfig::bitrateFollowsFrame.
+        bool bitrateFollowsFrame = false;
+        /// The guests' shared feed — see SessionConfig::yieldsToOwner.
+        bool yieldsToOwner = false;
         /// VIDEO_FORMAT_* bitmask of what the browser can decode.
         int clientVideoFormats = 0;
         bool hdr = false;
@@ -149,6 +154,8 @@ public:
         /// else is kept out of windows that run as administrator — see
         /// SessionConfig::allowElevatedInput.
         bool viewerAdmin = true;
+        /// A TV on plain HTTP: SessionConfig::defaultDesktopOnly.
+        bool defaultDesktopOnly = false;
         /// Silence the host's speakers while the session runs — the same
         /// stream setting GameStream hosts receive as localAudioPlayMode.
         bool muteHostAudio = true;
@@ -306,8 +313,8 @@ public:
     /// vibration back under a number its page does not have.
     void setControllerOffset(int) override {}
     void syncLockKeys(bool numLock, bool capsLock, bool scrollLock) override;
-    void syncHeldInputs(const QVector<HeldKey>& keys, quint32 buttonMask,
-                        bool buttonsHold) override;
+    void syncHeldInputs(const QVector<HeldKey>& keys, quint32 buttonMask, bool buttonsHold,
+                        qint64 clientMs) override;
     void releaseHeldInputs(bool includeHold) override;
     qint64 noteClientAlive() override;
 
@@ -401,6 +408,12 @@ public:
     /// forwarded to Session::setLinkBusyProbe, and remembered for a session
     /// that starts after it was set. Empty takes it back. Safe from any thread.
     void setLinkBusyProbe(std::function<bool()> probe);
+
+    /// How long the relay's video send buffer has stayed backed up, for the
+    /// rate governor: forwarded to Session::setSendBacklogProbe, and
+    /// remembered for a session that starts after it was set. Empty takes it
+    /// back. Safe from any thread.
+    void setSendBacklogProbe(std::function<int64_t()> probe);
 
     /// When the client's screen refreshes (a `vsyncgrid` message): forwarded
     /// to Session::setClientVsyncGrid. Safe from any thread.
@@ -565,6 +578,9 @@ private:
     /// it was set — see setLinkBusyProbe.
     std::mutex m_LinkProbeMutex;
     std::function<bool()> m_LinkBusyProbe;
+    /// The relay's send-buffer probe for the governor, under the same mutex —
+    /// see setSendBacklogProbe.
+    std::function<int64_t()> m_SendBacklogProbe;
     std::atomic<int64_t> m_WorkerDropCount{0};
     std::atomic<bool> m_WorkerDroppedDelta{false};
 

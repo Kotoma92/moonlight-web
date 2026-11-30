@@ -11,6 +11,8 @@
  */
 #include "juice/juice.h"
 
+#include "addr.h"
+#include "agent.h"
 #include "socket.h"
 #include "stun.h"
 #include "thread.h"
@@ -30,6 +32,9 @@ static void sleep_ms(int ms) { Sleep(ms); }
 #include <unistd.h>
 static void sleep_ms(int ms) { usleep(ms * 1000); }
 #endif
+
+// The shared sockets of the other patch, test_ice_mux.c: how many of its checks failed.
+int ice_mux_tests(void);
 
 static int failures = 0;
 #define CHECK(cond)                                                                                \
@@ -317,9 +322,10 @@ static void test_selected_local_is_the_address_reached(void) {
 	// A listener on every interface would raise the firewall's prompt; the CI runs it on Linux
 	printf("  skipped on Windows\n");
 #else
-	// The host listens on every interface but offers its first address only, which the peer
-	// gets rewritten (here to 127.0.0.1, the tunnel's public address in production). Before,
-	// the log named the address offered, not the one that accepted.
+	// The host listens on every interface and offers each of its addresses, which the peer gets
+	// rewritten (here to 127.0.0.1, the tunnel's public address in production): it reaches an
+	// address the host never offered. Before, the log named an address offered, not the one that
+	// accepted.
 	side_t a = {0}, b = {0};
 	connecting_pair(&a, &b, "0.0.0.0", "127.0.0.1");
 
@@ -740,6 +746,130 @@ static void test_active_only_does_not_listen(void) {
 	juice_destroy(s.agent);
 }
 
+// ── Which addresses get a passive candidate (agent_pick_tcp_passive) ───────
+
+// `ipv4` addresses 10.0.0.1.. then `ipv6` ones fd00::1.., the list repeated for each of
+// `sockets` shared sockets on its own port (conn_poll_get_addrs: socket 0's first). Returns
+// how many records.
+static int fake_records(addr_record_t *out, int max, int ipv4, int ipv6, int sockets) {
+	int n = 0;
+	for (int via = 0; via < sockets; ++via) {
+		for (int i = 0; i < ipv4 + ipv6 && n < max; ++i) {
+			addr_record_t *r = out + n++;
+			memset(r, 0, sizeof(*r));
+			r->socktype = SOCK_DGRAM;
+			r->via = via;
+			if (i < ipv4) {
+				struct sockaddr_in *sin = (struct sockaddr_in *)&r->addr;
+				sin->sin_family = AF_INET;
+				sin->sin_port = htons((uint16_t)(48597 - via));
+				sin->sin_addr.s_addr = htonl(0x0A000000u + (uint32_t)(i + 1));
+				r->len = sizeof(struct sockaddr_in);
+			} else {
+				struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&r->addr;
+				sin6->sin6_family = AF_INET6;
+				sin6->sin6_port = htons((uint16_t)(48597 - via));
+				sin6->sin6_addr.s6_addr[0] = 0xFD;
+				sin6->sin6_addr.s6_addr[15] = (uint8_t)(i - ipv4 + 1);
+				r->len = sizeof(struct sockaddr_in6);
+			}
+		}
+	}
+	return n;
+}
+
+// Each chosen record is of socket 0, and no two have the same address
+static bool all_distinct_and_first(const addr_record_t *records, const int *chosen, int count) {
+	for (int i = 0; i < count; ++i) {
+		if (records[chosen[i]].via != 0)
+			return false;
+		for (int k = 0; k < i; ++k)
+			if (addr_is_equal((const struct sockaddr *)&records[chosen[k]].addr,
+			                  (const struct sockaddr *)&records[chosen[i]].addr, false))
+				return false;
+	}
+	return true;
+}
+
+static void test_passive_on_every_address(void) {
+	printf("A passive candidate on each address, in the room the description has left\n");
+	addr_record_t records[ICE_MAX_CANDIDATES_COUNT - 1];
+	const int max = ICE_MAX_CANDIDATES_COUNT - 1;
+	int chosen[ICE_MAX_CANDIDATES_COUNT];
+	int left = -1;
+
+	// The room: what a description holding UDP and active candidates has left once the
+	// server reflexive, relayed and a few peer reflexive candidates are set aside
+	CHECK(agent_tcp_passive_room(0, 0) ==
+	      ICE_MAX_CANDIDATES_COUNT - MAX_STUN_SERVER_RECORDS_COUNT - AGENT_LOCAL_PRFLX_RESERVE);
+	CHECK(agent_tcp_passive_room(16, 0) == 8); // 14 UDP (their ceiling) + 2 active
+	CHECK(agent_tcp_passive_room(16, 1) == 7); // one TURN server
+	CHECK(agent_tcp_passive_room(16, 9) == 6); // TURN entries have their own ceiling
+	CHECK(agent_tcp_passive_room(40, 0) == 0); // never below nothing
+	CHECK(agent_tcp_passive_room(9, 0) == 15); // 7 UDP + 2 active: room for every address
+	// The worst case still leaves room for the two passive candidates an agent offered before
+	CHECK(agent_tcp_passive_room(MAX_HOST_CANDIDATES_COUNT + 2, MAX_RELAY_ENTRIES_COUNT) >= 2);
+
+	// Seven addresses (five IPv4, two IPv6), one socket: all of them, the first of each family
+	// first (IPv6, then IPv4), each once
+	int n = fake_records(records, max, 5, 2, 1);
+	int count = agent_pick_tcp_passive(records, n, agent_tcp_passive_room(9, 0), chosen, &left);
+	CHECK(count == 7 && left == 0);
+	CHECK(chosen[0] == 5); // the first IPv6
+	CHECK(chosen[1] == 0); // the first IPv4
+	CHECK(chosen[2] == 1 && chosen[6] == 6); // then the others, in the list's order
+	CHECK(all_distinct_and_first(records, chosen, count));
+
+	// The same on two shared sockets (14 records): the addresses of socket 0, once each
+	n = fake_records(records, max, 5, 2, 2);
+	CHECK(n == 14);
+	count = agent_pick_tcp_passive(records, n, agent_tcp_passive_room(16, 0), chosen, &left);
+	CHECK(count == 7 && left == 0);
+	CHECK(all_distinct_and_first(records, chosen, count));
+
+	// Fourteen addresses, one socket: 14 UDP + 2 active leave room for 8; 6 left out, counted
+	n = fake_records(records, max, 12, 2, 1);
+	count = agent_pick_tcp_passive(records, n, agent_tcp_passive_room(16, 0), chosen, &left);
+	CHECK(count == 8 && left == 6);
+	CHECK(chosen[0] == 12 && chosen[1] == 0);
+	CHECK(all_distinct_and_first(records, chosen, count));
+
+	// Twenty-nine (the most a list holds): UDP still at its ceiling of 14, room for 8
+	n = fake_records(records, max, 27, 2, 1);
+	CHECK(n == 29);
+	count = agent_pick_tcp_passive(records, n, agent_tcp_passive_room(16, 0), chosen, &left);
+	CHECK(count == 8 && left == 21);
+	CHECK(all_distinct_and_first(records, chosen, count));
+
+	// Twenty-nine records over two sockets (15 + 14): socket 0's 15 addresses only
+	{
+		int a = fake_records(records, max, 13, 2, 1);
+		int b = fake_records(records + a, max - a, 12, 2, 1);
+		for (int i = a; i < a + b; ++i)
+			records[i].via = 1;
+		n = a + b;
+		CHECK(n == 29);
+		count = agent_pick_tcp_passive(records, n, agent_tcp_passive_room(16, 0), chosen, &left);
+		CHECK(count == 8 && left == 7);
+		CHECK(all_distinct_and_first(records, chosen, count));
+	}
+
+	// A short room keeps the two of before first: one → the first IPv6, two → and the first IPv4
+	n = fake_records(records, max, 5, 2, 1);
+	CHECK(agent_pick_tcp_passive(records, n, 1, chosen, &left) == 1 && chosen[0] == 5 && left == 6);
+	CHECK(agent_pick_tcp_passive(records, n, 2, chosen, &left) == 2 && chosen[1] == 0 && left == 5);
+	CHECK(agent_pick_tcp_passive(records, n, 0, chosen, &left) == 0 && left == 7);
+
+	// IPv4 only; an address listed twice counts once; an empty list, nothing
+	n = fake_records(records, max, 3, 0, 1);
+	records[n] = records[1];
+	++n;
+	count = agent_pick_tcp_passive(records, n, 20, chosen, &left);
+	CHECK(count == 3 && left == 0 && chosen[0] == 0);
+	CHECK(all_distinct_and_first(records, chosen, count));
+	CHECK(agent_pick_tcp_passive(records, 0, 20, chosen, NULL) == 0);
+}
+
 // Not of the passive TCP, but of the same runner: libjuice-udp-long-datagram.patch
 static void test_long_datagram_is_dropped(void) {
 	printf("A datagram longer than the buffer is dropped, the next one is read\n");
@@ -772,6 +902,192 @@ static void test_long_datagram_is_dropped(void) {
 	closesocket(tx);
 }
 
+// ── Nothing of libjuice passes to a child ───────────────────────────────────
+
+// The sockets of this process (and its pipes, outside Windows) open now, as a table indexed by
+// handle or descriptor number.
+#define OPEN_TABLE 16384
+#ifdef _WIN32
+static int socket_type(SOCKET s) {
+	int type = 0;
+	int len = sizeof(type);
+	return getsockopt(s, SOL_SOCKET, SO_TYPE, (char *)&type, &len) == 0 ? type : -1;
+}
+// Every handle of this process, of any kind, by GetHandleInformation alone: no I/O, and nothing
+// of Winsock, on a handle this process had before the test or was given by its parent. Winsock is
+// only asked about a handle born during the test (opened_since()). A number open before the test,
+// closed, then reused by an agent's socket is not looked at.
+static void open_now(bool *table) {
+	for (int i = 1; i < OPEN_TABLE; ++i) { // handles are multiples of 4
+		DWORD flags = 0;
+		table[i] = GetHandleInformation((HANDLE)(uintptr_t)(i * 4), &flags) != 0;
+	}
+}
+static bool is_stream(int i) { return socket_type((SOCKET)(uintptr_t)(i * 4)) == SOCK_STREAM; }
+static bool passed_on(int i) {
+	DWORD flags = 0;
+	return !GetHandleInformation((HANDLE)(uintptr_t)(i * 4), &flags) ||
+	       (flags & HANDLE_FLAG_INHERIT);
+}
+static int index_of(socket_t s) { return (int)((uintptr_t)s / 4); }
+#elif defined(__linux__)
+// Read from /proc alone: the agents' descriptors are opened and closed by their poll thread
+// meanwhile, and a call made on one of them here would race with it.
+static bool proc_link(int fd, char *out, size_t size) {
+	char path[64];
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+	ssize_t n = readlink(path, out, size - 1);
+	if (n <= 0)
+		return false;
+	out[n] = '\0';
+	return true;
+}
+static void open_now(bool *table) {
+	for (int fd = 0; fd < OPEN_TABLE; ++fd) {
+		char link[128];
+		table[fd] = proc_link(fd, link, sizeof(link)) &&
+		            (strncmp(link, "socket:", 7) == 0 || strncmp(link, "pipe:", 5) == 0);
+	}
+}
+// A TCP socket (listening or connected): its inode is in /proc/self/net/tcp or tcp6
+static bool is_stream(int fd) {
+	char link[128];
+	unsigned long inode = 0;
+	if (!proc_link(fd, link, sizeof(link)) || sscanf(link, "socket:[%lu]", &inode) != 1)
+		return false;
+	const char *tables[] = {"/proc/self/net/tcp", "/proc/self/net/tcp6"};
+	for (int k = 0; k < 2; ++k) {
+		FILE *f = fopen(tables[k], "r");
+		if (!f)
+			continue;
+		char line[512];
+		bool found = false;
+		while (!found && fgets(line, sizeof(line), f)) {
+			unsigned long ino = 0;
+			// sl local rem st tx:rx tr:when retrnsmt uid timeout inode
+			if (sscanf(line, " %*s %*s %*s %*s %*s %*s %*s %*s %*s %lu", &ino) == 1 && ino == inode)
+				found = true;
+		}
+		fclose(f);
+		if (found)
+			return true;
+	}
+	return false;
+}
+// Its open flags, as /proc/self/fdinfo shows them (octal): O_CLOEXEC set or not
+static bool passed_on(int fd) {
+	char path[64];
+	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
+	FILE *f = fopen(path, "r");
+	if (!f)
+		return true;
+	char line[128];
+	unsigned long flags = 0;
+	bool read = false;
+	while (!read && fgets(line, sizeof(line), f))
+		read = sscanf(line, "flags: %lo", &flags) == 1;
+	fclose(f);
+	return !read || !(flags & O_CLOEXEC);
+}
+static int index_of(socket_t s) { return (int)s; }
+#else
+#include <sys/stat.h>
+static void open_now(bool *table) {
+	for (int fd = 0; fd < OPEN_TABLE; ++fd) {
+		struct stat st;
+		table[fd] = fcntl(fd, F_GETFD) >= 0 && fstat(fd, &st) == 0 &&
+		            (S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode));
+	}
+}
+static bool is_stream(int fd) {
+	int type = 0;
+	socklen_t len = sizeof(type);
+	return getsockopt(fd, SOL_SOCKET, SO_TYPE, (char *)&type, &len) == 0 && type == SOCK_STREAM;
+}
+static bool passed_on(int fd) {
+	int flags = fcntl(fd, F_GETFD);
+	return flags < 0 || !(flags & FD_CLOEXEC);
+}
+static int index_of(socket_t s) { return (int)s; }
+#endif
+
+// What was opened since `before`, leaving out `mine` (a socket of the test's own): how many, how
+// many of them are TCP connections or listeners, how many would pass to a child.
+static void opened_since(const bool *before, socket_t mine, int *seen, int *streams, int *passed) {
+	static bool now[OPEN_TABLE];
+	open_now(now);
+	*seen = *streams = *passed = 0;
+	for (int i = 0; i < OPEN_TABLE; ++i) {
+		if (!now[i] || before[i] || (mine != INVALID_SOCKET && i == index_of(mine)))
+			continue;
+#ifdef _WIN32
+		// Born during the test and not a socket (an event, a thread of the agents): not counted
+		if (socket_type((SOCKET)(uintptr_t)(i * 4)) < 0)
+			continue;
+#endif
+		++*seen;
+		if (is_stream(i))
+			++*streams;
+		if (passed_on(i)) {
+			++*passed;
+			printf("  number %d would pass to a child\n", i);
+		}
+	}
+}
+
+static void test_no_socket_passes_to_a_child(void) {
+	static bool before[OPEN_TABLE];
+	int seen, streams, passed;
+
+	printf("No socket of a pair connected over TCP passes to a child process\n");
+	// The peer dials the host (libjuice's active TCP), the host accepts: once connected, the
+	// host's listener is gone and the two ends of that connection remain, with the UDP sockets.
+	open_now(before);
+	side_t a = {0}, b = {0};
+	connecting_pair(&a, &b, NULL, NULL);
+	CHECK(wait_state(a.agent, JUICE_STATE_COMPLETED, 10000));
+	CHECK(wait_state(b.agent, JUICE_STATE_COMPLETED, 2000));
+	opened_since(before, INVALID_SOCKET, &seen, &streams, &passed);
+	printf("  %d socket(s)/pipe(s) opened by the agents, %d of them TCP\n", seen, streams);
+	// The host's end, accepted, and the peer's, dialled: two TCP connections
+	CHECK(streams >= 2);
+	CHECK(seen >= 4); // and the two UDP sockets
+	CHECK(passed == 0);
+	juice_destroy(a.agent);
+	juice_destroy(b.agent);
+
+	printf("No socket of a host that listens passes to a child process\n");
+	// A host alone, its checks running: its listener stays, and takes a connection of this
+	// test's own (left out of the count: it is not the agent's).
+	open_now(before);
+	side_t h = {0}, p = {0};
+	h.port = free_port(NULL);
+	make(&h, JUICE_ICE_TCP_MODE_ACTIVE_PASSIVE);
+	make(&p, JUICE_ICE_TCP_MODE_ACTIVE);
+	char sdp[JUICE_MAX_SDP_STRING_LEN];
+	juice_get_local_description(h.agent, sdp, sizeof(sdp));
+	juice_set_remote_description(p.agent, sdp);
+	juice_get_local_description(p.agent, sdp, sizeof(sdp));
+	juice_set_remote_description(h.agent, sdp);
+	juice_gather_candidates(h.agent); // the peer never gathers: nothing reaches the host
+	for (int t = 0; t < 2000 && !h.passive_port; t += 50)
+		sleep_ms(50);
+	CHECK(h.passive_port > 0);
+	socket_t mine = h.passive_port > 0 ? dial(h.passive_port) : INVALID_SOCKET;
+	CHECK(mine != INVALID_SOCKET);
+	sleep_ms(300); // the host's poll accepts it
+	opened_since(before, mine, &seen, &streams, &passed);
+	printf("  %d socket(s)/pipe(s) opened by the agents, %d of them TCP\n", seen, streams);
+	// The host's listener and the connection it accepted
+	CHECK(streams >= 2);
+	CHECK(seen >= 3); // and its UDP socket
+	CHECK(passed == 0);
+	if (mine != INVALID_SOCKET)
+		closesocket(mine);
+	juice_destroy(h.agent);
+	juice_destroy(p.agent);
+}
+
 int main(void) {
 #ifdef _WIN32
 	WSADATA wsa;
@@ -787,6 +1103,9 @@ int main(void) {
 	test_taken_tcp_port_means_no_candidate();
 	test_active_only_does_not_listen();
 	test_long_datagram_is_dropped();
+	test_passive_on_every_address();
+	test_no_socket_passes_to_a_child();
+	failures += ice_mux_tests();
 	printf(failures ? "\n%d FAILURE(S)\n" : "\nall passed\n", failures);
 	return failures ? 1 : 0;
 }

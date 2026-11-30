@@ -30,10 +30,12 @@
  */
 import { BackendClient } from '../api/BackendClient.js';
 import { Toast } from './Toast.js';
-import { t } from '../i18n/i18n.js';
+import { t, getLanguage } from '../i18n/i18n.js';
 import { escapeHtml } from '../util/escapeHtml.js';
 import { refreshClientLog } from '../util/ClientLog.js';
 import { GamepadDriverNotice } from './GamepadDriverNotice.js';
+import { showFeedbackDialog } from './FeedbackDialog.js';
+import { titleVersionHtml } from './titleVersion.js';
 
 export class AdminView {
     // Backend statusJson "phase" values that mean activation is still running.
@@ -46,6 +48,26 @@ export class AdminView {
         'configuring_ports',
     ];
 
+    // Shown while the router keeps a port forward this install made under an
+    // address this PC no longer has, and will not let it be removed from here
+    // (router_stale_removal_refused). A fixed text, in English only: nothing a
+    // router answered is ever shown, and no address.
+    static STALE_FORWARD_NOTICE =
+        'A port forward to an old address of this PC could not be removed: remove it in your box.';
+
+    // Shown while the router keeps a TCP 443 forward this install made and
+    // will not let it be removed from here, under this PC's address or an old
+    // one (router443_stale_removal_refused). A fixed text, in English only:
+    // nothing a router answered is ever shown, and no address.
+    static TCP443_STUCK_NOTICE =
+        'A TCP 443 port forward to this PC could not be removed: remove it in your box.';
+
+    // Shown while the list of router ports in settings.json
+    // (router_ports_allowed) is refused: nothing is asked of the box until it is
+    // mended. A fixed text, in English only; the rule it breaks is in the log.
+    static PORT_LIST_REFUSED_NOTICE =
+        'The router port list in settings.json (router_ports_allowed) is refused, so nothing is asked of your box: the server log says why.';
+
     // Mirrors AuthManager::MIN_ADMIN_PASSWORD_LEN — checked here only to fail
     // fast; the backend refuses anything shorter regardless.
     static MIN_ADMIN_PASSWORD_LEN = 8;
@@ -54,6 +76,10 @@ export class AdminView {
         this.container = container;
         this.onClose = onClose || (() => {});
         this._options = options || {};
+        // "One shared port for streams" ticked or unticked and not applied yet:
+        // the value asked for, null when nothing waits for Apply. Held by this
+        // view only, so leaving or reloading the page drops it.
+        this._sharedPortsAsk = null;
 
         // True when the backend grants this browser admin access: it runs on the
         // host machine (loopback peer OR a host-key session over the public
@@ -77,6 +103,10 @@ export class AdminView {
         // Whether a device may also ask to pair by its QR code from outside the
         // LAN. Off by default; either way it gets in only with the code it shows.
         this._pairRequestInternet = false;
+        // Whether a paired device may let a TV on plain HTTP in for a short
+        // while, and for how many hours (issue #42). On, 8 h, by default.
+        this._shortTvApproval = true;
+        this._shortTvHours = 8;
 
         // Server settings state
         this._httpsPort = 443;
@@ -103,6 +133,7 @@ export class AdminView {
         this._transportMode = 'auto';
         this._availableTransports = [];
         this._upnpAvailable = false;
+        this._behindAnotherNat = false; // the router's own address is not the public one
         // Off in settings.json: the router is never asked, which is not the
         // same thing as a router that did not answer.
         this._upnpEnabled = true;
@@ -114,6 +145,13 @@ export class AdminView {
         this._rendezvousOnline = false; // the held line is actually up
         this._rendezvousError = ''; // why the client stopped trying, if it did
         this._lastError = '';
+        // The router keeps a 443 forward this install made, and will not let
+        // it be removed from here (TCP443_STUCK_NOTICE).
+        this._router443StaleRefused = false;
+        // The same of any other forward (STALE_FORWARD_NOTICE).
+        this._routerStaleRefused = false;
+        // The list of router ports is refused (PORT_LIST_REFUSED_NOTICE).
+        this._portListRefused = false;
 
         // Activation loader: live step reported by the backend (statusJson.phase).
         this._activating = false;
@@ -138,10 +176,14 @@ export class AdminView {
         // Network priority: the stream's packets ask the Wi-Fi for its video
         // queue (AF41). On unless the admin unticks it for the house's sake.
         this._packetMarking = true;
+        // Whether this host takes a viewer's microphone (issue #69). On unless
+        // the admin unticks it; null while an older server names no such key.
+        this._viewerMicAllowed = null;
         // The other screens off while a stream runs on the virtual display
         // (issue #39). Offered on Windows once the display is installed.
         this._vdExclusiveSupported = false;
         this._vdExclusive = false;
+        this._vdExclusiveEnforced = true;
         this._rdpReturnSupported = false;
         this._rdpReturn = true;
         // This PC's keyboard layout for the touch keyboard's text (issue #44).
@@ -178,14 +220,15 @@ export class AdminView {
         this._hostAppsScreen = 'primary';
         /** @type {{source: string, name: string, listed: boolean, dismissed: boolean}[]} */
         this._hostAppsDetected = [];
-        // Diagnostics (Advanced): the two modes in force, and whether the
-        // command line holds each on for this run — its box then cannot
-        // turn it off. The logs archive, while it is being built.
+        // Diagnostics (Advanced): debug mode in force, and whether --debug
+        // holds it on for this run — the box then cannot turn it off. The logs
+        // archive, while it is being built.
         this._debugMode = false;
         this._debugModeCli = false;
-        this._verboseLogs = false;
-        this._verboseLogsCli = false;
         this._logsBusy = false;
+        // Feedback: what GET /api/feedback answered, or null for no section.
+        /** @type {{available: boolean, max_message: number, attachment: {version?: string, edition?: string, os?: string}}|null} */
+        this._feedback = null;
 
         // Dirty tracking: snapshot of values at load time
         this._cleanState = {};
@@ -260,16 +303,35 @@ export class AdminView {
     }
 
     async _loadState() {
+        // Feedback asked beside the settings, not after them. No section when
+        // the server cannot send it (a LAN-only build) or does not know the
+        // route (an older server). Whatever goes wrong asking leaves the
+        // section out and never the settings: even a call that throws.
+        const feedback = Promise.resolve()
+            .then(() => BackendClient.getFeedbackStatus())
+            .then(
+                (f) => {
+                    this._feedback = f && f.available === true ? f : null;
+                },
+                () => {
+                    this._feedback = null;
+                },
+            );
         try {
             const admin = await BackendClient.getAdminSettings();
             this._httpsPort = admin.https_port || 443;
             this._httpPort = admin.http_port || 80;
             this._certAuthEnabled = admin.cert_auth_enabled || false;
             this._pairRequestInternet = admin.pair_request_internet === true;
+            this._shortTvApproval = admin.lan_http_short_approval !== false;
+            this._shortTvHours = [2, 4, 8, 12].includes(admin.lan_http_short_hours)
+                ? admin.lan_http_short_hours
+                : 8;
             this._streamNotifications = admin.stream_notifications !== false;
             this._packetMarking = admin.packet_marking !== false;
             this._vdExclusiveSupported = admin.virtual_display_exclusive_supported === true;
             this._vdExclusive = admin.virtual_display_exclusive === true;
+            this._vdExclusiveEnforced = admin.virtual_display_exclusive_enforced !== false;
             this._rdpReturnSupported = admin.remote_desktop_return_supported === true;
             this._rdpReturn = admin.remote_desktop_return !== false;
             this._hostLayoutOffered = admin.keyboard_host_layout_offered === true;
@@ -277,6 +339,11 @@ export class AdminView {
             this._hostLayout = admin.keyboard_host_layout === true;
             this._autostartSupported = admin.autostart_supported === true;
             this._autostartEnabled = admin.autostart_enabled === true;
+            // The box of the router's ports: what the file asks. It is applied
+            // by a restart of the server (restart_pending while it waits for
+            // the streams).
+            this._sharedPorts = admin.ice_udp_mux !== false;
+            this._sharedPortsRestartPending = admin.restart_pending === true;
             // Two values, not one: what was chosen (often nothing) and what the
             // PC is called. The field shows the first and offers the second as
             // its placeholder, so an empty box reads as "this machine's own
@@ -286,11 +353,17 @@ export class AdminView {
             this._instanceNameMax = admin.instance_name_max || 32;
             this._debugMode = admin.debug_mode === true;
             this._debugModeCli = admin.debug_mode_cli === true;
-            this._verboseLogs = admin.verbose_logs === true;
-            this._verboseLogsCli = admin.verbose_logs_cli === true;
+            // How long a remembered device stays signed in (issue #60), and the
+            // value the owner acknowledged. Whole numbers only: anything else
+            // reads as the default, so an older server shows no warning.
+            const whole = (v, fallback) => (Number.isInteger(v) ? v : fallback);
+            this._rememberMeDaysDefault = whole(admin.remember_me_days_default, 90);
+            this._rememberMeDays = whole(admin.remember_me_days, this._rememberMeDaysDefault);
+            this._rememberMeDaysAck = whole(admin.remember_me_days_acknowledged, 0);
         } catch (err) {
             console.warn('[Admin] Failed to load server settings:', err);
         }
+        await feedback;
     }
 
     async _loadStreamingState() {
@@ -298,6 +371,9 @@ export class AdminView {
             const settings = await BackendClient.getStreamingSettings();
             this._videoPipeline = settings.native_video_pipeline || 'auto';
             this._videoPipelineSupported = settings.native_video_pipeline_supported === true;
+            if (typeof settings.viewer_mic_allowed === 'boolean') {
+                this._viewerMicAllowed = settings.viewer_mic_allowed;
+            }
             // An older server names no values: Windows', the only ones it had.
             if (Array.isArray(settings.native_video_pipeline_options)) {
                 this._videoPipelineValues = settings.native_video_pipeline_options;
@@ -335,6 +411,9 @@ export class AdminView {
             this._transportMode = status.transport_mode || 'auto';
             this._availableTransports = status.available_transports || [];
             this._upnpAvailable = status.upnp_available || false;
+            // CGNAT or another router in front: shown as a notice, and never a
+            // reason to untick the box below (last_error is).
+            this._behindAnotherNat = status.behind_another_nat === true;
             this._upnpEnabled = status.upnp_enabled !== false;
             this._customDomain = status.custom_domain === true;
             this._mediaPortFirst = status.media_port_first || this._mediaPortFirst;
@@ -362,6 +441,11 @@ export class AdminView {
             // Show the activation checklist whenever the backend is mid-activation,
             // even when it was triggered by first-run provisioning (not the toggle).
             this._activating = AdminView.IN_PROGRESS_PHASES.includes(this._phase);
+            // A yes or a no from the server, sent to the admin alone; the words
+            // are this page's own (see the notice in render()).
+            this._router443StaleRefused = status.router443_stale_removal_refused === true;
+            this._routerStaleRefused = status.router_stale_removal_refused === true;
+            this._portListRefused = status.router_ports_allowed_refused === true;
             this._lastError = status.last_error || '';
             // Auto-uncheck the toggle when the backend reports an error: an error
             // means the feature is not operational, so the checkbox must not look
@@ -568,6 +652,10 @@ export class AdminView {
                 s.country,
                 s.created_at,
                 !!s.streaming,
+                !!s.lan_http,
+                !!s.approver_bound,
+                s.ends_at || 0,
+                s.approved_by_name || '',
             ]),
         );
     }
@@ -689,6 +777,117 @@ export class AdminView {
         return prefix;
     }
 
+    // "One shared port for streams" (settings.json ice_udp_mux), read-only for
+    // a view that may not write it. It is applied by a restart of the server,
+    // so ticking it only asks, just under the box: Apply writes it, Cancel puts
+    // the box back. TCP 443 has no box: the server asks for it when a browser
+    // needs it.
+    _renderRouterPortBoxes() {
+        const disabled = this._isLocalhost() ? '' : 'disabled';
+        const asking = this._sharedPortsAsk !== null;
+        const sharedShown = asking ? this._sharedPortsAsk : this._sharedPorts;
+        return `
+                    <div class="settings-field" id="router-port-boxes">
+                        <label class="settings-checkbox-label">
+                            <input type="checkbox" id="chk-shared-ports" ${disabled}
+                                   ${sharedShown ? 'checked' : ''} />
+                            <span class="settings-checkbox-text">${t('admin.sharedPortsBox')}</span>
+                        </label>
+                        ${
+                            asking
+                                ? `
+                        <div class="settings-confirm" id="shared-ports-confirm">
+                            <p class="settings-hint">${t('admin.sharedPortsConfirm')}</p>
+                            <div class="settings-confirm-actions">
+                                <button type="button" class="btn btn-small" id="btn-shared-ports-apply">${t('admin.sharedPortsApply')}</button>
+                                <button type="button" class="btn btn-secondary btn-small" id="btn-shared-ports-cancel">${t('admin.sharedPortsCancel')}</button>
+                            </div>
+                        </div>`
+                                : ''
+                        }
+                        ${
+                            this._sharedPortsRestartPending
+                                ? `<p class="settings-hint" id="shared-ports-waiting">${t('admin.sharedPortsRestartWaiting')}</p>`
+                                : ''
+                        }
+                    </div>`;
+    }
+
+    // Draws the router port boxes again, and only them: whatever else the
+    // page holds unsaved (a name or a port being typed) stays as it is.
+    _refreshRouterPortBoxes() {
+        const zone = this.container.querySelector('#router-port-boxes');
+        if (!zone) {
+            this.render();
+            this.bindEvents();
+            return;
+        }
+        zone.outerHTML = this._renderRouterPortBoxes();
+        this._bindRouterPortBoxes();
+    }
+
+    _bindRouterPortBoxes() {
+        const sharedChk = this.container.querySelector('#chk-shared-ports');
+        if (sharedChk) {
+            // Ticking only asks: nothing is written before Apply.
+            sharedChk.addEventListener('change', () => {
+                const on = sharedChk.checked;
+                this._sharedPortsAsk = on === this._sharedPorts ? null : on;
+                this._refreshRouterPortBoxes();
+            });
+        }
+        const sharedCancel = this.container.querySelector('#btn-shared-ports-cancel');
+        if (sharedCancel) {
+            sharedCancel.addEventListener('click', () => {
+                this._sharedPortsAsk = null;
+                this._refreshRouterPortBoxes();
+            });
+        }
+        const sharedApply = this.container.querySelector('#btn-shared-ports-apply');
+        if (sharedApply) {
+            sharedApply.addEventListener('click', async () => {
+                const on = this._sharedPortsAsk;
+                if (on === null) return;
+                sharedApply.disabled = true;
+                try {
+                    const reply = await BackendClient.saveAdminSettings({ ice_udp_mux: on });
+                    this._sharedPorts = on;
+                    this._sharedPortsAsk = null;
+                    this._sharedPortsRestartPending = reply?.restart === 'after_streams';
+                    if (reply?.restart === 'now') {
+                        Toast.info(t('admin.sharedPortsRestarting'));
+                        this._reconnectAfterRestart();
+                        return;
+                    }
+                    this._refreshRouterPortBoxes();
+                } catch (err) {
+                    console.error('[Admin] Failed to save the shared ports box:', err);
+                    Toast.error(t('admin.saveFailed', { message: err.message }));
+                    sharedApply.disabled = false; // the question stays open
+                }
+            });
+        }
+    }
+
+    // After a restart the server asked for itself: the page waits for it to
+    // answer again, then loads what the new process says.
+    async _reconnectAfterRestart() {
+        // The old process answers a little longer (its exit is delayed): wait
+        // for it to go first, then for the new one.
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        for (let tries = 0; tries < 60; ++tries) {
+            try {
+                await BackendClient.getAuthStatus();
+                await this._loadState();
+                this.render();
+                this.bindEvents();
+                return;
+            } catch {
+                await new Promise((resolve) => setTimeout(resolve, 1000));
+            }
+        }
+    }
+
     _isLocalhost() {
         // The host's word (/api/auth/status), never this page's address: true
         // for the host machine's own browser, whichever address it came by, and
@@ -696,6 +895,62 @@ export class AdminView {
         // password; false for everyone in booth mode (--noadmin). Named for
         // what it gates (admin), not for where we are.
         return !!this._hasAdminAccess;
+    }
+
+    /**
+     * The warning above everything else when remembered devices stay signed in
+     * longer than the default (remember_me_days in settings.json, issue #60):
+     * a device lost or stolen keeps its access that long. Only the button
+     * closes it, and only for the value it was shown with: change the value,
+     * and it is back. Built from whole numbers and translations alone.
+     */
+    _rememberMeRiskHtml() {
+        const days = this._rememberMeDays;
+        const fallback = this._rememberMeDaysDefault;
+        if (!this._isLocalhost() || !Number.isInteger(days) || !Number.isInteger(fallback))
+            return '';
+        if (days <= fallback || this._rememberMeDaysAck === days) return '';
+        const lang = getLanguage();
+        const shown = days.toLocaleString(lang);
+        const years = days % 365 === 0 ? days / 365 : 0;
+        const titleKey =
+            years === 1
+                ? 'admin.rememberMeRiskTitleYear'
+                : years > 1
+                  ? 'admin.rememberMeRiskTitleYears'
+                  : 'admin.rememberMeRiskTitle';
+        return `
+                <div class="remember-me-risk" id="admin-remember-me-risk" role="alert">
+                    <span class="remember-me-risk-label">${t('admin.rememberMeRiskLabel')}</span>
+                    <h3 class="remember-me-risk-title">${t(titleKey, { days: shown, years })}</h3>
+                    <p>${t('admin.rememberMeRiskBody', { days: shown })}</p>
+                    <p>${t('admin.rememberMeRiskSource', { default: fallback.toLocaleString(lang) })}</p>
+                    <div class="remember-me-risk-actions">
+                        <button class="btn remember-me-risk-ack" id="btn-remember-me-ack">
+                            ${t('admin.rememberMeRiskAck')}
+                        </button>
+                        <span class="remember-me-risk-note">${t('admin.rememberMeRiskNote')}</span>
+                    </div>
+                </div>`;
+    }
+
+    /** "I acknowledge the risk": for the value in force, and only that one. */
+    _bindRememberMeRisk() {
+        const ackBtn = this.container.querySelector('#btn-remember-me-ack');
+        if (!ackBtn) return;
+        ackBtn.addEventListener('click', async () => {
+            ackBtn.disabled = true;
+            const days = this._rememberMeDays;
+            try {
+                await BackendClient.saveAdminSettings({ remember_me_days_acknowledged: days });
+                this._rememberMeDaysAck = days;
+                this.container.querySelector('#admin-remember-me-risk')?.remove();
+            } catch (err) {
+                console.warn('[Admin] Failed to acknowledge remember_me_days:', err);
+                Toast.error(t('admin.rememberMeRiskAckFailed'));
+                ackBtn.disabled = false;
+            }
+        });
     }
 
     _buildLocalUrl(ip = this._getLocalIpForDisplay()) {
@@ -716,7 +971,7 @@ export class AdminView {
             this.container.innerHTML = `
                 <div class="admin-view" id="view-admin">
                     <div class="admin-header">
-                        <h2>${t('admin.title')}</h2>
+                        <h2>${t('admin.title')}${titleVersionHtml()}</h2>
                         <button class="view-close-btn" id="btn-admin-close"
                                 title="${this.esc(t('common.close'))}">&times;</button>
                     </div>
@@ -803,10 +1058,12 @@ export class AdminView {
         this.container.innerHTML = `
             <div class="admin-view" id="view-admin">
                 <div class="admin-header">
-                    <h2>${t('admin.title')}</h2>
+                    <h2>${t('admin.title')}${titleVersionHtml()}</h2>
                     <button class="view-close-btn" id="btn-admin-close"
                             title="${this.esc(t('admin.closeDiscard'))}">&times;</button>
                 </div>
+
+                ${this._rememberMeRiskHtml()}
 
                 <!-- PIN (localhost only) -->
                 ${
@@ -844,6 +1101,7 @@ export class AdminView {
                                     : ''
                             }
                             ${this._renderPairRequestInternet()}
+                            ${this._renderShortTvApproval()}
                         </div>
                     </div>
                 `
@@ -908,6 +1166,8 @@ export class AdminView {
                         </label>
                     </div>
 
+                    ${this._renderRouterPortBoxes()}
+
                     ${
                         this._activating
                             ? `<div id="internet-activation" class="internet-activation">${this._renderActivationSteps()}</div>`
@@ -971,6 +1231,15 @@ export class AdminView {
                                   : `<span class="text-muted">${t('admin.notAvailable')}</span>`
                         }
                         </p>
+                        ${
+                            // A notice, not an error: the box stays ticked
+                            // and the address keeps working (see the backend's
+                            // checkDoubleNat). No address in it: the public IP
+                            // is just above, and the remote view hides both.
+                            this._upnpEnabled && this._upnpAvailable && this._behindAnotherNat
+                                ? `<p id="internet-behind-nat">${t('admin.behindAnotherNat')}</p>`
+                                : ''
+                        }
                     </div>
 
                     <!-- Error display -->
@@ -979,6 +1248,43 @@ export class AdminView {
                             ? `
                         <div class="internet-info-box internet-info-error">
                             <p>${this.esc(this._lastError)}</p>
+                        </div>
+                    `
+                            : ''
+                    }
+
+                    <!-- A 443 forward this install made, which the router will
+                         not let it remove (TCP443_STUCK_NOTICE). -->
+                    ${
+                        this._router443StaleRefused
+                            ? `
+                        <div class="internet-info-box internet-info-error" id="tcp443-stuck">
+                            <p>${AdminView.TCP443_STUCK_NOTICE}</p>
+                        </div>
+                    `
+                            : ''
+                    }
+
+                    <!-- The same of any other forward this install made under
+                         such an address (STALE_FORWARD_NOTICE). -->
+                    ${
+                        this._routerStaleRefused
+                            ? `
+                        <div class="internet-info-box internet-info-error">
+                            <p>${AdminView.STALE_FORWARD_NOTICE}</p>
+                        </div>
+                    `
+                            : ''
+                    }
+
+                    <!-- The list of router ports in settings.json is refused
+                         (PORT_LIST_REFUSED_NOTICE): a yes from the server, the
+                         words this page's own. -->
+                    ${
+                        this._portListRefused
+                            ? `
+                        <div class="internet-info-box internet-info-error" id="port-list-refused">
+                            <p>${AdminView.PORT_LIST_REFUSED_NOTICE}</p>
                         </div>
                     `
                             : ''
@@ -1090,6 +1396,11 @@ export class AdminView {
                             <div id="admin-sessions-table">
                                 ${this._buildSessionsAreaHtml()}
                             </div>
+                            <p class="admin-connection-history">
+                                <a href="#" id="link-connection-history">${t('admin.connectionHistory')}</a>
+                                <span class="settings-hint">${t('admin.connectionHistoryScope')}</span>
+                            </p>
+                            <p class="settings-hint">${t('admin.connectionHistoryHint')}</p>
                         </div>
                     </div>
                 `
@@ -1123,6 +1434,21 @@ export class AdminView {
                         </label>
                         <p class="setting-desc">${t('admin.packetMarkingDesc')}</p>
                     </div>
+
+                    ${
+                        this._viewerMicAllowed !== null
+                            ? `
+                    <div class="settings-field" id="admin-viewer-mic">
+                        <label class="settings-checkbox-label">
+                            <input type="checkbox" id="chk-viewer-mic"
+                                   ${this._viewerMicAllowed ? 'checked' : ''} />
+                            <span class="settings-checkbox-text">${t('admin.viewerMic')}</span>
+                        </label>
+                        <p class="setting-desc">${t('admin.viewerMicDesc')}</p>
+                    </div>
+                    `
+                            : ''
+                    }
 
                     ${
                         this._hostLayoutOffered
@@ -1200,6 +1526,7 @@ export class AdminView {
                 </div>
                 ${this._renderNativeHost()}
                 ${this._renderAdvanced()}
+                ${this._renderFeedback()}
             </div>
         `;
 
@@ -1236,12 +1563,31 @@ export class AdminView {
                 const streamingBadge = s.streaming
                     ? `<span class="session-streaming-badge" title="${this.esc(t('admin.streamingTitle'))}">${t('admin.streaming')}</span>`
                     : '';
+                // A TV signed in over plain HTTP (issue #42): the tray's
+                // "Streaming" entry leads here, and this is how it is found.
+                const plainHttpBadge = s.lan_http
+                    ? `<span class="session-plain-http-badge" title="${this.esc(t('admin.plainHttpTitle'))}">${t('admin.plainHttp')}</span>`
+                    : '';
+                // A TV let in for a short while by a paired device: by whom,
+                // until when, and that it goes with that device's session.
+                const shortTvLine =
+                    s.lan_http && s.approver_bound
+                        ? `<div class="session-short-tv">${this.esc(
+                              t('admin.shortTvLine', {
+                                  name: s.approved_by_name || t('common.unknown'),
+                                  until: new Date((s.ends_at || 0) * 1000).toLocaleTimeString([], {
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                  }),
+                              }),
+                          )}</div>`
+                        : '';
                 return `
             <tr data-token="${this.esc(s.token)}" class="${s.streaming ? 'session-row-streaming' : ''}">
                 <td><span class="session-name-edit" contenteditable="plaintext-only"
                           spellcheck="false"
                           data-token="${this.esc(s.token)}"
-                          title="${this.esc(t('admin.editNameTitle'))}">${this.esc(cells.machine)}</span>${streamingBadge}</td>
+                          title="${this.esc(t('admin.editNameTitle'))}">${this.esc(cells.machine)}</span>${plainHttpBadge}${streamingBadge}${shortTvLine}</td>
                 <td>${this._formatDate(s.created_at)}</td>
                 <td>${ip}</td>
                 <td>${location}</td>
@@ -1498,6 +1844,19 @@ export class AdminView {
                 this._togglePairRequestInternet(pairInternetChk.checked),
             );
         }
+        // A TV let in for a short while by a paired device: saved on the spot.
+        const shortTvChk = this.container.querySelector('#chk-short-tv');
+        if (shortTvChk) {
+            shortTvChk.addEventListener('change', () =>
+                this._saveShortTv({ lan_http_short_approval: shortTvChk.checked }),
+            );
+        }
+        const shortTvHours = this.container.querySelector('#sel-short-tv-hours');
+        if (shortTvHours) {
+            shortTvHours.addEventListener('change', () =>
+                this._saveShortTv({ lan_http_short_hours: Number(shortTvHours.value) }),
+            );
+        }
         const setPassBtn = this.container.querySelector('#btn-set-admin-password');
         const passInput = this.container.querySelector('#admin-remote-password');
         if (setPassBtn && passInput) {
@@ -1515,6 +1874,9 @@ export class AdminView {
         }
 
         // Internet Access checkbox toggle
+        // ── The router's ports: the shared port (by a restart) and 443 ──────
+        this._bindRouterPortBoxes();
+
         const internetChk = this.container.querySelector('#chk-internet-enable');
         if (internetChk) {
             internetChk.addEventListener('change', async () => {
@@ -1545,13 +1907,21 @@ export class AdminView {
         // Apps on this PC: each change saved at once.
         this._bindHostApps();
 
-        // Diagnostics (Advanced): both modes saved at once, the archive on click.
-        for (const id of ['#chk-debug-mode', '#chk-verbose-logs']) {
-            const chk = /** @type {HTMLInputElement|null} */ (this.container.querySelector(id));
-            if (chk) chk.addEventListener('change', () => void this._saveDiagMode(chk));
-        }
+        // Diagnostics (Advanced): the box saved at once, the archive on click.
+        const debugChk = /** @type {HTMLInputElement|null} */ (
+            this.container.querySelector('#chk-debug-mode')
+        );
+        if (debugChk) debugChk.addEventListener('change', () => void this._saveDiagMode(debugChk));
+        const historyLink = this.container.querySelector('#link-connection-history');
+        if (historyLink)
+            historyLink.addEventListener('click', (e) => {
+                e.preventDefault();
+                void this._downloadConnectionHistory();
+            });
         const logsBtn = this.container.querySelector('#btn-download-logs');
         if (logsBtn) logsBtn.addEventListener('click', () => void this._downloadLogs());
+        const feedbackBtn = this.container.querySelector('#btn-send-feedback');
+        if (feedbackBtn) feedbackBtn.addEventListener('click', () => this._openFeedback());
 
         // Port field dirty tracking
         const portInput = this.container.querySelector('#admin-https-port');
@@ -1721,6 +2091,8 @@ export class AdminView {
             });
         }
 
+        this._bindRememberMeRisk();
+
         // Generate PIN button (does NOT revoke existing sessions)
         const regenBtn = this.container.querySelector('#btn-regenerate-pin');
         if (regenBtn) {
@@ -1813,6 +2185,24 @@ export class AdminView {
             });
         }
 
+        // ── Viewers' microphones (issue #69) ───────────────────────────────
+        // Saved on the spot; the next stream reads it as it opens.
+        const viewerMicChk = this.container.querySelector('#chk-viewer-mic');
+        if (viewerMicChk) {
+            viewerMicChk.addEventListener('change', async () => {
+                const allowed = viewerMicChk.checked;
+                try {
+                    await BackendClient.saveStreamingSettings({ viewer_mic_allowed: allowed });
+                    this._viewerMicAllowed = allowed;
+                    Toast.success(allowed ? t('admin.viewerMicOn') : t('admin.viewerMicOff'));
+                } catch (err) {
+                    console.error("[Admin] Failed to save the viewers' microphone switch:", err);
+                    Toast.error(t('admin.saveFailed', { message: err.message }));
+                    viewerMicChk.checked = !allowed; // revert
+                }
+            });
+        }
+
         // ── Network priority ───────────────────────────────────────────────
         // Saved on the spot; the next stream reads it as it opens.
         const markingChk = this.container.querySelector('#chk-packet-marking');
@@ -1836,17 +2226,39 @@ export class AdminView {
         // ── Other screens off on the virtual display ───────────────────────
         // Saved on the spot; the next stream's virtual display reads it.
         const exclusiveChk = this.container.querySelector('#chk-vd-exclusive');
+        const exclusiveEnforcedChk = this.container.querySelector('#chk-vd-exclusive-enforced');
         if (exclusiveChk) {
             exclusiveChk.addEventListener('change', async () => {
                 const enabled = exclusiveChk.checked;
                 try {
                     await BackendClient.saveAdminSettings({ virtual_display_exclusive: enabled });
                     this._vdExclusive = enabled;
+                    if (exclusiveEnforcedChk) exclusiveEnforcedChk.disabled = !enabled;
                     Toast.success(enabled ? t('admin.vdExclusiveOn') : t('admin.vdExclusiveOff'));
                 } catch (err) {
                     console.error('[Admin] Failed to save the other screens option:', err);
                     Toast.error(t('admin.saveFailed', { message: err.message }));
                     exclusiveChk.checked = !enabled; // revert
+                }
+            });
+        }
+        if (exclusiveEnforcedChk) {
+            exclusiveEnforcedChk.addEventListener('change', async () => {
+                const enforced = exclusiveEnforcedChk.checked;
+                try {
+                    await BackendClient.saveAdminSettings({
+                        virtual_display_exclusive_enforced: enforced,
+                    });
+                    this._vdExclusiveEnforced = enforced;
+                    Toast.success(
+                        enforced
+                            ? t('admin.vdExclusiveEnforcedOn')
+                            : t('admin.vdExclusiveEnforcedOff'),
+                    );
+                } catch (err) {
+                    console.error('[Admin] Failed to save the enforced screens option:', err);
+                    Toast.error(t('admin.saveFailed', { message: err.message }));
+                    exclusiveEnforcedChk.checked = !enforced; // revert
                 }
             });
         }
@@ -2369,6 +2781,49 @@ export class AdminView {
                             </div>`;
     }
 
+    // Under the QR code requests: whether a paired device of the house may let a
+    // TV on plain HTTP in for a short while, and for how long (issue #42). On by
+    // default; off, the TVs let in this way go at once.
+    _renderShortTvApproval() {
+        const hours = [2, 4, 8, 12]
+            .map(
+                (h) =>
+                    `<option value="${h}" ${this._shortTvHours === h ? 'selected' : ''}>${t('admin.shortTvHoursValue', { hours: h })}</option>`,
+            )
+            .join('');
+        return `
+                            <div class="u-mt-3" id="admin-short-tv">
+                                <label class="settings-checkbox-label">
+                                    <input type="checkbox" id="chk-short-tv"
+                                           ${this._shortTvApproval ? 'checked' : ''} />
+                                    <span class="settings-checkbox-text">${t('admin.shortTv')}</span>
+                                </label>
+                                <p class="setting-desc">${t('admin.shortTvDesc')}</p>
+                                <label class="setting-desc" for="sel-short-tv-hours">${t('admin.shortTvHours')}</label>
+                                <select id="sel-short-tv-hours" class="settings-select">${hours}</select>
+                                <p class="setting-desc">${t('admin.shortTvHoursDesc')}</p>
+                            </div>`;
+    }
+
+    // Saved on the spot, as the box above. The server answers with what it kept.
+    async _saveShortTv(body) {
+        try {
+            const res = await BackendClient.saveAdminSettings(body);
+            if (typeof res?.lan_http_short_approval === 'boolean')
+                this._shortTvApproval = res.lan_http_short_approval;
+            if (typeof res?.lan_http_short_hours === 'number')
+                this._shortTvHours = res.lan_http_short_hours;
+            Toast.success(t('admin.shortTvSaved'));
+        } catch (err) {
+            console.error('[Admin] Failed to save the short TV approval setting:', err);
+            Toast.error(t('admin.saveFailed', { message: err.message }));
+        }
+        const box = this.container.querySelector('#chk-short-tv');
+        if (box) box.checked = this._shortTvApproval;
+        const sel = this.container.querySelector('#sel-short-tv-hours');
+        if (sel) sel.value = String(this._shortTvHours);
+    }
+
     _renderRemoteAdmin() {
         return `
                 <div class="settings-section">
@@ -2513,6 +2968,13 @@ export class AdminView {
                             <span class="settings-checkbox-text">${t('admin.vdExclusive')}</span>
                         </label>
                         <p class="setting-desc">${t('admin.vdExclusiveDesc')}</p>
+                        <label class="settings-checkbox-label" style="margin-top: 8px; margin-left: 24px;">
+                            <input type="checkbox" id="chk-vd-exclusive-enforced"
+                                   ${this._vdExclusiveEnforced ? 'checked' : ''}
+                                   ${this._vdExclusive ? '' : 'disabled'} />
+                            <span class="settings-checkbox-text">${t('admin.vdExclusiveEnforced')}</span>
+                        </label>
+                        <p class="setting-desc" style="margin-left: 24px;">${t('admin.vdExclusiveEnforcedDesc')}</p>
                     </div>`
                             : ''
                     }
@@ -2548,13 +3010,32 @@ export class AdminView {
         `;
     }
 
+    /**
+     * The connection history as a file (issue #42): who streamed this screen,
+     * when, from where, over what, and how it ended.
+     */
+    async _downloadConnectionHistory() {
+        try {
+            const blob = await BackendClient.downloadConnectionHistory();
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'moonlightweb-connections.csv';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch {
+            Toast.error(t('admin.connectionHistoryFailed'));
+        }
+    }
+
     _renderAdvanced() {
         return `
                 <!-- Advanced -->
                 <div class="settings-section" id="admin-section-advanced">
                     <h3 class="settings-section-title">${t('admin.advanced')}</h3>
-                    ${this._renderDiagMode('chk-debug-mode', this._debugMode, this._debugModeCli, 'debugMode', '--debug')}
-                    ${this._renderDiagMode('chk-verbose-logs', this._verboseLogs, this._verboseLogsCli, 'verboseLogs', '--verbose')}
+                    ${this._renderDiagMode()}
                     <div class="settings-field">
                         <span class="settings-label">${t('admin.logs')}</span>
                         <p class="setting-desc">${t('admin.logsDesc')}</p>
@@ -2573,24 +3054,52 @@ export class AdminView {
         `;
     }
 
+    // Last of the page, owner only (the whole page is), and only when this
+    // server can send it.
+    _renderFeedback() {
+        if (!this._feedback) return '';
+        return `
+                <!-- Feedback -->
+                <div class="settings-section" id="admin-section-feedback">
+                    <h3 class="settings-section-title">${t('feedback.title')}</h3>
+                    <div class="settings-field">
+                        <p class="setting-desc">${t('feedback.desc')}</p>
+                        <button class="btn btn-secondary" id="btn-send-feedback">
+                            ${t('feedback.open')}
+                        </button>
+                    </div>
+                </div>
+        `;
+    }
+
+    // The dialog keeps what was typed to itself: nothing of it is logged here.
+    _openFeedback() {
+        const f = this._feedback;
+        if (!f) return;
+        showFeedbackDialog({
+            maxMessage: Number.isInteger(f.max_message) && f.max_message > 0 ? f.max_message : 1600,
+            attachment: f.attachment || null,
+            send: (body) => BackendClient.sendFeedback(body),
+            onSent: () => Toast.success(t('feedback.sent')),
+        });
+    }
+
     /**
-     * One diagnostic mode's box. Locked on when the command line turned the
-     * mode on for this run: unticking it could not turn it off.
-     * @param {string} id
-     * @param {boolean} on
-     * @param {boolean} fromCli
-     * @param {'debugMode'|'verboseLogs'} key
-     * @param {string} flag
+     * The Debug box: the debug options and the detailed logs, one switch.
+     * Locked on when --debug turned it on for this run: unticking it could not
+     * turn it off. --verbose alone, a developer's switch, has no box.
      */
-    _renderDiagMode(id, on, fromCli, key, flag) {
+    _renderDiagMode() {
+        const on = this._debugMode;
+        const fromCli = this._debugModeCli;
         return `
                     <div class="settings-field">
                         <label class="settings-checkbox-label">
-                            <input type="checkbox" id="${id}" ${on ? 'checked' : ''} ${fromCli ? 'disabled' : ''} />
-                            <span class="settings-checkbox-text">${t('admin.' + key)}</span>
+                            <input type="checkbox" id="chk-debug-mode" ${on ? 'checked' : ''} ${fromCli ? 'disabled' : ''} />
+                            <span class="settings-checkbox-text">${t('admin.debugMode')}</span>
                         </label>
-                        <p class="setting-desc">${t('admin.' + key + 'Desc')}</p>
-                        ${fromCli ? `<p class="settings-hint">${t('admin.setByCommandLine', { flag })}</p>` : ''}
+                        <p class="setting-desc">${t('admin.debugModeDesc')}</p>
+                        ${fromCli ? `<p class="settings-hint">${t('admin.setByCommandLine', { flag: '--debug' })}</p>` : ''}
                     </div>
         `;
     }
@@ -2621,27 +3130,20 @@ export class AdminView {
     }
 
     /**
-     * Save one diagnostic mode from its box. The server answers with the mode
-     * in force, which the box then shows. Debug mode reaches this page at
-     * once; other pages pick it up the next time they load.
+     * Save the Debug box. The server answers with the mode in force, which the
+     * box then shows. It reaches this page at once; other pages pick it up the
+     * next time they load.
      * @param {HTMLInputElement} chk
      */
     async _saveDiagMode(chk) {
-        const debug = chk.id === 'chk-debug-mode';
         const enabled = chk.checked;
         try {
-            const resp = await BackendClient.saveAdminSettings(
-                debug ? { debug_mode: enabled } : { verbose_logs: enabled },
-            );
-            const inForce = (debug ? resp.debug_mode : resp.verbose_logs) === true;
-            if (debug) this._debugMode = inForce;
-            else this._verboseLogs = inForce;
+            const resp = await BackendClient.saveAdminSettings({ debug_mode: enabled });
+            const inForce = resp.debug_mode === true;
+            this._debugMode = inForce;
             chk.checked = inForce;
-            if (debug) void refreshClientLog();
-            let key;
-            if (debug) key = inForce ? 'admin.debugModeOn' : 'admin.debugModeOff';
-            else key = inForce ? 'admin.verboseLogsOn' : 'admin.verboseLogsOff';
-            Toast.success(t(key));
+            void refreshClientLog();
+            Toast.success(t(inForce ? 'admin.debugModeOn' : 'admin.debugModeOff'));
         } catch (err) {
             console.error('[Admin] Failed to save a diagnostic mode:', err);
             Toast.error(t('admin.saveFailed', { message: /** @type {Error} */ (err).message }));

@@ -31,6 +31,7 @@ import { BackendClient } from '../api/BackendClient.js';
 import { Toast } from './Toast.js';
 import { t, getLanguage, setLanguage, AVAILABLE_LANGUAGES } from '../i18n/i18n.js';
 import { escapeHtml } from '../util/escapeHtml.js';
+import { titleVersionHtml } from './titleVersion.js';
 import { shortcutsGridHtml, shortcutsTitle } from '../util/shortcutsHelp.js';
 import { noticeDetailsHtml } from './PrivacyNotice.js';
 import { BMC_FULL_LOGO } from './bmcLogo.js';
@@ -59,6 +60,7 @@ import {
     SUPPORTS_CANVAS_TEARING,
     IS_HANDHELD,
     IS_LOW_MEMORY,
+    IS_MOBILE_OR_TABLET,
     IS_TOUCH_DEVICE,
     IS_TV,
     resolveTearing,
@@ -69,6 +71,8 @@ import {
     supportsGamingMode,
 } from '../util/BrowserDetect.js';
 import { touchPadSettings } from '../stream/TouchPadState.js';
+import { wheelSourceSupport } from '../stream/WheelSource.js';
+import { TouchPadLayoutEditor } from './TouchPadLayoutEditor.js';
 import * as RemoteNav from './RemoteNav.js';
 import {
     HID_KINDS,
@@ -110,6 +114,7 @@ import {
     streamLimits,
 } from '../util/StreamLimits.js';
 import { tunnelHostId } from '../net/tunnelBridge.js';
+import { endAppIcon, forgetCachedAppLink } from '../net/appIcon.js';
 import { audioSourceOptions, normalizeAudioSource } from './audioSourceOptions.js';
 import {
     CODEC_PYROWAVE,
@@ -166,6 +171,11 @@ const ENHANCER_CHOICES = [
     // since v0.4.1 (BrowserDetect.pickAutoEnhancer).
     { value: 'gl-mwsr', key: 'settings.algoMwsrGl', gpu: false },
     { value: 'mwsr', key: 'settings.algoMwsrGpu', gpu: true },
+    // Its quality mode, the kernel then the sharpening pass, chosen by hand to
+    // be tried where the device would pick performance (Bruno, MWDBGQ,
+    // 22/11/2026); like the rest of this list, debug builds only.
+    { value: 'gl-mwsr-q', key: 'settings.algoMwsrQGl', gpu: false },
+    { value: 'mwsr-q', key: 'settings.algoMwsrQGpu', gpu: true },
     // Its versions 2 and 3, Bruno's of 25/10/2026 (upscaler-mwsr.md §14.7):
     // the same kernel after P8.0's deblocking, at a fixed strength or one set
     // per frame from the QP in its header. WebGPU only; like every entry here
@@ -173,6 +183,25 @@ const ENHANCER_CHOICES = [
     { value: 'mwsr-db', key: 'settings.algoMwsrDbGpu', gpu: true },
     { value: 'mwsr-dbq', key: 'settings.algoMwsrDbqGpu', gpu: true },
 ];
+
+/**
+ * A debug build, or debug mode (--debug, or Admin → Advanced), as the server's
+ * streaming settings say: the one signal the page and a launch both read.
+ */
+export function isDebugBuild(data) {
+    return !!data && (data.debug_build === true || data.debug_mode === true);
+}
+
+/**
+ * The upscaler a launch asks for (Bruno, MWRELALGO, 22/11/2026). A choice of
+ * the list above is a debug build's own: a release build launches 'auto'
+ * whatever is saved, a choice a debug build left behind included, and a debug
+ * build launches its choice when the list has it, 'auto' otherwise.
+ */
+export function launchEnhancerAlgo(saved, debugBuild) {
+    if (debugBuild !== true) return 'auto';
+    return ENHANCER_CHOICES.some((c) => c.value === saved) ? saved : 'auto';
+}
 
 export class SettingsView {
     constructor(container, onClose) {
@@ -207,7 +236,7 @@ export class SettingsView {
         // Send this device's microphone to the host (off by default): opened
         // only once the host said it can take it (audio/MicUplink.js), and how
         // it sounds (MIC_QUALITY: voice cleanup, or none at a higher bitrate).
-        this._micEnabled = true;
+        this._micEnabled = false;
         this._micChosen = false;
         /** @type {{id: string, label: string}|null} null follows the system */
         this._micDevice = loadMicDevice();
@@ -219,8 +248,12 @@ export class SettingsView {
         // Enter fullscreen at launch (off by default): asked on the launch
         // click, the only moment a browser lets a page go fullscreen.
         this._fullscreenOnStart = false;
+        this._hideFsHandle = false;
         this._touchSensitivity = 2.2;
         this._mouseSensitivity = 1;
+        // Invert the notched wheel (off by default). Per device, where a page
+        // can tell the wheel from a trackpad: see stream/WheelSource.js.
+        this._invertWheel = false;
         this._touchPad = touchPadSettings();
         // Mobile only: direct touch-screen input (absolute) instead of the
         // relative trackpad model. Off by default.
@@ -646,7 +679,7 @@ export class SettingsView {
             const data = await BackendClient.getStreamingSettings();
             this._mediaTrackOnlyH264 = data.media_track_only_h264 === true;
             // A debug build, or debug mode (--debug, or Admin → Advanced).
-            this._debugBuild = data.debug_build === true || data.debug_mode === true;
+            this._debugBuild = isDebugBuild(data);
             // What the host can do, not a preference: always the server's.
             this._audioSourceSupported = data.audio_source_focused_supported === true;
             // The administrator's ceilings: what the controls below may offer.
@@ -713,6 +746,7 @@ export class SettingsView {
         this._quitAppOnStop = data.quit_app_on_stop === true;
         this._othersOff = typeof data.others_off === 'boolean' ? data.others_off : null;
         this._fullscreenOnStart = data.fullscreen_on_start === true;
+        this._hideFsHandle = data.hide_fs_handle === true;
         this._touchSensitivity =
             typeof data.touch_sensitivity === 'number' && data.touch_sensitivity > 0
                 ? data.touch_sensitivity
@@ -721,6 +755,7 @@ export class SettingsView {
             typeof data.mouse_sensitivity === 'number' && data.mouse_sensitivity > 0
                 ? data.mouse_sensitivity
                 : 1;
+        this._invertWheel = data.invert_wheel === true;
         this._touchScreen = data.touch_screen === true;
         this._touchPad = touchPadSettings(data);
         // Allow tearing (default on): resolveTearing() owns the default, the
@@ -1104,11 +1139,17 @@ export class SettingsView {
             video_enhancement: this._videoEnhancement,
             video_enhancement_algo: this._videoEnhancementAlgo,
             // Per-device only (server ignores these unknown fields).
+            invert_wheel: this._invertWheel,
+            hide_fs_handle: this._hideFsHandle,
             touch_pad_mode: this._touchPad.mode,
             touch_pad_scale: this._touchPad.scale,
             touch_pad_opacity: this._touchPad.opacity,
             touch_pad_vibrate: this._touchPad.vibrate,
             touch_pad_outside: this._touchPad.outside,
+            // Where the viewer put the controls, per orientation.
+            touch_pad_layout: this._touchPad.layout,
+            // The pad the buttons are named after (labels only).
+            touch_pad_style: this._touchPad.style,
             mic_enabled: this._micEnabled,
             mic_chosen: this._micChosen,
             mic_quality: this._micQuality,
@@ -1328,6 +1369,7 @@ export class SettingsView {
     _renderNativeHostSection() {
         const audioSource = this._audioSourceSupported;
         const othersOff = !!this._othersOffOffer;
+        const othersOffEnforced = this._othersOffOffer?.enforced === true;
         if (!audioSource && !othersOff) return '';
         return `
                 <div class="settings-section" id="settings-section-native-host">
@@ -1353,12 +1395,17 @@ export class SettingsView {
                     <div class="settings-field" id="settings-others-off-field">
                         <label class="settings-checkbox-label">
                             <input type="checkbox" id="settings-others-off"
-                                ${othersOffChecked(this._othersOff, this._othersOffOffer) ? 'checked' : ''} />
+                                ${othersOffChecked(this._othersOff, this._othersOffOffer) ? 'checked' : ''}
+                                ${othersOffEnforced ? 'disabled' : ''} />
                             <span class="settings-checkbox-text">
                                 <strong>${t('settings.othersOff')}</strong>
                             </span>
                         </label>
-                        <span class="setting-desc">${t('settings.othersOffDesc')}</span>
+                        <span class="setting-desc">${t(
+                            othersOffEnforced
+                                ? 'settings.othersOffEnforcedDesc'
+                                : 'settings.othersOffDesc',
+                        )}</span>
                     </div>`
                             : ''
                     }
@@ -1676,6 +1723,9 @@ export class SettingsView {
                 this.container.querySelector('#settings-mouse-sensitivity')?.value,
             );
             const mouseSensitivity = isNaN(mouseSensRaw) ? this._mouseSensitivity : mouseSensRaw;
+            const invertWheel =
+                this.container.querySelector('#settings-invert-wheel')?.checked ??
+                this._invertWheel;
             const touchScreen =
                 this.container.querySelector('#settings-touch-screen')?.checked ??
                 this._touchScreen;
@@ -1716,6 +1766,7 @@ export class SettingsView {
             this._muteInBackground = muteInBackground;
             this._touchSensitivity = sensitivity;
             this._mouseSensitivity = mouseSensitivity;
+            this._invertWheel = invertWheel;
             this._touchScreen = touchScreen;
             this._tearing = tearing;
             this._videoWorker = videoWorker;
@@ -1748,7 +1799,7 @@ export class SettingsView {
         this._chroma444 = false;
         this._muteHostAudio = true;
         this._muteInBackground = false;
-        this._micEnabled = true;
+        this._micEnabled = false;
         this._micChosen = false;
         this._micDevice = null;
         saveMicDevice(null);
@@ -1759,8 +1810,10 @@ export class SettingsView {
         // display: true/false once chosen here, null before (util/OthersOff.js).
         this._othersOff = null;
         this._fullscreenOnStart = false;
+        this._hideFsHandle = false;
         this._touchSensitivity = 2.2;
         this._mouseSensitivity = 1;
+        this._invertWheel = false;
         this._touchScreen = false;
         this._touchPad = touchPadSettings();
         this._tearing = SUPPORTS_CANVAS_TEARING;
@@ -1901,10 +1954,13 @@ export class SettingsView {
               : `<div class="settings-note">${t('settings.hdrDeviceSdr')}</div>`;
 
         // 4:4:4 arrives as HEVC RExt or H.264 High 4:4:4, and not every browser
-        // decodes either — Chrome on Windows decodes neither, and a stream asked
-        // for anyway fails three decodes and falls back to 4:2:0 three seconds
-        // in. Greyed out and forced off there, like HDR; the launch gate in
-        // app.js is the backstop for a preference saved on another browser.
+        // decodes either: it depends on the browser and the GPU, so the probe
+        // decides (Chrome on Windows decoded neither in 09/2026; Chrome 157 on
+        // Windows with an RTX decodes HEVC 4:4:4). A stream asked for where
+        // the probe says no fails three decodes and falls back to 4:2:0 three
+        // seconds in. Greyed out and forced off there, like HDR; the launch
+        // gate in app.js is the backstop for a preference saved on another
+        // browser.
         const chromaCap = this._chroma444Capability || { decode: true };
         const chroma444Available = chromaCap.decode !== false;
         if (!chroma444Available) this._chroma444 = false;
@@ -1921,6 +1977,14 @@ export class SettingsView {
         const tearingDisabled = tearingUnavailable || this._powerSave ? ' disabled' : '';
         const tearingLocked = tearingUnavailable ? ' settings-field-locked' : psLocked;
         const tearingChecked = this._tearing && !tearingUnavailable ? 'checked' : '';
+
+        // Invert the mouse wheel: only where a page can tell a notched wheel
+        // from a trackpad (Chrome, Edge and Safari on a Mac); elsewhere dimmed
+        // + locked, unchecked, with the "(unavailable)" suffix.
+        const wheelUnavailable = !wheelSourceSupport();
+        const wheelDisabled = wheelUnavailable ? ' disabled' : '';
+        const wheelLocked = wheelUnavailable ? ' settings-field-locked' : '';
+        const wheelChecked = this._invertWheel && !wheelUnavailable ? 'checked' : '';
 
         // Codec options (explicit, no "Auto"). PyroWave last, for a device on
         // Ethernet: greyed out like an AV1 this browser cannot decode when no
@@ -2207,7 +2271,7 @@ export class SettingsView {
         this.container.innerHTML = `
             <div class="settings-view" id="view-settings">
                 <div class="settings-header">
-                    <h2>${t('settings.title')}</h2>
+                    <h2>${t('settings.title')}${titleVersionHtml()}</h2>
                     <button class="view-close-btn" id="btn-settings-close"
                             title="${this.esc(t('common.close'))}">&times;</button>
                 </div>
@@ -2368,6 +2432,22 @@ export class SettingsView {
                         </label>
                         <span class="setting-desc">${t('settings.fullscreenOnStartDesc')}</span>
                     </div>
+                    ${
+                        // Phones and tablets only: the handle lives in the CSS
+                        // fullscreen that only they get (#62).
+                        IS_MOBILE_OR_TABLET
+                            ? `<div class="settings-field">
+                        <label class="settings-checkbox-label">
+                            <input type="checkbox" id="settings-hide-fs-handle"
+                                ${this._hideFsHandle ? 'checked' : ''} />
+                            <span class="settings-checkbox-text">
+                                <strong>${t('settings.hideFsHandle')}</strong>
+                            </span>
+                        </label>
+                        <span class="setting-desc">${t('settings.hideFsHandleDesc')}</span>
+                    </div>`
+                            : ''
+                    }
 
                     <!-- Allow tearing: disables VSync pacing + desynchronized
                          canvas. Dimmed + locked "(unavailable)" outside Chromium
@@ -2425,6 +2505,17 @@ export class SettingsView {
                             <span>0.25×</span>
                             <span>4×</span>
                         </div>
+                    </div>
+
+                    <div class="settings-field${wheelLocked}">
+                        <label class="settings-checkbox-label">
+                            <input type="checkbox" id="settings-invert-wheel"
+                                ${wheelChecked}${wheelDisabled} />
+                            <span class="settings-checkbox-text">
+                                <strong>${t('settings.invertWheel')}${wheelUnavailable ? t('settings.unavailableSuffix') : ''}</strong>
+                            </span>
+                        </label>
+                        <span class="setting-desc">${t('settings.invertWheelDesc')}</span>
                     </div>`
                     }
 
@@ -2641,20 +2732,6 @@ export class SettingsView {
         const pad = this._touchPad;
         const option = (value, current, key) =>
             `<option value="${value}" ${value === current ? 'selected' : ''}>${t(key)}</option>`;
-        const slider = (name, label, value, min, max) => `
-                    <div class="settings-field">
-                        <label class="settings-label" for="settings-touch-pad-${name}">
-                            ${t(label)} <strong id="settings-touch-pad-${name}-value">${value}</strong>%
-                        </label>
-                        <input type="range" id="settings-touch-pad-${name}"
-                               class="settings-slider"
-                               min="${min}" max="${max}" step="5"
-                               value="${value}" />
-                        <div class="settings-slider-labels">
-                            <span>${min}%</span>
-                            <span>${max}%</span>
-                        </div>
-                    </div>`;
         return `
                 <div class="settings-section settings-section-touch-pad">
                     <h3 class="settings-section-title">${t('settings.touchPad')}</h3>
@@ -2666,8 +2743,18 @@ export class SettingsView {
                             ${option('never', pad.mode, 'settings.touchPadNever')}
                         </select>
                     </div>
-                    ${slider('scale', 'settings.touchPadSize', Math.round(pad.scale * 100), 80, 140)}
-                    ${slider('opacity', 'settings.touchPadOpacity', Math.round(pad.opacity * 100), 20, 100)}
+                    <div class="settings-field settings-touch-pad-customize">
+                        <div class="settings-touch-pad-customize-row">
+                            <div class="settings-touch-pad-customize-text">
+                                <span class="settings-label">${t('settings.touchPadCustomize')}</span>
+                                <span id="settings-touch-pad-summary" class="setting-desc">${this._touchPadSummary()}</span>
+                            </div>
+                            <button type="button" id="settings-touch-pad-edit" class="btn btn-primary">
+                                ${t('settings.touchPadCustomizeButton')}
+                            </button>
+                        </div>
+                        <span class="setting-desc">${t('settings.touchPadCustomizeDesc')}</span>
+                    </div>
                     <div class="settings-field">
                         <label class="settings-checkbox-label">
                             <input type="checkbox" id="settings-touch-pad-vibrate"
@@ -2691,13 +2778,43 @@ export class SettingsView {
     _readTouchPadSection() {
         const field = (name) => this.container.querySelector('#settings-touch-pad-' + name);
         if (!field('mode')) return this._touchPad;
+        // Size, opacity, layout and style are the editor's: what it last handed back.
         return touchPadSettings({
             touch_pad_mode: field('mode').value,
-            touch_pad_scale: Number(field('scale').value) / 100,
-            touch_pad_opacity: Number(field('opacity').value) / 100,
+            touch_pad_scale: this._touchPad.scale,
+            touch_pad_opacity: this._touchPad.opacity,
             touch_pad_vibrate: field('vibrate').checked,
             touch_pad_outside: field('outside').value,
+            touch_pad_layout: this._touchPad.layout,
+            touch_pad_style: this._touchPad.style,
         });
+    }
+
+    /**
+     * One line for what the editor holds: the pad style when it is not the
+     * Xbox one, preset, size, opacity, moved controls.
+     */
+    _touchPadSummary() {
+        const pad = this._touchPad;
+        const preset =
+            {
+                left: 'settings.touchPadLayoutLeft',
+                compact: 'settings.touchPadLayoutCompact',
+            }[pad.layout.preset] || 'settings.touchPadLayoutDefault';
+        const moved = ['landscape', 'portrait'].some(
+            (o) => Object.keys((pad.layout && pad.layout[o]) || {}).length > 0,
+        );
+        const style = {
+            ps: 'settings.touchPadStylePs',
+            switch: 'settings.touchPadStyleSwitch',
+        }[pad.style];
+        return [
+            ...(style ? [t(style)] : []),
+            t(preset),
+            t('settings.touchPadSummarySize', { size: Math.round(pad.scale * 100) }),
+            t('settings.touchPadSummaryOpacity', { opacity: Math.round(pad.opacity * 100) }),
+            ...(moved ? [t('settings.touchPadSummaryMoved')] : []),
+        ].join(' · ');
     }
 
     _bindTouchPadSection() {
@@ -2709,16 +2826,33 @@ export class SettingsView {
             this._touchPad = { ...this._touchPad, mode: field('mode').value };
             this._refreshShortcutsSection();
         });
+        field('edit').addEventListener('click', () => this._openTouchPadLayoutEditor());
         for (const name of ['vibrate', 'outside']) {
             field(name).addEventListener('change', () => this._autoSave());
         }
-        for (const name of ['scale', 'opacity']) {
-            const value = field(name + '-value');
-            field(name).addEventListener('input', () => {
-                value.textContent = field(name).value;
-            });
-            field(name).addEventListener('change', () => this._autoSave());
-        }
+    }
+
+    /**
+     * Preset, size, opacity and places, in one editor that draws the controller
+     * as a stream does.
+     */
+    _openTouchPadLayoutEditor() {
+        this._touchPadEditor = new TouchPadLayoutEditor(document.body, {
+            layout: this._touchPad.layout,
+            scale: this._touchPad.scale,
+            opacity: this._touchPad.opacity,
+            style: this._touchPad.style,
+            onChange: (layout, look) => {
+                this._touchPad = { ...this._touchPad, ...look, layout };
+                const summary = this.container.querySelector('#settings-touch-pad-summary');
+                if (summary) summary.textContent = this._touchPadSummary();
+                this._autoSave();
+            },
+            onClosed: () => {
+                this._touchPadEditor = null;
+            },
+        });
+        this._touchPadEditor.open();
     }
 
     /** Rebuild the in-stream cheat-sheet in place, after a setting changed it. */
@@ -2863,6 +2997,7 @@ export class SettingsView {
         const othersOffCheck = this.container.querySelector('#settings-others-off');
         if (othersOffCheck)
             othersOffCheck.addEventListener('change', () => {
+                if (this._othersOffOffer?.enforced) return;
                 this._othersOff = othersOffCheck.checked;
                 this._autoSave();
             });
@@ -2871,6 +3006,13 @@ export class SettingsView {
         if (fullscreenCheck)
             fullscreenCheck.addEventListener('change', () => {
                 this._fullscreenOnStart = fullscreenCheck.checked;
+                this._autoSave();
+            });
+
+        const fsHandleCheck = this.container.querySelector('#settings-hide-fs-handle');
+        if (fsHandleCheck)
+            fsHandleCheck.addEventListener('change', () => {
+                this._hideFsHandle = fsHandleCheck.checked;
                 this._autoSave();
             });
 
@@ -2973,6 +3115,9 @@ export class SettingsView {
         const tearingCheck = this.container.querySelector('#settings-tearing');
         if (tearingCheck) tearingCheck.addEventListener('change', () => this._autoSave());
 
+        const invertWheelCheck = this.container.querySelector('#settings-invert-wheel');
+        if (invertWheelCheck) invertWheelCheck.addEventListener('change', () => this._autoSave());
+
         const workerCheck = this.container.querySelector('#settings-video-worker');
         if (workerCheck) workerCheck.addEventListener('change', () => this._autoSave());
 
@@ -3027,6 +3172,10 @@ export class SettingsView {
             // regardless: if it is not, the login page is what comes back.
             console.warn('[Settings] Logout request failed:', err);
         }
+        // No icon of a link straight to an app outlives the session: neither
+        // this tab's mark nor the manifest the worker's cache holds (issue #63).
+        endAppIcon();
+        await forgetCachedAppLink();
         window.location.replace(window.location.pathname);
     }
 

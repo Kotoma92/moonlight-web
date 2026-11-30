@@ -16,8 +16,10 @@
  */
 
 #include "DataChannelRelay.h"
+#include "common/PrivilegedPlace.h"
 #include "AudioPathLog.h"
 #include "ClipboardBridge.h"
+#include "InputActivity.h"
 #include "InputMessageCodec.h"
 #include "PacketMarking.h"
 #include "RxBufSection.h"
@@ -773,29 +775,35 @@ DataChannelRelay::~DataChannelRelay()
     }
     // The bench's frame log (`relaylog=1`): next to this process's log.
     if (m_FrameLog) {
-        const QString logFile = Logger::instance()->logFilePath();
-        const QString dir =
-            logFile.isEmpty() ? QDir::tempPath() : QFileInfo(logFile).absolutePath();
-        const QString path = dir + QStringLiteral("/relay-frames-%1-%2.csv")
-                                       .arg(QCoreApplication::applicationPid())
-                                       .arg(QDateTime::currentMSecsSinceEpoch());
-        const bool ok = m_FrameLog->writeCsv(path.toStdString());
-        qInfo() << "[DataChannelRelay] frame log:" << m_FrameLog->summary().c_str()
-                << (ok ? "— written to" : "— could NOT be written to") << path;
+        const QString dir = mw::place::traceDir(Logger::instance()->logFilePath());
+        if (dir.isEmpty()) {
+            qInfo() << "[DataChannelRelay] frame log:" << m_FrameLog->summary().c_str()
+                    << "— not written: this process has no log directory";
+        } else {
+            const QString path = dir + QStringLiteral("/relay-frames-%1-%2.csv")
+                                           .arg(QCoreApplication::applicationPid())
+                                           .arg(QDateTime::currentMSecsSinceEpoch());
+            const bool ok = m_FrameLog->writeCsv(path.toStdString());
+            qInfo() << "[DataChannelRelay] frame log:" << m_FrameLog->summary().c_str()
+                    << (ok ? "— written to" : "— could NOT be written to") << path;
+        }
     }
     // The bench's audio log (`audiolog=1`): the same place, the same way.
     if (m_AudioLog) {
         AudioPathLog& audioLog = AudioPathLog::instance();
         audioLog.stop();
-        const QString logFile = Logger::instance()->logFilePath();
-        const QString dir =
-            logFile.isEmpty() ? QDir::tempPath() : QFileInfo(logFile).absolutePath();
-        const QString path = dir + QStringLiteral("/relay-audio-%1-%2.csv")
-                                       .arg(QCoreApplication::applicationPid())
-                                       .arg(QDateTime::currentMSecsSinceEpoch());
-        const bool ok = audioLog.writeCsv(path.toStdString());
-        qInfo() << "[DataChannelRelay] audio log:" << audioLog.summary().c_str()
-                << (ok ? "— written to" : "— could NOT be written to") << path;
+        const QString dir = mw::place::traceDir(Logger::instance()->logFilePath());
+        if (dir.isEmpty()) {
+            qInfo() << "[DataChannelRelay] audio log:" << audioLog.summary().c_str()
+                    << "— not written: this process has no log directory";
+        } else {
+            const QString path = dir + QStringLiteral("/relay-audio-%1-%2.csv")
+                                           .arg(QCoreApplication::applicationPid())
+                                           .arg(QDateTime::currentMSecsSinceEpoch());
+            const bool ok = audioLog.writeCsv(path.toStdString());
+            qInfo() << "[DataChannelRelay] audio log:" << audioLog.summary().c_str()
+                    << (ok ? "— written to" : "— could NOT be written to") << path;
+        }
     }
     // Static call: dynamic dispatch is meaningless in a destructor.
     DataChannelRelay::stop();
@@ -973,6 +981,7 @@ bool DataChannelRelay::prepare(const rtc::Configuration& config, bool isInternet
     // RelayBase::kIceTimeoutInternetMs.
     m_IceTimeoutMs = isInternet ? kIceTimeoutInternetMs : kIceTimeoutLocalMs;
 
+    forgetPublicCopies();
     setupPeerConnection(config);
     return true;
 }
@@ -1334,6 +1343,35 @@ void DataChannelRelay::createDataChannels()
         } else {
             qWarning() << "[DataChannelRelay] linkhold= asked for, but this engine is not the "
                           "native one: nothing held";
+        }
+    }
+    // The native rate governor's own look at the send buffer (DebitRemonte2,
+    // 14/11/2026): how long video has stayed over the backlog's drained floor,
+    // asked by the session at each pass of its loop. The frames shed here only
+    // reach the governor inside the receiver's reports, and a link that jams
+    // the host's way can hold those back as well (N95, 13/11/2026: 14.8 s
+    // backed up, "receiver's link reports missing"). Dated from the first pass
+    // that sees it backed up, like linkhold='s probe; `bufferedAmount` is an
+    // atomic in libdatachannel, the channel is held weakly, and a closed one
+    // is never backed up.
+    if (m_VideoDc) {
+        if (auto* native = qobject_cast<NativeMediaEngine*>(m_Shim)) {
+            std::weak_ptr<rtc::DataChannel> weak = m_VideoDc;
+            const size_t drained = m_Backlog.drainedBytes();
+            auto since = std::make_shared<std::atomic<int64_t>>(-1);
+            native->setSendBacklogProbe([weak, drained, since]() -> int64_t {
+                const auto dc = weak.lock();
+                if (!dc || !dc->isOpen() || dc->bufferedAmount() <= drained) {
+                    since->store(-1);
+                    return 0;
+                }
+                const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count();
+                int64_t from = since->load();
+                if (from < 0 && since->compare_exchange_strong(from, nowMs)) from = nowMs;
+                return nowMs > from ? nowMs - from : 0;
+            });
         }
     }
 
@@ -1909,6 +1947,8 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
 
     // An invited player only gets what the owner ticked. Dropped in silence.
     if (!InputMsg::allowed(type, m_InputPolicy)) return;
+    // Somebody using the stream, for a booth's idle take-over (InputActivity).
+    InputActivity::noteIfActivity(type);
 
     // A message the client stamped (the click → flag probe, the uplink bench)
     // is answered once handled, whatever its type: when it arrived, and, by the
@@ -2188,7 +2228,7 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
         // released during a stall but the user is genuinely still holding.
         const InputMsg::HeldState held = InputMsg::readHeldState(
             msg, m_Shim->keyboardMode(), m_Shim->layoutFidelity(), m_InputPolicy);
-        m_Shim->syncHeldInputs(held.keys, held.buttons, held.buttonsHold);
+        m_Shim->syncHeldInputs(held.keys, held.buttons, held.buttonsHold, held.clientMs);
     } else if (type == "mousemove") {
         // Absolute mouse position (non-gaming mode)
         if (msg.contains("x") && msg.contains("y") && msg.contains("referenceWidth") &&
@@ -2214,6 +2254,10 @@ void DataChannelRelay::onInputMessage(const std::string& message, int64_t recvUs
     } else if (type == "mousehwheel") {
         short delta = static_cast<short>(msg["delta"].toInt(0));
         m_Shim->sendMouseHScroll(delta);
+    } else if (type == "pen") {
+        // A pen as a pen, to a host that takes one (inputcaps `pen`). Under
+        // the mouse's rights: InputMsg::allowed() above.
+        InputMsg::sendPen(*m_Shim, msg);
     } else if (type == "secureattention") {
         // Ctrl+Alt+Suppr: the one combination a browser can never deliver — the
         // OS running the viewer eats it first — so it arrives as a message of
@@ -3049,9 +3093,9 @@ void DataChannelRelay::logHostUplink(const mw::hostuplink::Notice::Event& ev)
 
 // --- Stop ---
 
-void DataChannelRelay::notifyClientTakenOver()
+void DataChannelRelay::notifyClientTakenOver(const QJsonObject& detail)
 {
-    sendExitNotice("takeover");
+    sendExitNotice("takeover", detail);
 }
 
 void DataChannelRelay::notifyClientRevoked()
@@ -3064,7 +3108,7 @@ void DataChannelRelay::notifyClientSessionEnded()
     sendExitNotice("session-ended");
 }
 
-void DataChannelRelay::sendExitNotice(const char* type)
+void DataChannelRelay::sendExitNotice(const char* type, const QJsonObject& detail)
 {
     // Control message on the input DC, sent before stop() closes it, so the
     // browser can show a graceful exit instead of a generic disconnect. The
@@ -3072,7 +3116,9 @@ void DataChannelRelay::sendExitNotice(const char* type)
     // queues into SCTP, and the close() that follows may discard it — hence the
     // synchronous flush (see ExitNotice.h).
     if (!m_InputDc || m_Stopping.load()) return;
-    QByteArray json = QJsonDocument(QJsonObject{{"type", type}}).toJson(QJsonDocument::Compact);
+    QJsonObject notice = detail;
+    notice.insert(QStringLiteral("type"), QString::fromLatin1(type));
+    QByteArray json = QJsonDocument(notice).toJson(QJsonDocument::Compact);
     if (!exitnotice::sendAndFlush(m_InputDc, std::string(json.constData(), json.size()))) {
         qWarning() << "[DataChannelRelay] Exit notice" << type << "not flushed before teardown";
     }
@@ -3088,10 +3134,19 @@ void DataChannelRelay::sendHidCaps()
     } catch (const std::exception&) {}
 }
 
+void DataChannelRelay::sendMicOff(const QString& why)
+{
+    if (!m_InputDc || !m_InputDc->isOpen() || m_Stopping.load()) return;
+    const QByteArray j = micOffMessage(why);
+    try {
+        m_InputDc->send(std::string(j.constData(), j.size()));
+    } catch (const std::exception&) {}
+}
+
 void DataChannelRelay::sendInputCaps()
 {
     if (!m_InputDc || !m_InputDc->isOpen() || m_Stopping.load()) return;
-    const QByteArray j = inputCapsMessage(m_InputPolicy);
+    const QByteArray j = inputCapsMessage(m_InputPolicy, m_Shim);
     try {
         m_InputDc->send(std::string(j.constData(), j.size()));
     } catch (const std::exception&) {}
@@ -3134,6 +3189,9 @@ void DataChannelRelay::stop()
         if (auto* native = qobject_cast<NativeMediaEngine*>(m_Shim))
             native->setLinkBusyProbe(nullptr);
     }
+    // Nor the governor's look at its send buffer.
+    if (auto* native = qobject_cast<NativeMediaEngine*>(m_Shim))
+        native->setSendBacklogProbe(nullptr);
 
     if (m_Stopping.exchange(true)) {
         qInfo() << "[DataChannelRelay::stop] Already stopping, skip";

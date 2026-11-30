@@ -28,6 +28,7 @@ import { t } from '../i18n/i18n.js';
 import { touchEnabled, watchTouchEnabled, detectTv } from '../util/BrowserDetect.js';
 import { TouchPadState } from '../stream/TouchPadState.js';
 import { Icons } from './icons.js';
+import { placeGamepadButton } from './streamBarButtons.js';
 import { TouchPadView } from './TouchPadView.js';
 
 /** @typedef {import('./StreamView.js').StreamView} StreamViewInstance */
@@ -63,8 +64,25 @@ export class StreamViewTouchPad {
      */
     _touchPadPref(name) {
         const prefs = this._touchPadPrefs || {};
-        const defaults = { mode: 'auto', scale: 1, opacity: 1, vibrate: true, outside: 'mouse' };
+        const defaults = {
+            mode: 'auto',
+            scale: 1,
+            opacity: 1,
+            vibrate: true,
+            outside: 'mouse',
+            style: 'xbox',
+        };
         return prefs[name] === undefined ? defaults[name] : prefs[name];
+    }
+
+    /**
+     * The viewer's saved arrangement (`touch_pad_layout`), or null for the
+     * layout as drawn: a guest has no settings page, so nothing to save.
+     * @this {StreamViewInstance}
+     */
+    _touchPadLayout() {
+        const prefs = this._touchPadPrefs || {};
+        return prefs.layout || null;
     }
 
     /**
@@ -124,7 +142,7 @@ export class StreamViewTouchPad {
         btn.title = t('stream.gamepadButton');
         btn.setAttribute('aria-label', t('stream.gamepadButton'));
         this._wireTouchPadToggle(btn);
-        header.insertBefore(btn, this._rootEl.querySelector('#btn-stream-quit'));
+        placeGamepadButton(header, btn);
         this._touchPadBtn = btn;
     }
 
@@ -200,7 +218,11 @@ export class StreamViewTouchPad {
         this._touchPadView = new TouchPadView(area, this._touchPadState, {
             scale: this._touchPadPref('scale'),
             opacity: this._touchPadPref('opacity'),
+            // The names on the buttons; the host is still told of an Xbox pad.
+            style: this._touchPadPref('style'),
             ignoreOutside: this._touchPadPref('outside') === 'ignore',
+            // The viewer's own arrangement, which orientation picks from.
+            layout: this._touchPadLayout(),
             onChanged: poke,
             // As the trackpad does for a touch of its own.
             onTouch: () => {

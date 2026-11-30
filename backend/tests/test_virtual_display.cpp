@@ -20,10 +20,13 @@
 
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonObject>
+#include <QJsonValue>
 #include <QRegularExpression>
 #include <QTemporaryDir>
 
 #include <iterator>
+#include <limits>
 
 // The pure half of "MoonlightWeb Virtual Display": what an elevated helper
 // will act on (the request file), what it answers (the result file), what it
@@ -109,6 +112,66 @@ void run_virtual_display_tests()
         Request a;
         a.action = Request::Action::Activate;
         CHECK(!toJson(a).contains("restore_primary"));
+    }
+
+    SECTION("VirtualDisplay — the installer's verb is one of two, and the request holds it alone");
+    {
+        const auto install = requestForVerb(QStringLiteral("install"), &err);
+        CHECK(install.has_value());
+        const auto uninstall = requestForVerb(QStringLiteral("uninstall"), &err);
+        CHECK(uninstall.has_value());
+        if (install && uninstall) {
+            CHECK(install->action == Request::Action::Install);
+            CHECK(uninstall->action == Request::Action::Uninstall);
+            // Nothing beside the verb: the same request a file holding only
+            // the verb is parsed to.
+            for (const Request* r : {&*install, &*uninstall}) {
+                const auto fromFile = parseRequest(
+                    QByteArray("{\"action\":\"") + toString(r->action).toLatin1() + "\"}", &err);
+                CHECK(fromFile.has_value());
+                if (fromFile) CHECK(toJson(*r) == toJson(*fromFile));
+                CHECK(r->restorePrimary.isEmpty());
+                CHECK(r->gpu.isEmpty());
+                CHECK(!r->exclusive && !r->benchHdr && !r->benchSecondary);
+            }
+        }
+    }
+    for (const QString& word :
+         {QStringLiteral("activate"), QStringLiteral("deactivate"), QStringLiteral("others_back"),
+          QStringLiteral("Install"), QStringLiteral("install "), QStringLiteral(""),
+          QStringLiteral("install;uninstall"), QStringLiteral("C:\\Users\\x\\vdisplay")}) {
+        err.clear();
+        CHECK(!requestForVerb(word, &err).has_value());
+        CHECK(!err.isEmpty());
+    }
+
+    SECTION("VirtualDisplay — a privileged helper works in its own exchange directory only");
+    {
+        const QString own = QStringLiteral("C:/Users/u/AppData/Local/MoonlightWeb/vdisplay");
+        // Its own directory, however it is spelled, is taken.
+        CHECK(exchangeDirRefusal(own, own, true).isEmpty());
+        CHECK(exchangeDirRefusal(QStringLiteral("c:/users/U/AppData/Local/MoonlightWeb/vdisplay/"),
+                                 own, true)
+                  .isEmpty());
+#ifdef Q_OS_WIN
+        // Backslashes are a separator on Windows only.
+        CHECK(exchangeDirRefusal(QStringLiteral("c:\\users\\U\\AppData\\Local\\MoonlightWeb\\"
+                                                "vdisplay\\"),
+                                 own, true)
+                  .isEmpty());
+#endif
+        // Any other is refused, and the refusal names both.
+        for (const QString& other :
+             {QStringLiteral("C:\\Users\\u\\AppData\\Local\\Temp\\is-6AC0R.tmp\\vdisplay"),
+              QStringLiteral("C:/Users/u/AppData/Local/MoonlightWeb/vdisplay/.."),
+              QStringLiteral("C:/Users/u/AppData/Local/MoonlightWeb/vdisplay2"),
+              QStringLiteral("D:/vdisplay")}) {
+            const QString why = exchangeDirRefusal(other, own, true);
+            CHECK(!why.isEmpty());
+            CHECK(why.contains(QStringLiteral("is not this helper's directory")));
+        }
+        // A process with no more rights than its user works where it is told.
+        CHECK(exchangeDirRefusal(QStringLiteral("D:/vdisplay"), own, false).isEmpty());
     }
 
     SECTION("VirtualDisplay — the result file is read only once complete");
@@ -266,6 +329,27 @@ void run_virtual_display_tests()
         CHECK(isOurSettings(settingsXml()));
         CHECK(isOurSettings(settingsXml(2532, 1170)));
         CHECK(!isOurSettings(QStringLiteral("<?xml version=\"1.0\"?><vdd_settings/>")));
+
+        // A file someone else wrote gets a mode added only when it reads as
+        // plain XML: well-formed, and with no document type declaration.
+        CHECK(settingsProblem(QStringLiteral("<?xml version='1.0' encoding='utf-8'?>\n"
+                                             "<vdd_settings>\n  <!-- modes -->\n  <resolutions>"
+                                             "<resolution><width>1920</width></resolution>"
+                                             "</resolutions>\n</vdd_settings>\n"))
+                  .isEmpty());
+        CHECK(settingsProblem(settingsXml()).isEmpty());
+        CHECK(settingsProblem(settingsXml(2532, 1170)).isEmpty());
+        CHECK(settingsProblem(QStringLiteral("<!DOCTYPE vdd_settings [<!ENTITY a \"b\">]>"
+                                             "<vdd_settings>&a;</vdd_settings>"))
+                  .contains(QStringLiteral("document type")));
+        CHECK(settingsProblem(QStringLiteral("<?xml version=\"1.0\"?>\n<!DOCTYPE vdd_settings "
+                                             "SYSTEM \"file:///C:/x.dtd\"><vdd_settings/>"))
+                  .contains(QStringLiteral("document type")));
+        CHECK(settingsProblem(QStringLiteral("<vdd_settings><resolutions></vdd_settings>"))
+                  .contains(QStringLiteral("well-formed")));
+        CHECK(!settingsProblem(QStringLiteral("<vdd_settings>&nowhere;</vdd_settings>")).isEmpty());
+        CHECK(!settingsProblem(QStringLiteral("not a settings file")).isEmpty());
+        CHECK(!settingsProblem(QString()).isEmpty());
     }
 
     SECTION("VirtualDisplay — another VDD's mode list gains our size and keeps its own");
@@ -915,7 +999,80 @@ void run_virtual_display_tests()
     for (const bool has : {false, true})
         for (const bool choice : {false, true})
             for (const bool inherited : {false, true})
-                CHECK(!ownerWantsOthersOff(false, has, choice, inherited));
+                for (const bool enforced : {false, true})
+                    CHECK(!ownerWantsOthersOff(false, has, choice, inherited, enforced));
+    // Enforced on host: always true when allowed, ignoring per-browser choice.
+    for (const bool has : {false, true})
+        for (const bool choice : {false, true})
+            for (const bool inherited : {false, true})
+                CHECK(ownerWantsOthersOff(true, has, choice, inherited, true));
+
+    SECTION("VirtualDisplay — the viewer's choice, read from a /start's body");
+    // A boolean only. Absent, null, a string or the number 1: no choice.
+    CHECK(!othersOffChoice(QJsonObject{}).has_value());
+    CHECK(othersOffChoice(QJsonObject{{"others_off", true}}) == std::optional<bool>(true));
+    CHECK(othersOffChoice(QJsonObject{{"others_off", false}}) == std::optional<bool>(false));
+    CHECK(!othersOffChoice(QJsonObject{{"others_off", QJsonValue::Null}}).has_value());
+    CHECK(!othersOffChoice(QJsonObject{{"others_off", "true"}}).has_value());
+    CHECK(!othersOffChoice(QJsonObject{{"others_off", 1}}).has_value());
+    {
+        // Read, never changed: no key added where there was none.
+        const QJsonObject body{{"appId", 4}};
+        const QJsonObject before = body;
+        othersOffChoice(body);
+        ownerWantsOthersOff(true, body, true);
+        CHECK(body == before);
+        CHECK(!body.contains("others_off"));
+    }
+    // The server's question for a launch, as a browser that never chose sends
+    // it: the PC's default, on wherever the admin allows it (VDEXDEF). Before
+    // this, the key was added on the way and read back as "no".
+    {
+        const QJsonObject never{{"appId", 4}, {"stream_fps", 60}};
+        CHECK(ownerWantsOthersOff(true, never, true));
+        CHECK(!ownerWantsOthersOff(true, never, false));
+        CHECK(!ownerWantsOthersOff(false, never, true));
+        QJsonObject chose = never;
+        chose.insert("others_off", false);
+        CHECK(!ownerWantsOthersOff(true, chose, true));
+        chose.insert("others_off", true);
+        CHECK(ownerWantsOthersOff(true, chose, false));
+        CHECK(!ownerWantsOthersOff(false, chose, true));
+        // A value of another type is no choice: the default again.
+        chose.insert("others_off", 1);
+        CHECK(ownerWantsOthersOff(true, chose, true));
+        CHECK(!ownerWantsOthersOff(true, chose, false));
+    }
+
+    SECTION("VirtualDisplay — the one display kept moves to the origin");
+    {
+        // The PC's second screen, left of the primary (DualRTX, 16/11/2026):
+        // kept alone, it goes to (0, 0) and the primary moves with it.
+        const auto left = movedToOrigin({QPoint(-2048, 0), QPoint(0, 0)}, 0);
+        CHECK(left.has_value());
+        CHECK(*left == QList<QPoint>({QPoint(0, 0), QPoint(2048, 0)}));
+        // Right of it, and below: the same, the other way.
+        const auto right = movedToOrigin({QPoint(0, 0), QPoint(2560, -300)}, 1);
+        CHECK(right.has_value());
+        CHECK(*right == QList<QPoint>({QPoint(-2560, 300), QPoint(0, 0)}));
+        // The primary itself, or ours made primary before (Request::exclusive):
+        // nothing moves.
+        const QList<QPoint> primary{QPoint(0, 0), QPoint(-2048, 0), QPoint(2048, 1152)};
+        const auto same = movedToOrigin(primary, 0);
+        CHECK(same.has_value());
+        CHECK(*same == primary);
+        // Every place relative to another stays, with three screens too.
+        const auto three = movedToOrigin({QPoint(-1920, 0), QPoint(0, 0), QPoint(1920, -200)}, 2);
+        CHECK(three.has_value());
+        CHECK(*three == QList<QPoint>({QPoint(-3840, 200), QPoint(-1920, 200), QPoint(0, 0)}));
+        // No layout when a move would leave 32 bits, or the index is none.
+        CHECK(!movedToOrigin({QPoint(std::numeric_limits<int>::min(), 0), QPoint(1, 0)}, 1));
+        CHECK(!movedToOrigin({QPoint(std::numeric_limits<int>::max(), 0), QPoint(-1, 0)}, 1));
+        CHECK(!movedToOrigin({QPoint(0, std::numeric_limits<int>::min()), QPoint(0, 0)}, 0));
+        CHECK(!movedToOrigin({QPoint(0, 0)}, 1));
+        CHECK(!movedToOrigin({QPoint(0, 0)}, -1));
+        CHECK(!movedToOrigin({}, 0));
+    }
 
     SECTION("VirtualDisplay — the cards of the displays a stream turned off");
     CHECK(darkDisplays({1, 2, 3}, {1}, true) == QList<int>({2, 3}));
@@ -924,6 +1081,28 @@ void run_virtual_display_tests()
     CHECK(darkDisplays({2, 3}, {7}, false).isEmpty());
     CHECK(darkDisplays({}, {7}, true).isEmpty());
     CHECK(darkDisplays({2, 2}, {}, true) == QList<int>({2}));
+
+    SECTION("VirtualDisplay — a card keeps its name while the others are off");
+    {
+        const QList<int> lit{1, 2};
+        const QStringList names{QStringLiteral("Display 1"), QStringLiteral("Display 2")};
+        // DISPLAY5 kept alone: Windows calls it "Display 1", its card stays
+        // "Display 2" (VDBENCH2, 21/11/2026).
+        CHECK(cardName(lit, names, 2, QStringLiteral("Display 1"), true) ==
+              QStringLiteral("Display 2"));
+        CHECK(cardName(lit, names, 1, QStringLiteral("Display 1"), true) ==
+              QStringLiteral("Display 1"));
+        // The displays on: Windows' own name.
+        CHECK(cardName(lit, names, 2, QStringLiteral("Display 1"), false) ==
+              QStringLiteral("Display 1"));
+        // A card never seen lit, or lists out of step: the name listed.
+        CHECK(cardName(lit, names, 7, QStringLiteral("Display 3"), true) ==
+              QStringLiteral("Display 3"));
+        CHECK(cardName(lit, {QStringLiteral("Display 1")}, 2, QStringLiteral("Display 1"), true) ==
+              QStringLiteral("Display 1"));
+        CHECK(cardName(lit, {QStringLiteral("Display 1"), QString()}, 2,
+                       QStringLiteral("Display 1"), true) == QStringLiteral("Display 1"));
+    }
 
     SECTION("VirtualDisplay — the other displays come back with the owner gone");
     CHECK(othersComeBack(false, true));
@@ -952,4 +1131,203 @@ void run_virtual_display_tests()
     CHECK(guardStep(true, false) == GuardStep::Leave);
     CHECK(guardStep(false, false) == GuardStep::Leave);
     CHECK_EQ(guardArgument(), QStringLiteral("--vdisplay-guard"));
+
+    SECTION("VirtualDisplay — KeepOnly names an active display and a server, strictly");
+    {
+        const QString path = QStringLiteral("\\\\?\\DISPLAY#GBT270D#5&8211&0&UID4352#{e6f07b5f}");
+        Request keep;
+        keep.action = Request::Action::KeepOnly;
+        keep.keepDevicePath = path;
+        keep.server = QStringLiteral("1234:133456789012345678");
+        const auto parsed = parseRequest(toJson(keep), &err);
+        CHECK(parsed.has_value());
+        if (parsed) {
+            CHECK(parsed->action == Request::Action::KeepOnly);
+            CHECK_EQ(parsed->keepDevicePath, path);
+            CHECK_EQ(parsed->server, keep.server);
+            CHECK(!parsed->exclusive);
+        }
+        // Both fields are required, and strict.
+        CHECK(!parseRequest("{\"action\":\"keep_only\"}", &err).has_value());
+        CHECK(!parseRequest("{\"action\":\"keep_only\",\"device_path\":\"x\"}", &err).has_value());
+        CHECK(!parseRequest("{\"action\":\"keep_only\",\"device_path\":\"x\",\"server\":\"0:1\"}",
+                            &err)
+                   .has_value());
+        CHECK(!parseRequest(
+                   "{\"action\":\"keep_only\",\"device_path\":\"a\nb\",\"server\":\"1:1\"}", &err)
+                   .has_value());
+        CHECK(
+            !parseRequest("{\"action\":\"keep_only\",\"device_path\":42,\"server\":\"1:1\"}", &err)
+                 .has_value());
+        CHECK(parseRequest("{\"action\":\"keep_only\",\"device_path\":\"x\",\"server\":\"1:1\"}",
+                           &err)
+                  .has_value());
+        // The verb back, alone.
+        Request restore;
+        restore.action = Request::Action::RestoreLayout;
+        const auto back = parseRequest(toJson(restore), &err);
+        CHECK(back.has_value());
+        if (back) CHECK(back->action == Request::Action::RestoreLayout);
+
+        CHECK(validDevicePath(path));
+        CHECK(!validDevicePath(QString()));
+        CHECK(!validDevicePath(QString(513, QLatin1Char('a'))));
+        CHECK(validDevicePath(QString(512, QLatin1Char('a'))));
+        CHECK(!validDevicePath(QStringLiteral("a\tb")));
+        // Among the active paths: string for string, no prefix, no case folding.
+        const QStringList active{path, QStringLiteral("\\\\?\\DISPLAY#MTT1337#1&f8#{e6}")};
+        CHECK(devicePathAmong(path, active));
+        CHECK(!devicePathAmong(path.left(path.size() - 1), active));
+        CHECK(!devicePathAmong(path + QLatin1Char('x'), active));
+        CHECK(!devicePathAmong(path.toLower(), active));
+        CHECK(!devicePathAmong(QString(), {QString()}));
+
+        CHECK(parseServerId(QStringLiteral("1234:5678")).has_value());
+        CHECK(!parseServerId(QStringLiteral("0:5678")).has_value());
+        CHECK(!parseServerId(QStringLiteral("1234")).has_value());
+        CHECK(!parseServerId(QStringLiteral("a:1")).has_value());
+        CHECK(!parseServerId(QStringLiteral("99999999999:1")).has_value());
+    }
+
+    SECTION("VirtualDisplay — the marker says which display is kept, strictly");
+    {
+        const QString path = QStringLiteral("\\\\?\\DISPLAY#GBT270D#5&8211#{e6}");
+        CHECK(parseOthersOffMarker(QByteArray()) == std::optional<QString>(keptOurs()));
+        CHECK(parseOthersOffMarker("vd") == std::optional<QString>(keptOurs()));
+        CHECK(parseOthersOffMarker(othersOffMarker(keptOurs())) ==
+              std::optional<QString>(keptOurs()));
+        CHECK(parseOthersOffMarker(othersOffMarker(path)) == std::optional<QString>(path));
+        CHECK(!parseOthersOffMarker("display:").has_value());
+        CHECK(!parseOthersOffMarker("display:a\nb").has_value());
+        CHECK(!parseOthersOffMarker("vd\n").has_value());
+        CHECK(!parseOthersOffMarker("garbage").has_value());
+        CHECK(!parseOthersOffMarker(QByteArray("display:") + QByteArray(600, 'a')).has_value());
+        CHECK(!parseOthersOffMarker(QByteArray("display:\xff\xfe")).has_value());
+
+        // One kept display at a time: the same one again changes nothing.
+        CHECK(keepStep(false, std::nullopt, path) == KeepStep::Apply);
+        CHECK(keepStep(true, path, path) == KeepStep::Already);
+        CHECK(keepStep(true, keptOurs(), path) == KeepStep::Refuse);
+        CHECK(keepStep(true, QStringLiteral("\\\\?\\other"), path) == KeepStep::Refuse);
+        CHECK(keepStep(true, std::nullopt, path) == KeepStep::Refuse);
+    }
+
+    SECTION("VirtualDisplay — after a crash, ours leaves the desktop only for its own stream");
+    // Marker on ours, the layout from before unreadable: Windows' extended
+    // layout lit ours up, and it is taken off the desktop.
+    CHECK(detachOursAfterRestore(true, false, true));
+    CHECK(detachOursAfterRestore(true, true, true));
+    CHECK(!detachOursAfterRestore(true, false, false));
+    CHECK(!detachOursAfterRestore(true, true, false));
+    // Marker on a real display: nothing about ours.
+    CHECK(!detachOursAfterRestore(false, false, true));
+    CHECK(!detachOursAfterRestore(false, true, true));
+    CHECK(!detachOursAfterRestore(false, false, false));
+
+    SECTION("VirtualDisplay — a real display's stream turns the others off only alone");
+    CHECK(screenOthersGoOff(Asker::Owner, true, false));
+    CHECK(!screenOthersGoOff(Asker::Owner, true, true));
+    CHECK(!screenOthersGoOff(Asker::Owner, false, false));
+    CHECK(!screenOthersGoOff(Asker::Guest, true, false));
+    CHECK(screenOthersComeBack(true, false));
+    CHECK(!screenOthersComeBack(true, true));
+    CHECK(!screenOthersComeBack(false, false));
+    {
+        const QString kept = QStringLiteral("\\\\?\\A");
+        CHECK(!launchBlockedByKeep(QString(), QStringLiteral("\\\\?\\B"), false));
+        CHECK(!launchBlockedByKeep(QString(), QString(), true));
+        CHECK(!launchBlockedByKeep(kept, kept, false));
+        CHECK(launchBlockedByKeep(kept, QStringLiteral("\\\\?\\B"), false));
+        CHECK(launchBlockedByKeep(kept, QString(), true));
+        CHECK(launchBlockedByKeep(kept, QString(), false));
+    }
+
+    SECTION("VirtualDisplay — an owner's card of a display turned off brings the others back");
+    {
+        const QString kept = QStringLiteral("\\\\?\\DISPLAY#AAA#1&kept#{e6}");
+        const QString dark = QStringLiteral("\\\\?\\DISPLAY#BBB#1&dark#{e6}");
+        // During the grace (or a crash's): no stream on the kept display, none
+        // launching, the card's display detached and last drawn lit.
+        CHECK(launchWhileKept(Asker::Owner, kept, QString(), dark, false) ==
+              KeptLaunch::RestoreThenLaunch);
+        // The kept display still streamed, or a stream still launching.
+        CHECK(launchWhileKept(Asker::Owner, kept, QString(), dark, true) == KeptLaunch::Refuse);
+        // A guest: as before (its 409).
+        CHECK(launchWhileKept(Asker::Guest, kept, QString(), dark, false) == KeptLaunch::Launch);
+        // A display truly unplugged, never seen lit: as before.
+        CHECK(launchWhileKept(Asker::Owner, kept, QString(), QString(), false) ==
+              KeptLaunch::Launch);
+        CHECK(launchWhileKept(Asker::Owner, kept, QString(), QStringLiteral("a\tb"), false) ==
+              KeptLaunch::Launch);
+        // The kept display itself, or any display still active: as before.
+        CHECK(launchWhileKept(Asker::Owner, kept, kept, QString(), false) == KeptLaunch::Launch);
+        CHECK(launchWhileKept(Asker::Owner, kept, dark, dark, false) == KeptLaunch::Launch);
+        // A dark card that names the kept display: nothing to bring back.
+        CHECK(launchWhileKept(Asker::Owner, kept, QString(), kept, false) == KeptLaunch::Launch);
+        // The others on: as before.
+        CHECK(launchWhileKept(Asker::Owner, QString(), QString(), dark, false) ==
+              KeptLaunch::Launch);
+        // Matched as written: another case is another path.
+        CHECK(launchWhileKept(Asker::Owner, kept, QString(), kept.toLower(), false) ==
+              KeptLaunch::RestoreThenLaunch);
+    }
+
+    SECTION("VirtualDisplay — a kept display's grace acts only on the layout it was armed on");
+    // Run out, nothing streamed: the others back.
+    CHECK(keptGraceEnd(3, 3, true, false, false) == KeptGraceEnd::Restore);
+    // A stream still launching: once more.
+    CHECK(keptGraceEnd(3, 3, true, false, true) == KeptGraceEnd::Again);
+    // Streamed again (a reload): nothing, its own end arms the next grace.
+    CHECK(keptGraceEnd(3, 3, true, true, false) == KeptGraceEnd::Nothing);
+    CHECK(keptGraceEnd(3, 3, true, true, true) == KeptGraceEnd::Nothing);
+    // Nothing kept any more (a /start brought them back already).
+    CHECK(keptGraceEnd(3, 3, false, false, false) == KeptGraceEnd::Nothing);
+    // An old timer after a newer KeepOnly or RestoreLayout: nothing at all.
+    CHECK(keptGraceEnd(3, 4, true, false, false) == KeptGraceEnd::Nothing);
+    CHECK(keptGraceEnd(3, 5, true, false, true) == KeptGraceEnd::Nothing);
+
+    SECTION("VirtualDisplay — ExclusiveWanted state round-trip and validation");
+    {
+        const ExclusiveWanted empty;
+        const QByteArray json = toJson(empty);
+        CHECK_EQ(QString::fromUtf8(json), QStringLiteral("{}"));
+        const auto parsed = parseExclusiveWanted(json);
+        CHECK(parsed.has_value());
+        if (parsed) CHECK(*parsed == empty);
+
+        const ExclusiveWanted populated{2560, 1440, 120000, true, true};
+        const auto roundTrip = parseExclusiveWanted(toJson(populated));
+        CHECK(roundTrip.has_value());
+        if (roundTrip) CHECK(*roundTrip == populated);
+
+        QString parseErr;
+        CHECK(!parseExclusiveWanted("not json", &parseErr).has_value());
+        CHECK(!parseErr.isEmpty());
+        CHECK(!parseExclusiveWanted("[]", &parseErr).has_value());
+        CHECK(!parseExclusiveWanted("{\"width\":-1}", &parseErr).has_value());
+        CHECK(!parseExclusiveWanted("{\"width\":1920.5}", &parseErr).has_value());
+        CHECK(!parseExclusiveWanted("{\"width\":\"1920\"}", &parseErr).has_value());
+        CHECK(!parseExclusiveWanted("{\"mode_pending\":\"yes\"}", &parseErr).has_value());
+    }
+
+    SECTION("VirtualDisplay — guard enforcement predicates");
+    const QString ours = QStringLiteral("\\\\?\\DISPLAY#MTT1337#1&UID256");
+    const QString other = QStringLiteral("\\\\?\\DISPLAY#GSM5B7F#4&UID4123");
+    CHECK(hasOtherActiveDisplays({ours, other}, ours));
+    CHECK(hasOtherActiveDisplays({ours.toLower(), other}, ours));
+    CHECK(!hasOtherActiveDisplays({ours}, ours));
+    CHECK(!hasOtherActiveDisplays({other}, ours));
+    CHECK(!hasOtherActiveDisplays({}, ours));
+    CHECK(!hasOtherActiveDisplays({other}, QString()));
+
+    CHECK(shouldGuardEnforce(true, true, true, false));
+    CHECK(shouldGuardEnforce(true, true, false, true));
+    CHECK(shouldGuardEnforce(true, true, true, true));
+    CHECK(!shouldGuardEnforce(true, true, false, false));
+    CHECK(!shouldGuardEnforce(true, false, true, true));
+    CHECK(!shouldGuardEnforce(false, true, true, true));
+
+    CHECK_EQ(guardPollIntervalMs(true, true), 250);
+    CHECK_EQ(guardPollIntervalMs(true, false), 500);
+    CHECK_EQ(guardPollIntervalMs(false, false), 1000);
 }

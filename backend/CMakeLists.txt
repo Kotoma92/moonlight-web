@@ -174,6 +174,26 @@ find_package(Git REQUIRED)
 function(mw_apply_patch dir patch)
     cmake_parse_arguments(PARSE_ARGV 2 ARG "" "REQUIRED_BY" "")
     set(patches "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches")
+    # The checks below mean something only in the submodule's own repository. A
+    # submodule never checked out is a plain folder inside ours: git then reads the
+    # patch's paths from our root, ignores them all as outside the folder, and
+    # "--reverse --check" passes on nothing, so the patch is taken as applied and
+    # the build fails much later, at a call the patch was there to add.
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${dir}" rev-parse --show-toplevel
+                    RESULT_VARIABLE no_repo OUTPUT_VARIABLE top ERROR_QUIET
+                    OUTPUT_STRIP_TRAILING_WHITESPACE)
+    file(REAL_PATH "${dir}" want)
+    if(no_repo EQUAL 0)
+        file(REAL_PATH "${top}" top)
+    endif()
+    file(GLOB sub_entries "${dir}/*")
+    if((no_repo EQUAL 0 AND NOT top STREQUAL want) OR NOT sub_entries)
+        file(RELATIVE_PATH sub "${CMAKE_CURRENT_SOURCE_DIR}" "${dir}")
+        message(FATAL_ERROR "${dir} is not a checked-out submodule, so ${patch} cannot be "
+                            "applied to it. Check the submodules out, then configure again:\n"
+                            "  git -C \"${CMAKE_CURRENT_SOURCE_DIR}\" submodule update --init "
+                            "--recursive \"${sub}\"")
+    endif()
     foreach(in_tree IN ITEMS ${ARG_REQUIRED_BY} ${patch})
         execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${dir}" apply --reverse --check
                                 "${patches}/${in_tree}"
@@ -186,7 +206,13 @@ function(mw_apply_patch dir patch)
                     RESULT_VARIABLE failed ERROR_VARIABLE why)
     if(NOT failed EQUAL 0)
         message(FATAL_ERROR "${patch} does not apply to ${dir}: ${why}"
-                            "(the submodule moved: refresh the patch)")
+                            "Either the submodule moved (refresh the patch), or this tree "
+                            "holds an earlier version of one of our patches. For the second, "
+                            "put the submodule's files back and configure again. This drops "
+                            "every change made in that folder; a file one of our patches added "
+                            "stays there as untracked and must be deleted too:\n"
+                            "  git -C \"${dir}\" checkout -- .\n"
+                            "  git -C \"${dir}\" status --short")
     endif()
     message(STATUS "applied ${patch}")
 endfunction()
@@ -239,12 +265,28 @@ endif()
 # authenticated Binding request. A connection asks for it through
 # rtc::Configuration::enableIceTcpPassive, the second patch; the server does
 # when the owner sets ice_tcp_passive. docs/design/ice-tcp-passive.md
-mw_apply_patch("${MW_LIBJUICE_DIR}" libjuice-ice-tcp-passive.patch)
+mw_apply_patch("${MW_LIBJUICE_DIR}" libjuice-ice-tcp-passive.patch
+               REQUIRED_BY libjuice-ice-mux.patch)
 mw_apply_patch("${CMAKE_CURRENT_SOURCE_DIR}/third_party/libdatachannel"
-               libdatachannel-ice-tcp-passive.patch)
+               libdatachannel-ice-tcp-passive.patch
+               REQUIRED_BY libdatachannel-ice-mux.patch)
 # A datagram longer than libjuice's read buffer: Windows reports it as an error,
 # other systems cut it short. With this one libjuice drops it there too.
 mw_apply_patch("${MW_LIBJUICE_DIR}" libjuice-udp-long-datagram.patch)
+# Every stream on the same UDP ports, each in its own worker process: an agent
+# can send on sockets another process holds and reads, and take its datagrams
+# from a feed socket, each behind a header naming where it came from and which
+# socket it came in on (juice_set_shared_sockets). One pair per peer address and
+# socket, the first socket preferred. Nothing changes for an agent that is given
+# no such sockets. It rewrites lines of the patch above, hence REQUIRED_BY there.
+mw_apply_patch("${MW_LIBJUICE_DIR}" libjuice-ice-mux.patch)
+# And the way to it through libdatachannel: rtc::Configuration::iceSharedSockets
+# gives a PeerConnection's agent such sockets, with ICE credentials of its own.
+mw_apply_patch("${CMAKE_CURRENT_SOURCE_DIR}/third_party/libdatachannel"
+               libdatachannel-ice-mux.patch)
+# No socket or pipe of libjuice passes to a process the program starts: created closed at exec,
+# or not inheritable on Windows. Applied last: it touches lines the passive TCP wrote.
+mw_apply_patch("${MW_LIBJUICE_DIR}" libjuice-no-inherit.patch)
 
 # libdatachannel (WebRTC DataChannel + media). Match the previous .bat flags.
 set(NO_WEBSOCKET ON  CACHE BOOL "" FORCE)
@@ -263,6 +305,9 @@ set(UPNPC_BUILD_STATIC ON  CACHE BOOL "" FORCE)
 set(UPNPC_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(UPNPC_BUILD_TESTS  OFF CACHE BOOL "" FORCE)
 set(UPNPC_BUILD_SAMPLE OFF CACHE BOOL "" FORCE)
+# No socket of miniupnpc passes to a process the program starts either. Its sockets are opened
+# when a stream asks the router for a hole, so as a worker starts.
+mw_apply_patch("${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniupnp" miniupnpc-no-inherit.patch)
 add_subdirectory(third_party/miniupnp/miniupnpc miniupnpc-build)
 
 # miniupnpc ships flat headers in include/, but our code includes them as
@@ -301,50 +346,91 @@ add_executable(mw-server
     src/server/Provisioning.cpp
     src/server/ConnectionGuard.cpp
     src/server/HostKeyVault.cpp
+    src/server/OwnerHandoff.cpp
     src/server/HttpServer.cpp
     src/server/ControlChannel.cpp
     src/server/LocalChannel.cpp
+    src/server/LocalRequest.cpp
     src/server/ControlTunnel.cpp
+    src/server/InternetAccessOff.cpp
     src/server/HttpParser.cpp
     src/server/RequestGuard.cpp
+    src/server/LanHttp.cpp
+    src/server/LanHttpPairing.cpp
+    src/server/ConnectionHistory.cpp
     src/server/CertManager.cpp
     src/server/StaticFileHandler.cpp
     src/server/HomeScreenShell.cpp
+    src/server/AppLinks.cpp
     src/server/RestRouter.cpp
     src/server/ShareManager.cpp
+    src/server/GuestProfile.cpp
+    src/server/BoothPin.cpp
+    src/server/BoothGate.cpp
     src/server/OwnerProof.cpp
     src/server/SessionPool.cpp
+    src/server/ServerRestart.cpp
+    src/server/SharedPortsRestart.cpp
+    src/server/StreamOwner.cpp
     src/server/routes/AuthRoutes.cpp
     src/server/routes/AuthStatusRoute.cpp
     src/server/routes/HostKeyRoute.cpp
+    src/server/routes/LaunchGate.cpp
     src/server/routes/PinProofRoutes.cpp
     src/server/routes/HostRoutes.cpp
     src/server/routes/HostAppRoutes.cpp
+    src/server/routes/AppLinkRoutes.cpp
     src/server/HostAppImage.cpp
     src/server/HostAppLauncher.cpp
     src/server/LauncherDetect.cpp
     src/server/routes/ShareRoutes.cpp
+    src/server/routes/BoothRoutes.cpp
     src/server/routes/SystemRoutes.cpp
     src/server/routes/LogRoutes.cpp
+    src/server/routes/ErrorRoutes.cpp
+    src/server/ErrorReports.cpp
+    src/server/Feedback.cpp
+    src/server/routes/FeedbackRoutes.cpp
     src/server/routes/PairRequestRoutes.cpp
+    src/server/routes/LanHttpRoutes.cpp
+    src/server/HouseLink.cpp
     src/server/PhonePairing.cpp
     src/server/LogArchive.cpp
     src/server/LogScrubber.cpp
+    src/server/ClientLogLines.cpp
     src/common/Logger.cpp
+    src/common/PrivilegedPlace.cpp
     src/common/RunFlags.cpp
     src/common/ZipWriter.cpp
     src/common/CrashHandler.cpp
     src/common/DesktopSession.cpp
     src/common/LoopbackKey.cpp
     src/common/Edition.cpp
+    src/common/OwnerAccount.cpp
     src/common/LinuxCapabilities.cpp
     src/common/RendezvousId.cpp
     src/common/InheritedEnvironment.cpp
+    # A child of the server gets its standard channels and nothing else.
+    src/common/ChildStdio.cpp
+    # A stop by signal quits as the quit route does (Unix), and no worker starts after it.
+    src/common/QuitSignals.cpp
     src/network/RendezvousClient.cpp
     src/network/AddressRace.cpp
     src/network/UPNPClient.cpp
     src/network/LinkAddresses.cpp
     src/network/RouterPortCore.cpp
+    src/network/RouterHoles.cpp
+    src/network/SocketTables.cpp
+    src/network/PortIdentity.cpp
+    src/network/IceMuxCore.cpp
+    src/network/IceMux.cpp
+    src/network/IceMuxTcpCore.cpp
+    src/network/IceMuxTcp.cpp
+    src/network/IceMuxPorts.cpp
+    src/network/Tcp443Guard.cpp
+    src/network/Tcp443Demand.cpp
+    src/network/AllowedPorts.cpp
+    src/network/Tcp443Probe.cpp
     src/network/RouterPortAllocator.cpp
     src/network/StunClient.cpp
     src/network/InternetAccessManager.cpp
@@ -404,12 +490,15 @@ add_executable(mw-server
     # Its wheels kept between two streams, from one worker to the next.
     src/streaming/HidParkedJson.cpp
     src/streaming/HidParkingTransfer.cpp
+    src/streaming/IceMuxClient.cpp
+    src/streaming/IceMuxHandles.cpp
     src/streaming/FeedInfo.cpp
     src/streaming/FeedPublisher.cpp
     src/streaming/FeedSubscriber.cpp
     src/streaming/SharedFeed.cpp
     src/streaming/NativeBench.cpp
     src/streaming/ClipboardBridge.cpp
+    src/streaming/ClipboardSensitivity.cpp
     src/streaming/HostAudioSink.cpp
     # The viewer's microphone, played into this machine's virtual one; its OS
     # backend (MicOutput*.cpp) is chosen below.
@@ -518,6 +607,12 @@ endif()
 # into a PipeWire virtual source, libpipewire opened with dlopen — headers only
 # here, as for the native host, so a machine without it still starts. Without
 # the headers the build carries the stub, which says why.
+# The installer's request that the running server quit, and the child the
+# self-update starts and never ends (server/QuitServer.h, common/OwnedChild.h).
+if(WIN32)
+    target_sources(mw-server PRIVATE src/server/QuitServer.cpp src/common/OwnedChild.cpp)
+endif()
+
 if(WIN32)
     target_sources(mw-server PRIVATE src/streaming/MicOutputWindows.cpp)
 elseif(UNIX AND NOT APPLE)
@@ -657,8 +752,9 @@ if(WIN32)
     # setupapi + newdev + cfgmgr32: the virtual display's and the virtual HID's
     # device nodes, created and removed by the --vdisplay-apply and --vhid-apply
     # helpers (VirtualDisplayApply.cpp, VirtualHidApply.cpp).
-    # advapi32 + shell32: the LocalSystem launcher service — the SCM, the pipe
-    # DACLs and the console user's AppData (WorkerService.cpp).
+    # advapi32 + shell32: the LocalSystem launcher service — the SCM and the
+    # pipe DACLs (WorkerService.cpp) — and the host-data directories' DACLs
+    # (PrivilegedPlace.cpp).
     # wintrust: the update installer's Authenticode check (UpdateApply.cpp).
     target_link_libraries(mw-server PRIVATE ws2_32 winmm Bcrypt Crypt32 iphlpapi Dbghelp avrt
                                             wtsapi32 userenv taskschd ole32 oleaut32
@@ -666,6 +762,8 @@ if(WIN32)
                                             # version: the apps' names in Stream audio from
                                             # (AudioApps.cpp, GetFileVersionInfo).
                                             version)
+    # The update installer's Authenticode reads (WinVerifyTrust): Windows only.
+    target_sources(mw-server PRIVATE src/network/Authenticode.cpp)
     # OpenSSL is linked dynamically (import libs) — ship the DLLs next to the exe.
     file(GLOB _mw_ssl_dlls "${_mw_ssl}/lib/${_mw_ssl_arch}/*-3-${_mw_ssl_arch}.dll")
     foreach(_dll ${_mw_ssl_dlls})
@@ -697,11 +795,19 @@ endif()
 # execs MoonlightWeb next to it; the packages point /usr/bin/moonlightweb, the
 # .desktop entry and the systemd unit at it, and their postinst runs setcap on
 # it. Links libc only, on purpose.
+#
+# moonlightweb-kms holds CAP_SYS_ADMIN instead of anything else: the kernel
+# hands a framebuffer's buffers only to a process with it, and the stream
+# worker asks this one for them (native-host/src/capture/linux/
+# KmsHelperProtocol.h). Links libc only and talks to the kernel by its own
+# ioctls; the packages' postinst sets its capability.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     enable_language(C)
     add_executable(moonlightweb-launch packaging/linux/moonlightweb-launch.c)
     target_compile_options(moonlightweb-launch PRIVATE -Wall -Wextra)
     target_compile_definitions(moonlightweb-launch PRIVATE MW_LAUNCH_TARGET="${MW_APP_NAME}")
+    add_executable(moonlightweb-kms packaging/linux/moonlightweb-kms.c)
+    target_compile_options(moonlightweb-kms PRIVATE -Wall -Wextra)
 endif()
 
 # ── Debug symbols in Release (for crash minidump symbolization) ─────────────
@@ -752,8 +858,13 @@ if(MW_BUILD_TESTS)
         tests/security_main.cpp
         tests/test_connection_guard.cpp
         tests/test_request_guard.cpp
+        # Plain HTTP for the listed TVs (#42): who, under which name, which routes.
+        tests/test_lan_http.cpp
         tests/test_api_csrf.cpp
         tests/test_share_manager.cpp
+        tests/test_booth_pin.cpp
+        tests/test_booth_routes.cpp
+        tests/test_booth_gate.cpp
         # The guard on the ViGEmBus install notice: header-only pure logic, so
         # it verifies here without a driver, a network or the native module.
         tests/test_gamepad_driver.cpp
@@ -777,10 +888,27 @@ if(MW_BUILD_TESTS)
         src/server/ConnectionGuard.cpp
         src/server/HttpParser.cpp
         src/server/RequestGuard.cpp
+        src/server/LanHttp.cpp
+        # What the host's own sockets serve a home-screen icon, which a TV on
+        # plain HTTP never gets (test_lan_http.cpp), and the links it names.
+        src/server/HomeScreenShell.cpp
+        src/server/AppLinks.cpp
         # Session sharing: the link/PIN state machine is pure Qt Core logic on
         # purpose, so the credentials guarding a shareable link are verified on
         # every platform like the rest of the security units.
         src/server/ShareManager.cpp
+        # A booth's stream PINs: when one changes, and the buckets every try is
+        # held to (issue #68). Pure Qt Core, like the share links.
+        src/server/BoothPin.cpp
+        # And the routes around them, driven through the router as the server
+        # registers them.
+        src/server/routes/BoothRoutes.cpp
+        # The quitting state its join refuses on (common/QuitSignals.h).
+        src/common/QuitSignals.cpp
+        # Who may end, replace or join someone else's stream there.
+        src/server/BoothGate.cpp
+        src/server/RestRouter.cpp
+        src/server/StreamOwner.cpp
         # MW-BIND-v1: the fingerprint binding that keeps a relaying introduction
         # server out of the middle of a stream. Pulls OpenSSL in (ECDSA P-256),
         # unlike the units above — worth it: this is the check that decides
@@ -798,6 +926,7 @@ if(MW_BUILD_TESTS)
         tests/test_pin_binding.cpp
         src/common/PinBinding.cpp
         src/common/Logger.cpp
+        src/common/PrivilegedPlace.cpp
     )
     set_target_properties(mw-security-tests PROPERTIES AUTOMOC ON)
     target_include_directories(mw-security-tests PRIVATE src tests)
@@ -806,8 +935,10 @@ if(MW_BUILD_TESTS)
         MW_INSTALLER_DRIVERS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/installer/drivers")
     target_link_libraries(mw-security-tests PRIVATE Qt6::Core Qt6::Network OpenSSL::Crypto)
     if(WIN32)
-        # DriverPackage.cpp's catalog signer check (CryptQueryObject).
-        target_link_libraries(mw-security-tests PRIVATE Crypt32)
+        # DriverPackage.cpp's catalog signer check (CryptQueryObject), and the
+        # update helper's Authenticode reads (Authenticode.cpp, WinVerifyTrust).
+        target_sources(mw-security-tests PRIVATE src/network/Authenticode.cpp)
+        target_link_libraries(mw-security-tests PRIVATE Crypt32 wintrust)
     endif()
     add_test(NAME security-tnr COMMAND mw-security-tests)
 endif()

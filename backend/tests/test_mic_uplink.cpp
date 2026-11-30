@@ -18,7 +18,54 @@
 
 #include "test_framework.h"
 
+#include <atomic>
+#include <memory>
+#include <string>
 #include <vector>
+
+namespace {
+
+// A device that plays nothing: it says when it was opened and closed, and
+// pulls what the ring holds when the test asks, as a sound card's thread would.
+struct FakeOutput : mw::mic::IMicOutput
+{
+    struct Log
+    {
+        std::atomic<int> started{0};
+        std::atomic<int> stopped{0};
+        mw::mic::JitterRing* ring = nullptr;
+    };
+    explicit FakeOutput(std::shared_ptr<Log> log)
+        : m_Log(std::move(log))
+    {}
+    bool start(mw::mic::JitterRing& ring, std::string&) override
+    {
+        m_Log->ring = &ring;
+        ++m_Log->started;
+        return true;
+    }
+    void stop() override
+    {
+        if (m_Log->ring) ++m_Log->stopped;
+        m_Log->ring = nullptr;
+    }
+    std::string deviceName() const override { return "fake"; }
+    std::shared_ptr<Log> m_Log;
+};
+
+// One frame of the WebSocket transport: 16-bit PCM, 480 samples of a tone.
+std::vector<uint8_t> pcmFrame(uint16_t sequence)
+{
+    std::vector<uint8_t> f = {0x4D, 2, uint8_t(sequence >> 8), uint8_t(sequence & 0xFF)};
+    for (int i = 0; i < 480; ++i) {
+        const int16_t v = (i % 2) ? 8000 : -8000;
+        f.push_back(uint8_t(v & 0xFF));
+        f.push_back(uint8_t((v >> 8) & 0xFF));
+    }
+    return f;
+}
+
+} // namespace
 
 namespace {
 
@@ -178,13 +225,121 @@ void run_mic_uplink_tests()
 
     SECTION("MicUplink — the session's gate");
     {
-        CHECK(MicUplink::refusal(true, true).empty());
+        CHECK(MicUplink::refusal(true, true, true).empty());
         // A remote host would never hear it, whoever asks.
-        CHECK(!MicUplink::refusal(false, true).empty());
-        CHECK(!MicUplink::refusal(false, false).empty());
+        CHECK(!MicUplink::refusal(false, true, true).empty());
+        CHECK(!MicUplink::refusal(false, false, true).empty());
         // An invited player never sends one, even to this machine.
-        CHECK(!MicUplink::refusal(true, false).empty());
-        CHECK(MicUplink::refusal(true, false) != MicUplink::refusal(false, true));
+        CHECK(!MicUplink::refusal(true, false, true).empty());
+        CHECK(MicUplink::refusal(true, false, true) != MicUplink::refusal(false, true, true));
+        // The administrator refused them all (issue #69): the owner on this
+        // machine too, and said as the host's own reason, not as another one.
+        CHECK(!MicUplink::refusal(true, true, false).empty());
+        CHECK(MicUplink::refusal(true, true, false) != MicUplink::refusal(false, true, true));
+        CHECK(MicUplink::refusal(true, true, false) != MicUplink::refusal(true, false, true));
+        CHECK(MicUplink::refusal(false, false, false) == MicUplink::refusal(true, true, false));
+    }
+
+    SECTION("MicUplink — refused under a running stream (issue #69)");
+    {
+        auto log = std::make_shared<FakeOutput::Log>();
+        auto mic = std::make_shared<MicUplink>(
+            "", [log](const std::string&) { return std::make_unique<FakeOutput>(log); });
+        std::string told;
+        int toldCount = 0;
+        mic->setOnRevoked([&](const std::string& why) {
+            told = why;
+            ++toldCount;
+        });
+        std::string why;
+        CHECK(mic->start(why));
+        CHECK_EQ(log->started.load(), 1);
+
+        // Granted: what arrives is played.
+        auto f = pcmFrame(1);
+        mic->onSocketFrame(f.data(), f.size());
+        mw::mic::JitterRing* ring = log->ring;
+        CHECK(ring != nullptr);
+        const uint64_t before = ring ? ring->stats().pushed : 0;
+        CHECK_EQ(before, 480u);
+
+        // The administrator refuses: the device closes, the relay is told, once.
+        CHECK_EQ(MicUplink::revokeAll(MicUplink::kRefusedByHost), 1);
+        CHECK(mic->revoked());
+        CHECK_EQ(log->stopped.load(), 1);
+        CHECK_EQ(toldCount, 1);
+        CHECK(told == MicUplink::kRefusedByHost);
+
+        // A modified page keeps sending: nothing reaches the ring, on either road.
+        for (uint16_t seq = 2; seq < 50; ++seq) {
+            auto g = pcmFrame(seq);
+            mic->onSocketFrame(g.data(), g.size());
+        }
+        const uint8_t rtp[] = {0x80, 111, 0x00, 0x02, 0, 0, 0, 0, 0, 0, 0, 1, 0xF8, 0xFF, 0xFE};
+        for (int i = 0; i < 20; ++i)
+            mic->onPacket(rtp, sizeof rtp);
+        CHECK(ring != nullptr && ring->stats().pushed == before);
+        CHECK(log->ring == nullptr);
+
+        // Asked again: nothing more, and no second message to the page.
+        CHECK_EQ(MicUplink::revokeAll(MicUplink::kRefusedByHost), 0);
+        mic->revoke("again");
+        CHECK_EQ(toldCount, 1);
+        CHECK_EQ(log->stopped.load(), 1);
+        // A revoked one does not open again.
+        CHECK(!mic->start(why));
+        CHECK(why == MicUplink::kRefusedByHost);
+        CHECK_EQ(log->started.load(), 1);
+    }
+
+    SECTION("MicUplink — the host's word is a state, not an event");
+    {
+        auto log = std::make_shared<FakeOutput::Log>();
+        const auto fake = [log](const std::string&) { return std::make_unique<FakeOutput>(log); };
+        std::vector<bool> told;
+        MicUplink::setHostStateElsewhere([&](bool allowed) { told.push_back(allowed); });
+
+        // Started before the refusal: revoked by it.
+        auto before = std::make_shared<MicUplink>("", fake);
+        std::string why;
+        CHECK(before->start(why));
+        MicUplink::refuseAllByHost();
+        CHECK(!MicUplink::hostAllows());
+        CHECK(before->revoked());
+        CHECK(told.size() == 1 && told[0] == false);
+
+        // Started after it (the /start passed before the refusal, the
+        // microphone opens after): refused all the same, no device opened.
+        const int opened = log->started.load();
+        auto after = std::make_shared<MicUplink>("", fake);
+        CHECK(!after->start(why));
+        CHECK(why == MicUplink::kRefusedByHost);
+        CHECK_EQ(log->started.load(), opened);
+        // Nor is anything read by one that would have been started.
+        auto f = pcmFrame(1);
+        after->onSocketFrame(f.data(), f.size());
+
+        // A worker joining the pool after the refusal is given the state, and
+        // starts nothing (what StreamWorkerMain does with micAllowed).
+        MicUplink::applyHostState(false);
+        auto inWorker = std::make_shared<MicUplink>("", fake);
+        CHECK(!inWorker->start(why));
+
+        // Allowed again: a NEW stream gets one; the revoked one stays revoked.
+        MicUplink::allowAllByHost();
+        CHECK(MicUplink::hostAllows());
+        CHECK(told.size() == 2 && told[1] == true);
+        CHECK(!before->start(why));
+        CHECK(before->revoked());
+        auto fresh = std::make_shared<MicUplink>("", fake);
+        CHECK(fresh->start(why));
+        CHECK_EQ(log->started.load(), opened + 1);
+        fresh->stop();
+
+        MicUplink::setHostStateElsewhere(nullptr);
+        MicUplink::refuseAllByHost();
+        CHECK(told.size() == 2);
+        MicUplink::applyHostState(true); // as the other sections expect it
     }
 
     SECTION("MicCable — the cables Windows may play into, in order");

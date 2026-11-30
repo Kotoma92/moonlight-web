@@ -22,6 +22,7 @@
 #include <QLocale>
 #include <QPair>
 #include <QString>
+#include <QStringList>
 
 #include "server/StreamActivity.h"
 
@@ -67,12 +68,59 @@ public:
     /// waits a little too long is the cheaper of the two mistakes.
     static bool windowsShows(bool callSucceeded, int state);
 
+    /// Do not disturb, as the quiet-hours profile Windows publishes for its
+    /// shell (A137). Under it SHQueryUserNotificationState still answers
+    /// "accepts notifications", and the shell even reports the balloon it
+    /// swallows as shown (NIN_BALLOONSHOW, seen on the N95): this profile is the
+    /// one place it shows.
+    enum class QuietHours
+    {
+        Off,
+        On,
+        Unknown
+    };
+
+    /// The profile is a 4-byte number: 0 nothing held back, 1 priority only,
+    /// 2 alarms only — a tray balloon is neither, so both hold it. Only a read
+    /// that succeeded with exactly 4 bytes is believed. A failed read, any other
+    /// size and a profile this code has never heard of are Unknown, which leaves
+    /// the notice to windowsShows() alone, as before this was read.
+    static QuietHours quietHours(bool readSucceeded, quint32 size, quint32 profile);
+
     /// A device's name is cut to this many characters (an ellipsis follows).
     static constexpr int kMaxNameLength = 48;
 
     /// What a viewer is called in a notice and in the menu: their device's own
-    /// name, cleaned (see the .cpp), "This computer" for this machine's browser.
+    /// name, cleaned (see the .cpp), "This computer" for this machine's browser,
+    /// and a TV on plain HTTP whose name says only its address
+    /// (LanHttp::namesOnlyAddress) by that address.
     static QString nameOf(const StreamViewer& v);
+
+    /// Characters of a name in the tray's menu (issue #42): fewer than a
+    /// notice's, the menu being narrow.
+    static constexpr int kMaxMenuNameLength = 32;
+
+    /// Who a line of the tray stands for: nameOf(), cut to kMaxMenuNameLength,
+    /// with the address the server gave in brackets ("Living room TV
+    /// (192.168.1.50)", "Bruno (Internet)"), but a TV known by its address
+    /// alone just once ("192.168.1.174").
+    static QString whoOf(const StreamViewer& v);
+
+    /// A line of the tray's menu, every "&" doubled, which Qt would otherwise
+    /// read as a shortcut: "Disconnect " + whoOf(), and for a TV on plain HTTP
+    /// "Disconnect <name> (plain HTTP)", with its address before "plain HTTP"
+    /// when @p nameShared (another TV in the menu has the same name).
+    static QString disconnectLabel(const StreamViewer& v, bool nameShared = false);
+
+    /// The menu's lines for @p viewers, in their order: disconnectLabel() of
+    /// each, telling apart TVs that share a name.
+    static QStringList disconnectLabels(const QList<StreamViewer>& viewers);
+
+    /// The tray's tooltip: @p product, "Streaming (n)" while anyone is, and a
+    /// security notice naming the TVs on plain HTTP. Never past the 127
+    /// characters Windows keeps: the names go first, then the addresses, then
+    /// all but their count.
+    static QString tooltip(const QString& product, const QList<StreamViewer>& viewers);
 
     /// One recent viewer: the first time this process saw them arrive, and the
     /// last time they left (invalid while they are still watching).
@@ -97,6 +145,12 @@ public:
     /// recent list, and — when @p announce, the owner's "tell me" switch — the
     /// queue of notices.
     Changes observe(const QList<StreamViewer>& viewers, const QDateTime& now, bool announce);
+
+    /// A TV on plain HTTP let in for a short while by a paired device (issue
+    /// #42): told once, for information, through the same queue as the rest,
+    /// whatever the "tell me" switch says (as for a TV that starts to stream).
+    /// @p id tells one from another; the text is said as it is given.
+    void queueLetIn(const QString& id, const QString& text);
 
     /// A notice is waiting and the gap since the last one has passed: the caller
     /// asks Windows, then calls take() if it would show it, hold() if not.
@@ -133,6 +187,8 @@ private:
         QDateTime to;             // invalid while they are still watching
         bool arrivalTold = false; // only the departure is left to tell
         bool held = false;        // Windows made it wait at least once
+        bool plainHttp = false;   // a TV on plain HTTP: a security notice
+        QString letIn;            // a TV let in for a short while: this, as it is
     };
 
     void queueArrival(const StreamViewer& v, const QDateTime& now);

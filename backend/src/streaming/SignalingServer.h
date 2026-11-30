@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include "network/RouterPortPools.h"
 #include "server/NetClassify.h"
 
 #include <QObject>
@@ -90,11 +89,6 @@ public:
     /// it; the router forwards the preset external port to it. Defaults to the
     /// base for the single-stream path.
     void setMediaPort(quint16 port) { m_MediaPort = port; }
-    /// Base UDP port for WebRTC media streams (default: mw::routerports::kMediaBasePort).
-    void setMediaBasePort(quint16 port = mw::routerports::kMediaBasePort)
-    {
-        m_MediaBasePort = port;
-    }
 
     /// Enable/disable ICE-TCP candidates.
     /// When true, ICE-TCP is enabled (UDP + TCP candidates).
@@ -112,6 +106,10 @@ public:
     /// auto fallback chain can try the next transport.
     /// In explicit mode (allow=true, default): iceTimedOut → startWsFallback().
     void setAllowWsFallback(bool allow) { m_AllowWsFallback = allow; }
+    /// A TV on plain HTTP (issue #42): its input travels on its stream's data
+    /// channel only. No WebSocket fallback is started, and none of its input
+    /// is taken from this socket, whatever else is set.
+    void setPlainHttp(bool on) { m_PlainHttp = on; }
 
 signals:
     void clientConnected();
@@ -172,6 +170,7 @@ private:
 
     bool m_WsFallbackActive = false;
     bool m_AllowWsFallback = true; ///< Default: WS fallback allowed. Auto mode sets false.
+    bool m_PlainHttp = false;      ///< See setPlainHttp.
     bool m_ShimConnected = false;  ///< media engine signals connected for fallback
 
     /// ── Members ─────────────────────────────────────────────────────────────
@@ -229,6 +228,21 @@ public:
         m_UpnpExternalPort = externalPort;
     }
 
+    /// Counted on the server's shared ports and on a socket of its own after
+    /// all (streaming/MuxRefuse.h): the server's answer for this socket's own
+    /// hole is on its way. A browser that connects before it waits for it at
+    /// most kLateHoleWaitMs, then the connection goes on without a hole (STUN
+    /// only), as when the router never answers; a later answer is for the
+    /// next connection.
+    void awaitHole(bool awaited) { m_HoleAwaited = awaited; }
+
+    /// That answer (port 0: no hole), which ends a wait for it.
+    void lateHole(const QString& publicIp, uint16_t externalPort);
+
+    /// How long a connection waits for that answer (Security Review: enough
+    /// for one round trip to the router, never the 42 s of one that hangs).
+    static constexpr int kLateHoleWaitMs = 2000;
+
     /// Where the streaming client actually sits, classified from the browser's
     /// own address by whoever accepted the /start request.
     ///
@@ -282,10 +296,9 @@ private:
     /// Internet mode. A router mapping pins the socket to the media port the
     /// router forwards to, and the relay rewrites host candidates to the
     /// public address.
-    static rtc::Configuration
-    buildIceConfig(bool isInternet, bool mapped, uint16_t mediaPort, const QString& stunServerUrl,
-                   bool forceIceTcp = false, bool iceTcpPassive = false,
-                   uint16_t mediaBasePort = mw::routerports::kMediaBasePort);
+    static rtc::Configuration buildIceConfig(bool isInternet, bool mapped, uint16_t mediaPort,
+                                             const QString& stunServerUrl, bool forceIceTcp = false,
+                                             bool iceTcpPassive = false);
 
     // ── MW-BIND-v1 state ───────────────────────────────────────────────────
     /// Sign the pending SDP offer and hand it to the browser. Called once the
@@ -315,10 +328,24 @@ private:
     /// concurrent workers off each other's port; slot 0 takes 48550. See
     /// setMediaPort() and mw::routerports::kMediaBasePort.
     quint16 m_MediaPort = 48550;
-    quint16 m_MediaBasePort = mw::routerports::kMediaBasePort;
     NetClassify::Kind m_ClientKind = NetClassify::Kind::Public; // see setClientKind
     bool m_ClientSameNetwork = false;                           // see setClientSameNetwork
     /// The router hole, as handed down by the parent. See setPresetMapping().
     uint16_t m_UpnpExternalPort = 0;
     QString m_UpnpPublicIP;
+
+    /// The rest of a browser's arrival: its ICE configuration, then the
+    /// PeerConnection. Run at once, or once this socket's own hole has come or
+    /// the wait for it is over (awaitHole); nothing if the browser has gone.
+    void beginIce(bool isInternet, bool clientIsLocal);
+    /// See awaitHole. A wait belongs to one arrival (m_IceWait); a browser
+    /// that comes again starts its own.
+    bool m_HoleAwaited = false;
+    struct IceWait
+    {
+        quint64 generation = 0;
+        bool pending = false;
+        bool isInternet = false;
+        bool clientIsLocal = false;
+    } m_IceWait;
 };

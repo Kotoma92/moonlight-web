@@ -18,9 +18,11 @@
 #pragma once
 
 #include <QObject>
+#include <QDeadlineTimer>
 #include <QHash>
 #include <QMap>
 #include <QSet>
+#include <algorithm>
 #include <functional>
 #include <optional>
 #include <QDateTime>
@@ -28,9 +30,56 @@
 #include <QString>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QTimer>
 
 class QTimer;
 struct HttpRequest;
+
+/// How a session came to be: set by the server where the session is made,
+/// never read from a request, never changed afterwards, kept in sessions.json
+/// (security review, 20/11). It decides one thing only: whether the session
+/// may let a TV in for a short while (AuthManager::mayLetInShortly), which the
+/// ways a person of the house signs in by may (kShortApproverOrigins), and
+/// every other way may not, an unknown one or one added later included.
+enum class SessionOrigin
+{
+    Unknown,     ///< absent or unreadable in the file: a session from before this was kept
+    Certificate, ///< /api/auth/validate with a client certificate
+    Pin,         ///< /api/auth/validate with this machine's PIN
+    PinProof,    ///< MW-PIN-v1, the PIN proven without sending it (/api/auth/pin/finish)
+    Qr,          ///< MW-PAIR-v1, a phone's QR code approved by the house
+    HomeScreen,  ///< a home-screen shortcut's single-use key, through the tunnel
+    HostKey,     ///< the host machine's own key
+    Tv           ///< a TV on plain HTTP (createLanHttpSession)
+};
+
+/// Its name in sessions.json and the sessions list.
+inline QString sessionOriginName(SessionOrigin origin)
+{
+    switch (origin) {
+    case SessionOrigin::Certificate: return QStringLiteral("certificate");
+    case SessionOrigin::Pin: return QStringLiteral("pin");
+    case SessionOrigin::PinProof: return QStringLiteral("pinproof");
+    case SessionOrigin::Qr: return QStringLiteral("qr");
+    case SessionOrigin::HomeScreen: return QStringLiteral("homescreen");
+    case SessionOrigin::HostKey: return QStringLiteral("hostkey");
+    case SessionOrigin::Tv: return QStringLiteral("tv");
+    case SessionOrigin::Unknown: break;
+    }
+    return QStringLiteral("unknown");
+}
+
+/// The origin a name stands for; Unknown for any other text, an empty one
+/// included.
+inline SessionOrigin sessionOriginFromName(const QString& name)
+{
+    for (SessionOrigin o : {SessionOrigin::Certificate, SessionOrigin::Pin, SessionOrigin::PinProof,
+                            SessionOrigin::Qr, SessionOrigin::HomeScreen, SessionOrigin::HostKey,
+                            SessionOrigin::Tv}) {
+        if (name == sessionOriginName(o)) return o;
+    }
+    return SessionOrigin::Unknown;
+}
 
 /**
  * Session metadata stored server-side keyed by token.
@@ -66,7 +115,7 @@ struct SessionInfo
     bool ephemeral = false; // the visitor unchecked "remember me" at login: this
                             // session is never written to sessions.json and dies
                             // after EPHEMERAL_SESSION_TTL_SECS of inactivity
-                            // instead of the usual 90 days
+                            // instead of remember_me_days (90 by default)
 
     // MW-BIND-v1: the SPKI (DER) public key this browser signs its half of the
     // WebRTC handshake with, so a relaying introduction server cannot swap the
@@ -85,12 +134,38 @@ struct SessionInfo
     // for every other way in, and when the host machine itself approved.
     QString approvedBy;
 
+    // A TV on plain HTTP (issue #42, server/LanHttp.h), signed in by the QR code
+    // it showed. Its token is good on that path only, from boundIp only, and
+    // never as an HTTPS session: validateSession() refuses it, so whoever reads
+    // it off the network gets a TV's reach and nothing more. It is never the
+    // host's, never an administrator's, and never approves another device.
+    bool lanHttp = false;
+    QString boundIp;
+
+    // A TV let in for a short while by a paired device of the house that is not
+    // the administrator (issue #42, TVNONADM): it ends at endsAt (unix secs),
+    // a bound no visit moves, and with the session that let it in (approvedBy),
+    // however that one ends. A TV the administrator let in has neither.
+    bool approverBound = false;
+    qint64 endsAt = 0;
+
+    SessionOrigin origin = SessionOrigin::Unknown;
+
     QJsonObject toJson() const
     {
         QJsonObject obj;
         obj["token"] = token;
+        obj["origin"] = sessionOriginName(origin);
         if (!pairingKey.isEmpty()) obj["pairing_key"] = QString::fromLatin1(pairingKey.toBase64());
         if (!approvedBy.isEmpty()) obj["approved_by"] = approvedBy;
+        if (lanHttp) {
+            obj["lan_http"] = true;
+            obj["bound_ip"] = boundIp;
+        }
+        if (approverBound) {
+            obj["approver_bound"] = true;
+            obj["ends_at"] = endsAt;
+        }
         obj["ip"] = ip;
         obj["machine_name"] = machineName;
         obj["city"] = city;
@@ -208,13 +283,28 @@ public:
     ///                  of sessions.json and expire it after
     ///                  EPHEMERAL_SESSION_TTL_SECS of inactivity. Meant for a
     ///                  browser that is not the visitor's own (public machine).
-    QString createSession(const QString& ip, const QString& machineName = QString(),
-                          bool isHost = false, bool ephemeral = false, bool viaTunnel = false);
+    /// @param origin   How the session came to be (SessionOrigin), said by the
+    ///                  site that makes it and by nothing else: no default, so
+    ///                  that a new way in has to say what it is.
+    QString createSession(SessionOrigin origin, const QString& ip,
+                          const QString& machineName = QString(), bool isHost = false,
+                          bool ephemeral = false, bool viaTunnel = false);
     bool validateSession(const QString& token) const;
     /** True when the raw cookie token belongs to a valid session created without
      *  "remember me". The caller must then keep the cookie session-scoped: a
-     *  Max-Age on the refresh would silently promote it back to 90 days. */
+     *  Max-Age on the refresh would silently promote it back to a remembered
+     *  session's lifetime. */
     bool isEphemeralSession(const QString& token) const;
+
+    /// Days a remembered session lasts without a visit: remember_me_days as read
+    /// at startup (AppSettings::rememberMeDays), 90 without settings.
+    int rememberMeDays() const { return m_rememberMeDays; }
+    /// The Max-Age, in seconds, for the cookie of the session a raw token
+    /// belongs to: its own lifetime (ttlFor), so a host session opened through
+    /// the tunnel gets its shorter one. A remembered session's lifetime when the
+    /// token matches none. Only for a remembered cookie: sessionCookie() leaves
+    /// an ephemeral one without Max-Age whatever this says.
+    qint64 cookieMaxAgeFor(const QString& token) const;
     /** Destroy the session a raw cookie token belongs to — the visitor logging
      *  themselves out. Unlike destroySession() this takes the raw token, so a
      *  browser can only ever end its own session. The sessions it let in stay,
@@ -236,6 +326,103 @@ public:
     /// empty when there is none or the session is not valid. For an audit
     /// line; never a credential.
     QString sessionMachineName(const QString& token) const;
+
+    // ── TVs on plain HTTP (issue #42) ──────────────────────────────────────
+    /// A TV's session, once an administrator approved the code it showed
+    /// (server/LanHttpPairing.h). Bound to @p peer, which must be a usable
+    /// address (LanHttp::normalizePeer); empty when it is not. @p approverId is
+    /// the approving session's opaque id, empty when the host machine itself
+    /// approved: revoking that session revokes the TV too. The raw token is
+    /// returned for the mw_lan_http cookie and never logged.
+    QString createLanHttpSession(const QString& peer, const QString& machineName,
+                                 const QString& approverId);
+    /// Whether a raw mw_lan_http token is a TV's live session, asked from the
+    /// address it is bound to: within its 30 days without a visit, and within
+    /// remember_me_days of its approval however often it came back (LH3).
+    bool validateLanHttpSession(const QString& token, const QString& peer) const;
+    /// Bump a TV's lastSeen, when validateLanHttpSession() holds.
+    void touchLanHttpSession(const QString& token, const QString& peer);
+    /// The Max-Age of a TV's cookie: what is left of its sliding 30 days or of
+    /// its time since approval, whichever ends first.
+    qint64 lanHttpCookieMaxAge(const QString& token) const;
+    /// The opaque id of a TV's live session, empty when the token is not one.
+    QString lanHttpSessionId(const QString& token, const QString& peer) const;
+    /// The address a TV's session is bound to, live or not; empty when the
+    /// token is no TV's. Tells "another address" from "ran out" (LanHttp::Key).
+    QString lanHttpBoundIp(const QString& token) const;
+
+    /// Days without a visit after which a TV on plain HTTP is signed out (D3).
+    static constexpr qint64 LAN_HTTP_SESSION_TTL_SECS = 30LL * 24 * 3600;
+
+    // ── A TV let in for a short while (issue #42, TVNONADM) ────────────────
+    /// The longest a TV is let in for by a paired device that is not the
+    /// administrator, whatever the setting or the file says (Bruno, TVNA-D1 C).
+    static constexpr int SHORT_TV_MAX_HOURS = 12;
+    static constexpr qint64 SHORT_TV_MAX_SECS = SHORT_TV_MAX_HOURS * 3600LL;
+    /// Wrong codes a device may type, across the TVs it lets in, before it
+    /// may let none in for SHORT_APPROVER_BLOCK_SECS (security review, S3).
+    static constexpr int SHORT_APPROVER_MAX_WRONG = 3;
+    static constexpr qint64 SHORT_APPROVER_WINDOW_SECS = 15 * 60;
+    static constexpr qint64 SHORT_APPROVER_BLOCK_SECS = 15 * 60;
+
+    /// Whether the session of the raw cookie @p token may let a TV in for a
+    /// short while: an HTTPS session that is live, remembered, neither the host
+    /// machine's nor the administrator's, made by a way a person of the house
+    /// signs in (kShortApproverOrigins), with its pairing key bound, while the
+    /// administrator allows it (lan_http_short_approval), and not held back by
+    /// its wrong codes. What the request itself must be is the route's to say
+    /// (LanHttpRoutes.cpp).
+    bool mayLetInShortly(const QString& token) const;
+    /// mayLetInShortly in three answers: Allowed when it holds;
+    /// ReappairNeeded when every condition holds but the origin, which is
+    /// SessionOrigin::Unknown exactly (a device paired before v0.5.0, which
+    /// must pair again); Refused for anything else. The route tells
+    /// ReappairNeeded apart only after the device's signature is checked.
+    enum class ShortApproval
+    {
+        Allowed,
+        ReappairNeeded,
+        Refused
+    };
+    ShortApproval shortApprovalState(const QString& token) const;
+    /// Whether the administrator lets paired devices let TVs in for a short
+    /// while (lan_http_short_approval; off without settings), and for how
+    /// many hours (lan_http_short_hours, at most SHORT_TV_MAX_HOURS).
+    bool shortApprovalAllowed() const;
+    int shortApprovalHours() const;
+    /// When a TV let in now by the session @p approverId would have to go:
+    /// shortApprovalHours() from now, never past that session's own end. 0
+    /// for no live session.
+    qint64 shortApprovalEndsAt(const QString& approverId) const;
+    /// A TV's session let in for a short while by the session @p approverId
+    /// (mayLetInShortly held for it): bound to @p peer, ending at
+    /// shortApprovalEndsAt() and with its approver, however that one ends. It
+    /// replaces the TV this approver let in before, and any TV let in for a
+    /// short while at that address. Empty when it cannot be made.
+    QString createShortLanHttpSession(const QString& peer, const QString& machineName,
+                                      const QString& approverId);
+    /// A wrong code typed by the session @p approverId on its way to letting a
+    /// TV in: counted by session id, never by address (R4). Returns whether
+    /// that session is now held back.
+    bool countShortApproverWrongCode(const QString& approverId);
+    /// Every TV let in for a short while goes now, its stream with it: the
+    /// administrator turned the setting off (S6). Returns how many.
+    int endShortLanHttpSessions();
+
+    /// A TV let in for a short while, as the tray tells it once (seq grows by
+    /// one each time): for information, nothing to answer (Q3). The device's
+    /// name is here and in the sessions list only, never in the log (S7).
+    struct ShortNotice
+    {
+        int seq = 0;
+        qint64 at = 0; ///< when, in seconds since the epoch
+        QString tvAddress;
+        QString approverName;
+        qint64 endsAt = 0;
+    };
+    static constexpr int MAX_SHORT_NOTICES = 8;
+    /// The latest ones, oldest first.
+    QList<ShortNotice> shortNotices() const { return m_shortNotices; }
     /** Grant admin access to an existing session (after the password checked
      *  out). Takes the raw cookie token. Returns false for unknown sessions. */
     bool promoteSessionToAdmin(const QString& token);
@@ -299,12 +486,16 @@ public:
      *  NOT the raw cookie token. No-op for unknown ids. Returns true on success. */
     bool renameSession(const QString& token, const QString& machineName);
     void destroyAllSessions();
-    /** Drop sessions inactive beyond SESSION_TTL_SECS. Called periodically. */
+    /** Drop the sessions that have run out of time (expired). Called hourly.
+     *  One that reached a fixed bound (endedOnFixedBound) goes as a revoked one
+     *  does, its streams with it; one past a sliding bound only loses its row,
+     *  its stream left to run (the comment in the .cpp says why). */
     void purgeExpiredSessions();
     /// A session whose approver is gone by expiry, not by revocation, keeps
     /// going without one, the administrator's to revoke (logoutSession does the
-    /// same for the sessions it let in): returns how many.
-    int keepDevicesOfEndedApprovers();
+    /// same for the sessions it let in): returns how many. The sessions in
+    /// @p ending are about to go, and count as gone already.
+    int keepDevicesOfEndedApprovers(const QSet<QString>& ending = {});
 
     /** Store geolocation data for a session after async lookup completes. */
     void setSessionGeo(const QString& token, const QString& city, const QString& country);
@@ -521,6 +712,36 @@ public:
         m_rateClock = std::move(nowSecs);
     }
 
+    /// When the session @p id was created and last seen, in seconds since the
+    /// epoch, as if time had passed. For tests; no-op for an unknown id.
+    void setSessionTimesForTesting(const QString& id, qint64 createdAt, qint64 lastSeen)
+    {
+        auto it = m_sessions.find(id);
+        if (it == m_sessions.end()) return;
+        it->createdAt = createdAt;
+        it->lastSeen = lastSeen;
+    }
+
+    /// The end of the TV @p id let in for a short while, as if time had
+    /// passed: @p endsAt on the wall clock, and @p steadyMs from now on the
+    /// steady one (negative: left as it is). The timer is armed again. For
+    /// tests; no-op for an id that is not such a TV.
+    void setShortEndForTesting(const QString& id, qint64 endsAt, qint64 steadyMs)
+    {
+        auto it = m_sessions.find(id);
+        if (it == m_sessions.end() || !it->approverBound) return;
+        it->endsAt = endsAt;
+        if (steadyMs >= 0) m_shortDeadlines[id] = QDeadlineTimer(steadyMs);
+        armShortTimer();
+    }
+    /// What the timer does when it fires: ends the TVs whose time is up. For tests.
+    void endShortTvsDueForTesting() { endShortTvsDue(); }
+    /// Milliseconds before that timer fires, -1 while it is stopped. For tests.
+    int shortTimerRemainingForTesting() const
+    {
+        return m_shortTimer && m_shortTimer->isActive() ? m_shortTimer->remainingTime() : -1;
+    }
+
 signals:
     void pinChanged(const QString& newPin);
     void sessionCreated(const QString& ip, const QString& machineName);
@@ -569,6 +790,29 @@ private:
     QHash<QString, QJsonArray> m_homeScreenInstances; // session id -> machines
     QTimer* m_purgeTimer = nullptr;
 
+    // TVs let in for a short while: the steady clock's view of each one's end,
+    // which a wall clock set back does not move (S5), and the one timer that
+    // ends the next one due (armShortTimer).
+    QHash<QString, QDeadlineTimer> m_shortDeadlines; // session id -> its end
+    QTimer* m_shortTimer = nullptr;
+    struct ShortApproverFailures
+    {
+        int wrong = 0;
+        qint64 windowFrom = 0;
+        qint64 heldUntil = 0;
+    };
+    QHash<QString, ShortApproverFailures> m_shortApproverFailures; // session id -> its count
+    QList<ShortNotice> m_shortNotices;
+    int m_shortNoticeSeq = 0;
+    /// Whether the TV @p id let in for a short while has reached its end, by
+    /// either clock.
+    bool shortTimeUp(const QString& id, qint64 now) const;
+    /// (Re)arms m_shortTimer for the next end among the TVs let in for a short
+    /// while; stops it when there are none.
+    void armShortTimer();
+    /// Ends the TVs whose short approval is over, their streams with them.
+    void endShortTvsDue();
+
     QString generatePinInternal();
     QByteArray generateHmac(const QString& data) const;
     void cleanupExpired();
@@ -609,7 +853,17 @@ private:
     // Sliding session lifetime: a session inactive for this long is purged and the
     // user must re-enter a PIN. Activity (any authenticated request that touches
     // the session) resets the clock, so active users are never prompted again.
+    // The owner sets it in days (remember_me_days, issue #60); this is the
+    // default, and the ceiling of a privileged session (below).
     static constexpr qint64 SESSION_TTL_SECS = 90LL * 24 * 3600; // 90 days
+
+    // A session that administers this machine never outlives the default,
+    // however long the owner lets the other devices stay: one unlocked with the
+    // remote admin password (isAdmin, which can come from the internet through
+    // the tunnel, canUnlockAdmin), and a host session opened through the tunnel.
+    // Lifting that is a decision of its own, not a side effect of
+    // remember_me_days. The whole session ends then, not only its admin flag.
+    static constexpr qint64 PRIVILEGED_SESSION_TTL_SECS = SESSION_TTL_SECS;
 
     // Same sliding rule, much shorter, for a session the visitor asked not to be
     // remembered — typically a browser they do not own. The cookie is already
@@ -617,9 +871,77 @@ private:
     // rarely closed: this is what actually ends an abandoned session there.
     static constexpr qint64 EPHEMERAL_SESSION_TTL_SECS = 8LL * 3600; // 8 hours
 
-    /// Inactivity budget of a session, which depends on whether it is remembered.
-    static constexpr qint64 ttlFor(const SessionInfo& s)
+    /// remember_me_days as read at startup, and the same in seconds, in qint64
+    /// like every timestamp it is compared with.
+    int m_rememberMeDays = 90;
+    qint64 m_rememberTtlSecs = SESSION_TTL_SECS;
+
+    /// Inactivity budget of a session, which depends on whether it is remembered,
+    /// and on whether it administers this machine from elsewhere.
+    qint64 ttlFor(const SessionInfo& s) const
     {
-        return s.ephemeral ? EPHEMERAL_SESSION_TTL_SECS : SESSION_TTL_SECS;
+        if (s.lanHttp) return LAN_HTTP_SESSION_TTL_SECS;
+        if (s.ephemeral) return EPHEMERAL_SESSION_TTL_SECS;
+        if (s.isAdmin || (s.isHost && s.viaTunnel))
+            return std::min(m_rememberTtlSecs, PRIVILEGED_SESSION_TTL_SECS);
+        return m_rememberTtlSecs;
     }
+
+    /// Whether a session has ended by time: its inactivity budget (ttlFor) is
+    /// spent, or, for a TV on plain HTTP, remember_me_days have passed since it
+    /// was approved, however often it came back (LH3: a TV is approved again).
+    bool expired(const SessionInfo& s, qint64 now) const
+    {
+        const qint64 last = s.lastSeen > 0 ? s.lastSeen : s.createdAt;
+        if (now - last > ttlFor(s)) return true;
+        return endedOnFixedBound(s, now);
+    }
+
+    /// Whether a session has reached a bound that no visit moves: a TV on
+    /// plain HTTP approved remember_me_days ago, or let in for a short while
+    /// until a time now past. What the hourly purge ends with its streams
+    /// (purgeExpiredSessions).
+    bool endedOnFixedBound(const SessionInfo& s, qint64 now) const
+    {
+        if (s.approverBound && (s.endsAt <= 0 || now >= s.endsAt)) return true;
+        return s.lanHttp && now - s.createdAt > m_rememberTtlSecs;
+    }
+
+    /// A session taken out of the map, with what it was, until it is announced.
+    struct EndedSession
+    {
+        QString id;
+        SessionInfo info;
+        bool timeUp = false; ///< a TV let in for a short while, at its end (shortTimeUp)
+    };
+    /// Why sessions end, for the log lines only (the stream history says
+    /// "Admin" for all of them, main.cpp).
+    enum class EndReason
+    {
+        Revoked,   ///< destroySession: the administrator, a log-out
+        Expired,   ///< a fixed bound: the hourly purge, a short approval's end
+        Replaced,  ///< a TV let in for a short while, by a newer approval
+        SettingOff ///< TVs let in for a short while, by the administrator's setting
+    };
+    /// Takes the session @p id out of the map, with its home-screen keys and
+    /// the sessions it let in, theirs in turn, appending each to @p out. No-op
+    /// for an id no longer there. Emits nothing and saves nothing: the caller
+    /// saves, then announces (announceEnded), so that the file holds the
+    /// revocation before any listener acts on it (security review, 20/11).
+    void takeSession(const QString& id, QList<EndedSession>& out);
+    /// Tells of the sessions @p ended, once each, in order: sessionDestroyed,
+    /// the log lines, and streamingSessionRevoked, which ends their streams.
+    void announceEnded(const QList<EndedSession>& ended, EndReason reason);
+    /// A TV's session at @p bound, let in by @p approverId (empty: the host
+    /// machine): for remember_me_days when @p endsAt is 0, until @p endsAt
+    /// otherwise (approverBound). The TVs it replaces (one short approval per
+    /// device and per address) go into @p replaced, announced once the file
+    /// holds the change. Returns the raw token.
+    QString insertLanHttpSession(const QString& bound, const QString& machineName,
+                                 const QString& approverId, qint64 endsAt,
+                                 QList<EndedSession>& replaced);
+
+    /// A fresh raw token for a session about to be stored; its opaque id is
+    /// hashToken() of it.
+    QString newToken(const QString& cleanIp);
 };

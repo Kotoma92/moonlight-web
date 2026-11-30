@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "PenInput.h"
 #include "mw/native/HostKeyboardLayout.h"
 
 class FrameSentSink;
@@ -232,6 +233,16 @@ public:
     virtual void sendMouseScroll(short scrollAmount) = 0;
     virtual void sendMouseHScroll(short scrollAmount) = 0;
 
+    /// Whether this host takes a pen as a pen — its pressure, tilt, eraser and
+    /// barrel buttons (issue #50): a GameStream host with Sunshine's pen
+    /// extension (LI_FF_PEN_TOUCH_EVENTS), which Wolf speaks too. Told to the
+    /// page in inputcaps as `pen`; until then the page sends none, and its pen
+    /// stays the mouse. The native host has no pen of its own yet.
+    virtual bool supportsPen() const { return false; }
+    /// One pen event, already bounded (InputMsg::readPen). Ignored by an
+    /// engine that does not support a pen.
+    virtual void sendPen(const PenEvent& event) { Q_UNUSED(event); }
+
     virtual void sendControllerArrival(uint8_t controllerNumber, uint16_t activeGamepadMask,
                                        uint8_t type, bool hasRumble) = 0;
     virtual void sendControllerState(short controllerNumber, short activeGamepadMask,
@@ -259,9 +270,10 @@ public:
 
     /// Reconcile the host with the client's authoritative held-input state (its
     /// heartbeat): press what the watchdog released but the user still holds,
-    /// release what drifted. `buttonMask` is 1 << (button - 1).
-    virtual void syncHeldInputs(const QVector<HeldKey>& keys, quint32 buttonMask,
-                                bool buttonsHold) = 0;
+    /// release what drifted. `buttonMask` is 1 << (button - 1); `clientMs` is
+    /// when the client wrote it, on its own clock, or -1 (InputWatchdog::sync).
+    virtual void syncHeldInputs(const QVector<HeldKey>& keys, quint32 buttonMask, bool buttonsHold,
+                                qint64 clientMs) = 0;
 
     /// Release every held key/button (and neutralize every non-idle gamepad).
     /// `includeHold` also releases the inputs flagged `hold`.

@@ -17,9 +17,12 @@
 
 #include "X11Layout.h"
 
+#include "../../platform/linux/XlibLock.h"
+
 #include <atomic>
 #include <cstdlib>
 #include <dlfcn.h>
+#include <mutex>
 
 namespace mw::native::input {
 namespace {
@@ -241,6 +244,11 @@ bool X11Layout::read(std::vector<X11Output>& outputs, int& rootWidth, int& rootH
     }
     displayUsed = display;
 
+    // Under the process's Xlib lock, for the whole read (XlibLock.h): the
+    // error handler set below is the process's, and a session's capture loop
+    // and its turn watch (TurnWatch.h) both read, from two threads.
+    std::lock_guard<std::mutex> xlib(platform::xlibMutex());
+
     Lib lib;
     if (!lib.open(why)) return false;
 
@@ -293,6 +301,7 @@ bool X11Layout::read(std::vector<X11Output>& outputs, int& rootWidth, int& rootH
                     out.y = crtc->y;
                     out.width = static_cast<int>(crtc->width);
                     out.height = static_cast<int>(crtc->height);
+                    out.rotation = crtc->rotation;
                     int format = 0;
                     std::vector<unsigned char> bytes;
                     std::vector<long> items;
