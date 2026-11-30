@@ -539,6 +539,8 @@
         "tearingDesc": "Biraz daha düşük gecikme için VSync'i devre dışı bırakır; görüntü yırtılmasına neden olabilir.",
         "muteHost": "Ana bilgisayar sesini sessize al",
         "muteHostDesc": "Yayın sırasında ana bilgisayarın hoparlörlerini sessize al. Ses yine de bu cihaza gönderilir.",
+        "muteInBackground": "Arka plandayken sessize al",
+        "muteInBackgroundDesc": "Bu pencere istemci bilgisayarda etkin olmadığında yayın sesini sessize alır.",
         "audioSource": "Sesi şuradan yayınla",
         "audioSourceDesc": "Otomatik, yalnızca yayınlanan ekranda kullandığınız uygulamanın sesini yayınlar ve siz geçiş yaptıkça sizi izler; böylece diğer uygulamaların sesleri ana bilgisayarda kalır. Ya da sesi olan uygulamalardan birini seçin. Bir sonraki yayında geçerli olur.",
         "nativeHostDesc": "Bu ayarlar yalnızca bir MoonlightWeb ana bilgisayarından gelen yayınlar için geçerlidir; Sunshine, Apollo veya Wolf için değil.",
