@@ -186,7 +186,8 @@ function(mw_apply_patch dir patch)
     if(no_repo EQUAL 0)
         file(REAL_PATH "${top}" top)
     endif()
-    if(NOT no_repo EQUAL 0 OR NOT top STREQUAL want)
+    file(GLOB sub_entries "${dir}/*")
+    if((no_repo EQUAL 0 AND NOT top STREQUAL want) OR NOT sub_entries)
         file(RELATIVE_PATH sub "${CMAKE_CURRENT_SOURCE_DIR}" "${dir}")
         message(FATAL_ERROR "${dir} is not a checked-out submodule, so ${patch} cannot be "
                             "applied to it. Check the submodules out, then configure again:\n"
